@@ -33,8 +33,26 @@ Step "待审阅列表" @("review", $proj) | Out-Null
 Step "人接受" @("review", $proj, "accept", $idB) | Out-Null
 Step "禁止：删 must 词" @("propose", $proj, "--op", "remove S2.b1", "--by", "ai") | Out-Null
 Step "不支持：retext" @("propose", $proj, "--op", "retext n:S2.1 abc", "--by", "ai") | Out-Null
+Step "上手说明" @("onboard", $proj) | Out-Null
+Step "压缩视图" @("view", $proj) | Out-Null
+Step "压缩视图（限 300 字）" @("view", $proj, "--max-chars", "300") | Out-Null
+Step "S2 细节" @("view", $proj, "--ref", "S2") | Out-Null
+Step "候选镜头" @("query", $proj, "S2.b1.visual[1]") | Out-Null
+# 制造冲突：S2.b2 的 B-roll 改为人工固定 6s（同 G-05）
+$cf = Join-Path $proj "content.yaml"
+$t = [IO.File]::ReadAllText($cf)
+[IO.File]::WriteAllText($cf, $t.Replace("role: b-roll, fit: fill}", "role: b-roll, fit: fixed, len: 6s}"))
+Step "待决队列" @("queue", $proj) | Out-Null
+Step "同步队列" @("queue", $proj, "sync") | Out-Null
+$c = Step "AI 回答：ov2 跟着动作走" @("answer", $proj, "q:anchor_diverged:ov2", "B", "--by", "ai", "--json")
+$idC = ($c | ConvertFrom-Json).id
+Step "提交（进入审阅）" @("commit", $proj, $idC) | Out-Null
+Step "人接受" @("review", $proj, "accept", $idC) | Out-Null
+Step "回答后的队列" @("queue", $proj) | Out-Null
 Step "历史" @("history", $proj) | Out-Null
 Step "改完的工程仍然有效" @("validate", $proj) | Out-Null
-"===== content.yaml" | Out-File -Append -Encoding utf8 $log
-Get-Content -Encoding utf8 (Join-Path $proj "content.yaml") | Out-File -Append -Encoding utf8 $log
+foreach ($f in @("content.yaml", "overrides.yaml", "queue.yaml")) {
+    "===== $f" | Out-File -Append -Encoding utf8 $log
+    Get-Content -Encoding utf8 (Join-Path $proj $f) | Out-File -Append -Encoding utf8 $log
+}
 Write-Host "冒烟日志：$log"

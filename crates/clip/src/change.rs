@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use core_collab::{commit, parse_ops, propose, Outcome, Proposal, Reject};
+use core_collab::{commit, parse_ops, propose, Op, Outcome, Proposal, Reject};
 use core_store::{
     canon, list_history, read_history, remove_history, write_edited, write_history, SourceSet,
 };
@@ -39,12 +39,12 @@ fn valid_id(id: &str) -> bool {
         .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn internal(e: impl std::fmt::Display) -> ExitCode {
+pub(crate) fn internal(e: impl std::fmt::Display) -> ExitCode {
     eprintln!("内部错误：{e}");
     ExitCode::from(EXIT_INTERNAL)
 }
 
-fn print_value(v: &Value, json_out: bool, human: &str) {
+pub(crate) fn print_value(v: &Value, json_out: bool, human: &str) {
     if json_out {
         println!("{v}");
     } else {
@@ -52,7 +52,7 @@ fn print_value(v: &Value, json_out: bool, human: &str) {
     }
 }
 
-fn reject_exit(r: &Reject, json_out: bool) -> ExitCode {
+pub(crate) fn reject_exit(r: &Reject, json_out: bool) -> ExitCode {
     let mut h = format!("拒绝（{}）：{}\n", r.code, r.message);
     if let Some(k) = r.op {
         h = format!("第 {} 个操作被拒绝（{}）：{}\n", k + 1, r.code, r.message);
@@ -162,7 +162,19 @@ pub fn propose_cmd(
             return reject_exit(&r, json_out);
         }
     };
-    let prop = match propose(&src, ops, by, intent) {
+    propose_and_store(dir, &src, ops, by, intent, json_out)
+}
+
+/// 试改、存提案、报告影响。
+fn propose_and_store(
+    dir: &Path,
+    src: &SourceSet,
+    ops: Vec<Op>,
+    by: &str,
+    intent: &str,
+    json_out: bool,
+) -> ExitCode {
+    let prop = match propose(src, ops, by, intent) {
         Ok(p) => p,
         Err(r) => return reject_exit(&r, json_out),
     };
@@ -185,6 +197,8 @@ pub fn propose_cmd(
         "needs_review": prop.needs_review(),
         "files": prop.files,
         "impact": prop.impact,
+        "answers": prop.answers,
+        "comments": prop.comments,
         "next": prop.next(),
     });
     let mut h = format!(
@@ -199,6 +213,17 @@ pub fn propose_cmd(
         prop.files.join("、")
     );
     h.push_str(&impact_text(&prop));
+    if !prop.comments.is_empty() {
+        h.push_str("这些行的注释原样保留了，但可能已经过时：\n");
+        for c in &prop.comments {
+            h.push_str(&format!(
+                "  {} 第 {} 行：{}\n",
+                c["file"].as_str().unwrap_or("?"),
+                c["line"],
+                c["text"].as_str().unwrap_or("")
+            ));
+        }
+    }
     h.push_str(&format!(
         "下一步：clip commit {} {}\n",
         dir.display(),
@@ -223,6 +248,9 @@ fn apply(dir: &Path, prop: &Proposal, src: &SourceSet, reviewed: bool) -> Result
     let mut rec = serde_json::to_value(prop).map_err(internal)?;
     rec["after"] = json!(after);
     rec["reviewed"] = json!(reviewed);
+    // 生效顺序：不读时钟（编译相关代码禁止），用已有记录数 + 1
+    let seq = list_history(dir, "").map_err(internal)?.len() + 1;
+    rec["seq"] = json!(seq);
     write_history(dir, &applied(&prop.id), &to_bytes(&rec)?).map_err(internal)?;
     remove_history(dir, &proposed(&prop.id)).map_err(internal)?;
     remove_history(dir, &pending(&prop.id)).map_err(internal)?;
@@ -382,25 +410,50 @@ pub fn history_cmd(dir: &Path, json_out: bool) -> ExitCode {
         Ok(l) => l,
         Err(e) => return internal(e),
     };
-    let mut items = Vec::new();
-    let mut h = String::new();
+    let mut recs: Vec<(u64, String, Proposal)> = Vec::new();
     for stem in &list {
         let id = stem_to_id(stem);
-        if let Ok(Some(p)) = read_proposal(dir, &applied(&id)) {
-            h.push_str(&format!(
-                "{id}  {}  {}风险  {}\n",
-                p.by,
-                p.risk.text(),
-                p.intent
-            ));
-            items.push(
-                json!({"id": id, "by": p.by, "risk": p.risk, "intent": p.intent, "base": p.base}),
-            );
+        let name = applied(&id);
+        let seq = match read_history(dir, &name) {
+            Ok(Some(t)) => serde_json::from_str::<Value>(&t)
+                .ok()
+                .and_then(|v| v["seq"].as_u64())
+                .unwrap_or(0),
+            _ => 0,
+        };
+        if let Ok(Some(p)) = read_proposal(dir, &name) {
+            recs.push((seq, id, p));
         }
+    }
+    recs.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let mut items = Vec::new();
+    let mut h = String::new();
+    for (seq, id, p) in &recs {
+        h.push_str(&format!(
+            "{seq:>3}  {id}  {}  {}风险  {}\n",
+            p.by,
+            p.risk.text(),
+            p.intent
+        ));
+        items.push(json!({"seq": seq, "id": id, "by": p.by, "risk": p.risk, "intent": p.intent, "base": p.base}));
     }
     if items.is_empty() {
         h = "还没有生效的变更集\n".to_string();
     }
     print_value(&json!({"history": items}), json_out, &h);
     ExitCode::SUCCESS
+}
+
+/// 回答待决项：等于 propose 一个 answer 操作（展开成选项的具体操作）。
+pub fn answer_cmd(dir: &Path, item: &str, option: &str, by: &str, json_out: bool) -> ExitCode {
+    let src = match read_src(dir) {
+        Ok(s) => s,
+        Err(c) => return c,
+    };
+    let ops = vec![Op::Answer {
+        target: item.to_string(),
+        option: option.to_string(),
+    }];
+    let intent = format!("回答 {item}：选 {option}");
+    propose_and_store(dir, &src, ops, by, &intent, json_out)
 }

@@ -222,6 +222,20 @@ impl Doc {
     }
 }
 
+/// 这一行带的注释（整行注释或行尾注释），没有就是 `None`。
+pub fn comment_of(line: &str) -> Option<&str> {
+    let t = line.trim_start();
+    if t.starts_with('#') {
+        return Some(t);
+    }
+    let c = split_comment(line).1.trim();
+    if c.is_empty() {
+        None
+    } else {
+        Some(c)
+    }
+}
+
 /// 顶层逗号切分（引号和括号里的逗号不算）。
 fn split_top(s: &str) -> Vec<String> {
     let mut out = Vec::new();

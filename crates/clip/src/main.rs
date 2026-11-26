@@ -3,7 +3,8 @@
 //! 退出码：0 成功 / 1 硬约束冲突、用例失败或有差异 / 2 工程格式错误 / 3 内部错误
 //!
 //! 命令：compile · validate · explain · diff · determinism · golden run/bless ·
-//! freeze · unfreeze · lock accept/check · propose · commit · review · history
+//! freeze · unfreeze · lock accept/check · propose · commit · review · history ·
+//! onboard · view · query · queue · answer
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -16,6 +17,7 @@ use serde_json::json;
 mod change;
 mod diff;
 mod golden;
+mod tools;
 
 pub const EXIT_CONFLICT: u8 = 1;
 pub const EXIT_FORMAT: u8 = 2;
@@ -117,6 +119,50 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// 上手说明：工程目标、不能碰的东西、怎么改、现在的待办
+    Onboard {
+        dir: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 压缩视图：一行一个节拍；太长时退到一行一个段落
+    View {
+        dir: PathBuf,
+        /// 只看这个段落（带画面和求解原因）
+        #[arg(long = "ref")]
+        section: Option<String>,
+        /// 输出字数上限
+        #[arg(long, default_value_t = 4000)]
+        max_chars: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 给画面槽位列候选镜头，例如 S2.b1.visual[1]
+    Query {
+        dir: PathBuf,
+        slot: String,
+        #[arg(long, default_value_t = 5)]
+        n: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 待决队列：不带参数列出；sync 写回 queue.yaml
+    Queue {
+        dir: PathBuf,
+        action: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 回答待决项：选一个选项，生成提案（之后 commit）
+    Answer {
+        dir: PathBuf,
+        item: String,
+        option: String,
+        #[arg(long, default_value = "human")]
+        by: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -190,6 +236,22 @@ fn main() -> ExitCode {
             json,
         } => change::review_cmd(&dir, action.as_deref(), id.as_deref(), json),
         Cmd::History { dir, json } => change::history_cmd(&dir, json),
+        Cmd::Onboard { dir, json } => tools::onboard_cmd(&dir, json),
+        Cmd::View {
+            dir,
+            section,
+            max_chars,
+            json,
+        } => tools::view_cmd(&dir, section.as_deref(), max_chars, json),
+        Cmd::Query { dir, slot, n, json } => tools::query_cmd(&dir, &slot, n, json),
+        Cmd::Queue { dir, action, json } => tools::queue_cmd(&dir, action.as_deref(), json),
+        Cmd::Answer {
+            dir,
+            item,
+            option,
+            by,
+            json,
+        } => change::answer_cmd(&dir, &item, &option, &by, json),
     }
 }
 

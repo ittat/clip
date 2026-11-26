@@ -6,6 +6,8 @@
 //!
 //! 版本号 = 全部源文件的内容哈希（不含 `build/`、`history/`）；变更集 ID = 版本号 + 作者 + 操作的哈希，
 //! 同一份提案提交两次只生效一次。
+//!
+//! 第 2 轮：待决队列（`queue`，回答 = 选一个系统算好的选项）和读取工具（`read`：onboard / view / query）。
 
 use std::collections::BTreeMap;
 
@@ -16,6 +18,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub mod ops;
+pub mod queue;
+pub mod read;
 pub mod yedit;
 
 pub use ops::{parse_line, parse_ops, Op};
@@ -60,7 +64,11 @@ impl Reject {
         })
     }
 
-    fn global(code: &'static str, message: impl Into<String>, fix: Option<&str>) -> Reject {
+    pub(crate) fn global(
+        code: &'static str,
+        message: impl Into<String>,
+        fix: Option<&str>,
+    ) -> Reject {
         Reject {
             code,
             op: None,
@@ -70,7 +78,12 @@ impl Reject {
     }
 }
 
-fn rej(op: usize, code: &'static str, message: impl Into<String>, fix: Option<&str>) -> Reject {
+pub(crate) fn rej(
+    op: usize,
+    code: &'static str,
+    message: impl Into<String>,
+    fix: Option<&str>,
+) -> Reject {
     Reject {
         code,
         op: Some(op),
@@ -90,6 +103,12 @@ pub struct Proposal {
     pub risk: Risk,
     pub files: Vec<String>,
     pub impact: Value,
+    /// 这个变更集回答了哪些待决项
+    #[serde(default)]
+    pub answers: Vec<String>,
+    /// 改动的行带着注释：注释原样保留了，但内容可能已经过时
+    #[serde(default)]
+    pub comments: Vec<Value>,
 }
 
 impl Proposal {
@@ -117,6 +136,15 @@ pub fn is_human(by: &str) -> bool {
 
 fn valid_author(by: &str) -> bool {
     by == "human" || by == "ai" || by.strip_prefix("ai:").is_some_and(|n| !n.is_empty())
+}
+
+/// 给人读的时长：四舍五入到 0.01s。
+pub(crate) fn secs(f: i64) -> String {
+    let fl = i128::from(FLICKS_PER_SECOND);
+    let v = i128::from(f);
+    let sign = if v < 0 { "-" } else { "" };
+    let cs = (v.abs() * 100 + fl / 2) / fl;
+    format!("{sign}{}.{:02}s", cs / 100, cs % 100)
 }
 
 /// 工程版本：全部源文件的内容哈希（不含 `build/`）。
@@ -275,7 +303,7 @@ fn edit_seq(
     Ok(())
 }
 
-fn visual_target(s: &str) -> Option<(&str, usize)> {
+pub(crate) fn visual_target(s: &str) -> Option<(&str, usize)> {
     let (b, rest) = s.split_once(".visual[")?;
     let i = rest.strip_suffix(']')?;
     if i.is_empty() || !i.bytes().all(|c| c.is_ascii_digit()) {
@@ -602,6 +630,10 @@ fn apply_one(p: &Project, files: &mut Files, op: &Op, by: &str, k: usize) -> Res
             }
             d.set_inline(i, &format_map(&items))
                 .map_err(|e| rej(k, "invalid", e, None))?;
+            // 明确指定了锚点，旧的备选解释就不再需要
+            if let Some(a) = d.find(&[target, "alt"]) {
+                d.remove_block(a);
+            }
             put(files, "overrides.yaml", &d);
             Ok(if ov.by == "human" && !is_human(by) {
                 Risk::High
@@ -643,8 +675,8 @@ fn apply_one(p: &Project, files: &mut Files, op: &Op, by: &str, k: usize) -> Res
         )),
         Op::Answer { .. } => Err(rej(
             k,
-            "unsupported",
-            "回答待决项要等待决队列（下一轮）",
+            "invalid",
+            "内部错误：answer 应该在 propose 时展开成具体操作",
             None,
         )),
     }
@@ -656,6 +688,37 @@ pub struct Applied {
     pub risk: Risk,
     /// 改动过的文件
     pub files: Vec<String>,
+    pub comments: Vec<Value>,
+}
+
+/// 改动的行里带注释的：`{file, line, text}`。只看新出现的行。
+fn stale_comments(src: &SourceSet, out: &SourceSet, changed: &[String]) -> Vec<Value> {
+    let mut found = Vec::new();
+    for n in changed {
+        let old: Vec<&str> = src.get(n).unwrap_or("").lines().collect();
+        let new: Vec<&str> = out.get(n).unwrap_or("").lines().collect();
+        let mut pre = 0;
+        while pre < old.len() && pre < new.len() && old[pre] == new[pre] {
+            pre += 1;
+        }
+        let mut suf = 0;
+        while suf < old.len() - pre
+            && suf < new.len() - pre
+            && old[old.len() - 1 - suf] == new[new.len() - 1 - suf]
+        {
+            suf += 1;
+        }
+        let old_mid = &old[pre..old.len() - suf];
+        for (i, line) in new.iter().enumerate().take(new.len() - suf).skip(pre) {
+            if old_mid.contains(line) {
+                continue;
+            }
+            if let Some(c) = yedit::comment_of(line) {
+                found.push(json!({"file": n, "line": i + 1, "text": c}));
+            }
+        }
+    }
+    found
 }
 
 pub fn apply_ops(p: &Project, src: &SourceSet, ops: &[Op], by: &str) -> Result<Applied, Reject> {
@@ -689,14 +752,16 @@ pub fn apply_ops(p: &Project, src: &SourceSet, ops: &[Op], by: &str) -> Result<A
             Some("检查操作的值是否合法，例如停顿必须在 flex 区间内"),
         ));
     }
+    let comments = stale_comments(src, &out, &changed);
     Ok(Applied {
         src: out,
         risk,
         files: changed,
+        comments,
     })
 }
 
-fn report_of(src: &SourceSet) -> Result<Value, Reject> {
+pub(crate) fn report_of(src: &SourceSet) -> Result<Value, Reject> {
     let out = compile(src).map_err(|e| Reject::global("invalid", e.to_string(), None))?;
     let bytes = out
         .files
@@ -785,6 +850,7 @@ pub fn propose(src: &SourceSet, ops: Vec<Op>, by: &str, intent: &str) -> Result<
             Some("先运行 clip validate"),
         )
     })?;
+    let (ops, answers) = queue::expand(src, ops)?;
     let applied = apply_ops(&p, src, &ops, by)?;
     let before = report_of(src)?;
     let after = report_of(&applied.src)?;
@@ -799,12 +865,14 @@ pub fn propose(src: &SourceSet, ops: Vec<Op>, by: &str, intent: &str) -> Result<
         risk: applied.risk,
         files: applied.files,
         impact: impact(&before, &after),
+        answers,
+        comments: applied.comments,
     })
 }
 
 #[derive(Debug)]
 pub enum Outcome {
-    /// 生效：要写回的文件和生效后的版本
+    /// 生效：要写回的文件（含重新同步的 queue.yaml）和生效后的版本
     Applied {
         files: BTreeMap<String, String>,
         after: String,
@@ -828,13 +896,26 @@ pub fn commit(src: &SourceSet, prop: &Proposal, reviewed: bool) -> Result<Outcom
     }
     let p = load(src).map_err(|e| Reject::global("invalid", format!("工程本身无效：{e}"), None))?;
     let applied = apply_ops(&p, src, &prop.ops, &prop.by)?;
-    let after = version(&applied.src);
-    let files = applied
+    let mut new_src = applied.src.clone();
+    let mut files: BTreeMap<String, String> = applied
         .files
         .iter()
         .filter_map(|n| applied.src.get(n).map(|t| (n.clone(), t.to_string())))
         .collect();
+    // 待决队列跟着工程走：冲突变了，队列同步更新，算在同一个版本里
+    if let Some(text) = queue::sync_text(&new_src)? {
+        new_src.insert(queue::QUEUE, text.clone());
+        files.insert(queue::QUEUE.to_string(), text);
+    }
+    let after = version(&new_src);
     Ok(Outcome::Applied { files, after })
+}
+
+#[cfg(test)]
+pub(crate) fn test_fixture() -> SourceSet {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../golden/fixtures/min_explainer");
+    SourceSet::read_dir(&dir).unwrap()
 }
 
 #[cfg(test)]
@@ -842,9 +923,7 @@ mod tests {
     use super::*;
 
     fn fixture() -> SourceSet {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../golden/fixtures/min_explainer");
-        SourceSet::read_dir(&dir).unwrap()
+        test_fixture()
     }
 
     fn set(target: &str, value: &str) -> Op {
@@ -890,6 +969,12 @@ mod tests {
             a.impact["warnings_added"],
             json!(["source_reuse"]),
             "和 S1 用了同一段素材"
+        );
+        assert!(
+            a.comments
+                .iter()
+                .any(|c| c["text"].as_str().is_some_and(|t| t.contains("不与 S1"))),
+            "改动的行带注释：要提示可能过时"
         );
         assert!(matches!(commit(&src, &a, false).unwrap(), Outcome::Pending));
         let Outcome::Applied { files, after } = commit(&src, &a, true).unwrap() else {
@@ -1014,6 +1099,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(anchor.risk, Risk::High, "AI 改人的补丁");
+        let p = load(&src).unwrap();
+        let a = apply_ops(&p, &src, &anchor.ops, "ai").unwrap();
+        let ov = a.src.get("overrides.yaml").unwrap();
+        assert!(ov.contains("anchor: {at: \"ev:B.2.1\", offset: +2f}"));
+        assert!(!ov.contains("alt:"), "明确指定锚点后去掉备选解释");
+        assert!(ov.contains("# 挂在素材内偏移上"), "其他注释不动");
         let intent = propose(&src, vec![set("intent.duration", "10s")], "ai", "").unwrap();
         assert_eq!(intent.risk, Risk::High);
     }
