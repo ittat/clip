@@ -6,6 +6,6 @@ mod source;
 
 pub use load::{load, LoadError, LoadErrors};
 pub use source::{
-    is_frozen_file, is_source_file, remove_source, write_build, write_source, SourceSet,
-    SOLVER_LOCK, SOURCE_FILES,
+    is_frozen_file, is_source_file, list_history, read_history, remove_history, remove_source,
+    write_build, write_edited, write_history, write_source, SourceSet, SOLVER_LOCK, SOURCE_FILES,
 };

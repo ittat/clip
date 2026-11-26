@@ -1,0 +1,1058 @@
+//! 协作层（阶段 1）：变更集。人和 AI 都通过同一套操作修改工程。
+//!
+//! - `propose`：在内存里套用操作、编译、和当前结果比较，给出影响摘要和风险等级。不改源文件
+//! - `commit`：先查版本（base 必须是当前版本），再按风险分级：生效 / 进入人工审阅 / 拒绝
+//! - 修改 YAML 时按行精确修改，保留注释和格式（见 `yedit`）
+//!
+//! 版本号 = 全部源文件的内容哈希（不含 `build/`、`history/`）；变更集 ID = 版本号 + 作者 + 操作的哈希，
+//! 同一份提案提交两次只生效一次。
+
+use std::collections::BTreeMap;
+
+use core_compile::{compile, REPORT};
+use core_model::*;
+use core_store::{canon, load, SourceSet};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub mod ops;
+pub mod yedit;
+
+pub use ops::{parse_line, parse_ops, Op};
+use yedit::{format_map, format_seq, map_set, parse_map, parse_seq, q, unquote, Doc};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Risk {
+    Low,
+    Medium,
+    High,
+}
+
+impl Risk {
+    pub fn text(self) -> &'static str {
+        match self {
+            Risk::Low => "低",
+            Risk::Medium => "中",
+            Risk::High => "高",
+        }
+    }
+}
+
+/// 拒绝的原因。`code`：`invalid`（写法或值不对）/ `forbidden`（规则不允许）/
+/// `needs_cleanup`（要先处理依赖它的东西）/ `unsupported`（这一轮还不支持）/ `stale`（版本过期）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reject {
+    pub code: &'static str,
+    pub op: Option<usize>,
+    pub message: String,
+    pub fix: Option<String>,
+}
+
+impl Reject {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "status": "rejected",
+            "code": self.code,
+            "op": self.op,
+            "message": self.message,
+            "fix": self.fix,
+        })
+    }
+
+    fn global(code: &'static str, message: impl Into<String>, fix: Option<&str>) -> Reject {
+        Reject {
+            code,
+            op: None,
+            message: message.into(),
+            fix: fix.map(str::to_string),
+        }
+    }
+}
+
+fn rej(op: usize, code: &'static str, message: impl Into<String>, fix: Option<&str>) -> Reject {
+    Reject {
+        code,
+        op: Some(op),
+        message: message.into(),
+        fix: fix.map(str::to_string),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Proposal {
+    pub format: u32,
+    pub id: String,
+    pub base: String,
+    pub by: String,
+    pub intent: String,
+    pub ops: Vec<Op>,
+    pub risk: Risk,
+    pub files: Vec<String>,
+    pub impact: Value,
+}
+
+impl Proposal {
+    /// AI 的中、高风险变更要人审阅；人的变更直接生效。
+    pub fn needs_review(&self) -> bool {
+        !is_human(&self.by) && self.risk > Risk::Low
+    }
+
+    pub fn next(&self) -> Vec<String> {
+        if self.needs_review() {
+            vec![format!(
+                "commit {}（{}风险，提交后进入人工审阅）",
+                self.id,
+                self.risk.text()
+            )]
+        } else {
+            vec![format!("commit {}", self.id)]
+        }
+    }
+}
+
+pub fn is_human(by: &str) -> bool {
+    by == "human"
+}
+
+fn valid_author(by: &str) -> bool {
+    by == "human" || by == "ai" || by.strip_prefix("ai:").is_some_and(|n| !n.is_empty())
+}
+
+/// 工程版本：全部源文件的内容哈希（不含 `build/`）。
+pub fn version(src: &SourceSet) -> String {
+    let mut bytes = Vec::new();
+    for (name, text) in src.iter() {
+        if name.starts_with("build/") {
+            continue;
+        }
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(text.as_bytes());
+        bytes.push(0);
+    }
+    format!("{:016x}", canon::fnv1a64(&bytes))
+}
+
+fn change_id(base: &str, by: &str, ops: &[Op]) -> String {
+    let v = json!({"base": base, "by": by, "ops": ops});
+    let bytes = canon::to_bytes(&v).unwrap_or_default();
+    format!("cs:{:012x}", canon::fnv1a64(&bytes) >> 16)
+}
+
+type Files = BTreeMap<String, String>;
+
+fn doc(files: &Files, name: &str) -> Doc {
+    Doc::parse(files.get(name).map_or("", String::as_str))
+}
+
+fn put(files: &mut Files, name: &str, d: &Doc) {
+    files.insert(name.to_string(), d.text());
+}
+
+fn section_of<'a>(p: &'a Project, beat: &BeatId) -> Option<&'a SectionId> {
+    p.sequence
+        .iter()
+        .find(|s| p.sections[*s].beats.contains(beat))
+}
+
+fn beat_of(p: &Project, k: usize, s: &str) -> Result<BeatId, Reject> {
+    let b = BeatId::parse(s).map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+    if p.beats.contains_key(&b) {
+        Ok(b)
+    } else {
+        Err(rej(
+            k,
+            "invalid",
+            format!("节拍 {b} 不存在"),
+            Some("先用 view 看现有的节拍"),
+        ))
+    }
+}
+
+fn section_id(p: &Project, k: usize, s: &str) -> Result<SectionId, Reject> {
+    let sid = SectionId::parse(s).map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+    if p.sections.contains_key(&sid) {
+        Ok(sid)
+    } else {
+        Err(rej(k, "invalid", format!("段落 {sid} 不存在"), None))
+    }
+}
+
+fn not_frozen(p: &Project, k: usize, sid: &SectionId) -> Result<(), Reject> {
+    if p.frozen.contains_key(sid) {
+        Err(rej(
+            k,
+            "forbidden",
+            format!("段落 {sid} 已冻结，归 L1 所有"),
+            Some("不能直接改冻结段；可以提议解冻，由人决定"),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn beat_not_frozen(p: &Project, k: usize, b: &BeatId) -> Result<(), Reject> {
+    match section_of(p, b) {
+        Some(sid) => not_frozen(p, k, sid),
+        None => Ok(()),
+    }
+}
+
+/// 改行内流式映射里的一个字段；块写法时改（或加）子键。
+fn edit_field(
+    files: &mut Files,
+    k: usize,
+    file: &str,
+    path: &[&str],
+    field: &str,
+    value: &str,
+) -> Result<(), Reject> {
+    let mut d = doc(files, file);
+    let where_ = path.join(".");
+    let i = d
+        .find(path)
+        .ok_or_else(|| rej(k, "invalid", format!("{file} 里找不到 {where_}"), None))?;
+    let inline = d.inline_value(i).unwrap_or_default();
+    if inline.is_empty() {
+        let mut full = path.to_vec();
+        full.push(field);
+        match d.find(&full) {
+            Some(j) => d
+                .set_inline(j, value)
+                .map_err(|e| rej(k, "invalid", e, None))?,
+            None => {
+                d.insert(Some(i), field, value);
+            }
+        }
+    } else {
+        let mut m = parse_map(&inline).ok_or_else(|| {
+            rej(
+                k,
+                "invalid",
+                format!("{file} 的 {where_} 不是行内写法 {{a: b}}，请手动修改"),
+                None,
+            )
+        })?;
+        map_set(&mut m, field, value);
+        d.set_inline(i, &format_map(&m))
+            .map_err(|e| rej(k, "invalid", e, None))?;
+    }
+    put(files, file, &d);
+    Ok(())
+}
+
+/// 改 structure.yaml 里的行内列表（`sequence: [..]`、`beats: [..]`）。
+fn edit_seq(
+    files: &mut Files,
+    k: usize,
+    path: &[&str],
+    f: impl FnOnce(&mut Vec<String>),
+) -> Result<(), Reject> {
+    let mut d = doc(files, "structure.yaml");
+    let where_ = path.join(".");
+    let i = d.find(path).ok_or_else(|| {
+        rej(
+            k,
+            "invalid",
+            format!("structure.yaml 里找不到 {where_}"),
+            None,
+        )
+    })?;
+    let inline = d.inline_value(i).unwrap_or_default();
+    let mut items = parse_seq(&inline).ok_or_else(|| {
+        rej(
+            k,
+            "invalid",
+            format!("structure.yaml 的 {where_} 不是行内列表 [a, b]，请手动修改"),
+            None,
+        )
+    })?;
+    f(&mut items);
+    d.set_inline(i, &format_seq(&items))
+        .map_err(|e| rej(k, "invalid", e, None))?;
+    put(files, "structure.yaml", &d);
+    Ok(())
+}
+
+fn visual_target(s: &str) -> Option<(&str, usize)> {
+    let (b, rest) = s.split_once(".visual[")?;
+    let i = rest.strip_suffix(']')?;
+    if i.is_empty() || !i.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((b, i.parse().ok()?))
+}
+
+fn need_value<'a>(k: usize, value: &'a Option<String>, what: &str) -> Result<&'a str, Reject> {
+    value
+        .as_deref()
+        .ok_or_else(|| rej(k, "invalid", format!("{what} 不能为空"), None))
+}
+
+fn apply_set(
+    p: &Project,
+    files: &mut Files,
+    k: usize,
+    target: &str,
+    value: &Option<String>,
+) -> Result<Risk, Reject> {
+    if let Some(field) = target.strip_prefix("intent.duration") {
+        let field = match field {
+            "" | ".target" => "target",
+            ".tol" => "tol",
+            _ => return Err(rej(k, "invalid", format!("不认识的目标 {target}"), None)),
+        };
+        let v = need_value(k, value, "L4 时长")?;
+        edit_field(files, k, "intent.yaml", &["duration"], field, &q(v))?;
+        return Ok(Risk::High);
+    }
+    let pause = target
+        .strip_suffix(".pause.flex")
+        .map(|b| (b, "flex"))
+        .or_else(|| target.strip_suffix(".pause").map(|b| (b, "after")));
+    if let Some((beat, field)) = pause {
+        let bid = beat_of(p, k, beat)?;
+        beat_not_frozen(p, k, &bid)?;
+        let v = need_value(k, value, "停顿")?;
+        edit_field(
+            files,
+            k,
+            "content.yaml",
+            &["beats", beat, "pause"],
+            field,
+            &q(v),
+        )?;
+        return Ok(Risk::Low);
+    }
+    if let Some(sec) = target.strip_suffix(".budget") {
+        let sid = section_id(p, k, sec)?;
+        not_frozen(p, k, &sid)?;
+        let mut d = doc(files, "structure.yaml");
+        let sec_line = d.find(&["sections", sec]).ok_or_else(|| {
+            rej(
+                k,
+                "invalid",
+                format!("structure.yaml 里找不到 sections.{sec}"),
+                None,
+            )
+        })?;
+        match (d.find(&["sections", sec, "budget"]), value) {
+            (Some(i), Some(v)) => d
+                .set_inline(i, &q(v))
+                .map_err(|e| rej(k, "invalid", e, None))?,
+            (Some(i), None) => d.remove_block(i),
+            (None, Some(v)) => {
+                d.insert(Some(sec_line), "budget", &q(v));
+            }
+            (None, None) => {}
+        }
+        put(files, "structure.yaml", &d);
+        return Ok(Risk::Medium);
+    }
+    Err(rej(
+        k,
+        "invalid",
+        format!("不认识的目标 {target}"),
+        Some("可以改：S2.b1.pause、S2.b1.pause.flex、S2.budget、intent.duration、intent.duration.tol"),
+    ))
+}
+
+fn apply_remove(p: &Project, files: &mut Files, k: usize, target: &str) -> Result<Risk, Reject> {
+    let bid = if target.starts_with("n:") {
+        p.beats
+            .iter()
+            .find(|(_, b)| {
+                b.voice
+                    .as_ref()
+                    .is_some_and(|v| v.narration.as_str() == target)
+            })
+            .map(|(id, _)| id.clone())
+            .ok_or_else(|| rej(k, "invalid", format!("没有节拍用到旁白 {target}"), None))?
+    } else {
+        beat_of(p, k, target)?
+    };
+    let sid = section_of(p, &bid)
+        .cloned()
+        .ok_or_else(|| rej(k, "invalid", format!("节拍 {bid} 不属于任何段落"), None))?;
+    not_frozen(p, k, &sid)?;
+    if p.sections[&sid].beats.len() == 1 {
+        return Err(rej(
+            k,
+            "unsupported",
+            format!("{bid} 是段落 {sid} 的最后一个节拍；删整个段落这一轮还不支持"),
+            Some("改用 set 调整这个段落，或请人手动删除段落"),
+        ));
+    }
+    let narration = p.beats[&bid].voice.as_ref().map(|v| v.narration.clone());
+    if p.intent
+        .must
+        .iter()
+        .any(|r| Some(&r.narration) == narration.as_ref())
+    {
+        return Err(rej(
+            k,
+            "forbidden",
+            format!("节拍 {bid} 的旁白含 must 词，不能删"),
+            Some("改写其他句子，或请人在 intent.yaml 里解除 must"),
+        ));
+    }
+    let mut blockers: Vec<String> = p
+        .overrides
+        .iter()
+        .filter(|(_, o)| {
+            o.beat == bid
+                || std::iter::once(&o.anchor).chain(&o.alt).any(|a| {
+                    matches!(&a.at, Anchor::Word(w) if Some(&w.narration) == narration.as_ref())
+                })
+        })
+        .map(|(id, _)| id.to_string())
+        .collect();
+    blockers.extend(
+        p.rules
+            .iter()
+            .filter(|(_, r)| r.scope.beat.as_ref() == Some(&bid))
+            .map(|(id, _)| id.to_string()),
+    );
+    if !blockers.is_empty() {
+        return Err(rej(
+            k,
+            "needs_cleanup",
+            format!("节拍 {bid} 上还有补丁或规则：{}", blockers.join("、")),
+            Some("先处理这些补丁和规则；把它们转成失锚待决项要等待决队列（下一轮）"),
+        ));
+    }
+    let mut d = doc(files, "content.yaml");
+    let i = d
+        .find(&["beats", bid.as_str()])
+        .ok_or_else(|| rej(k, "invalid", format!("content.yaml 里找不到 {bid}"), None))?;
+    d.remove_block(i);
+    put(files, "content.yaml", &d);
+    let name = bid.to_string();
+    edit_seq(files, k, &["sections", sid.as_str(), "beats"], |items| {
+        items.retain(|x| unquote(x) != name);
+    })?;
+    Ok(Risk::High)
+}
+
+fn apply_one(p: &Project, files: &mut Files, op: &Op, by: &str, k: usize) -> Result<Risk, Reject> {
+    match op {
+        Op::Set { target, value } => apply_set(p, files, k, target, value),
+        Op::Swap { target, shot } => {
+            let (beat, idx) = visual_target(target).ok_or_else(|| {
+                rej(
+                    k,
+                    "invalid",
+                    format!("`{target}` 应写成 S2.b1.visual[0]"),
+                    None,
+                )
+            })?;
+            let bid = beat_of(p, k, beat)?;
+            beat_not_frozen(p, k, &bid)?;
+            if idx >= p.beats[&bid].visual.len() {
+                return Err(rej(k, "invalid", format!("{bid} 没有 visual[{idx}]"), None));
+            }
+            let sid = ShotId::parse(shot).map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+            if !p.media.shots.contains_key(&sid) {
+                return Err(rej(
+                    k,
+                    "invalid",
+                    format!("镜头 {sid} 不在素材索引中"),
+                    Some("用 query 列出候选镜头"),
+                ));
+            }
+            let mut d = doc(files, "content.yaml");
+            let vi = d.find(&["beats", beat, "visual"]).ok_or_else(|| {
+                rej(
+                    k,
+                    "invalid",
+                    format!("content.yaml 里找不到 {beat}.visual"),
+                    None,
+                )
+            })?;
+            let items = d.items(vi);
+            let j = *items.get(idx).ok_or_else(|| {
+                rej(
+                    k,
+                    "invalid",
+                    format!("content.yaml 里找不到 {target}"),
+                    None,
+                )
+            })?;
+            let mut m = parse_map(&d.item_value(j)).ok_or_else(|| {
+                rej(
+                    k,
+                    "invalid",
+                    format!("{target} 不是行内写法 {{shot: …}}，请手动修改"),
+                    None,
+                )
+            })?;
+            map_set(&mut m, "shot", &q(shot));
+            d.set_item(j, &format_map(&m));
+            put(files, "content.yaml", &d);
+            let human_patch = p
+                .overrides
+                .values()
+                .any(|o| o.beat == bid && o.slot == Slot::Visual(idx) && o.by == "human");
+            Ok(if human_patch && !is_human(by) {
+                Risk::High
+            } else {
+                Risk::Medium
+            })
+        }
+        Op::Move { target, after } => {
+            let sid = section_id(p, k, target)?;
+            not_frozen(p, k, &sid)?;
+            if let Some(a) = after {
+                let aid = section_id(p, k, a)?;
+                if aid == sid {
+                    return Err(rej(k, "invalid", "不能移到自己后面", None));
+                }
+            }
+            let name = sid.to_string();
+            edit_seq(files, k, &["sequence"], |items| {
+                if let Some(pos) = items.iter().position(|x| unquote(x) == name) {
+                    let item = items.remove(pos);
+                    let at = match after {
+                        None => 0,
+                        Some(a) => items
+                            .iter()
+                            .position(|x| unquote(x) == a.as_str())
+                            .map_or(items.len(), |i| i + 1),
+                    };
+                    items.insert(at, item);
+                }
+            })?;
+            Ok(Risk::Medium)
+        }
+        Op::Remove { target } => apply_remove(p, files, k, target),
+        Op::Mark { target, id } => {
+            let anchor = Anchor::parse(target, &p.config.fps)
+                .map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+            let Anchor::Offset(shot, off) = anchor else {
+                return Err(rej(k, "invalid", "标记的位置应写成 shot:B.12@+2.4s", None));
+            };
+            let mid = MarkId::parse(id).map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+            if mid.shot() != shot {
+                return Err(rej(
+                    k,
+                    "invalid",
+                    format!("标记 {mid} 应属于 {}", mid.shot()),
+                    None,
+                ));
+            }
+            if p.media.marks.contains_key(&mid) {
+                return Err(rej(k, "invalid", format!("标记 {mid} 已经存在"), None));
+            }
+            let s =
+                p.media.shots.get(&shot).ok_or_else(|| {
+                    rej(k, "invalid", format!("镜头 {shot} 不在素材索引中"), None)
+                })?;
+            if off < Tick::ZERO || off >= s.duration() {
+                return Err(rej(k, "invalid", "标记位置超出镜头长度", None));
+            }
+            let at = s.src_in + off;
+            let mut d = doc(files, "media/index.yaml");
+            let marks = match d.find(&["marks"]) {
+                Some(i) => i,
+                None => d.insert(None, "marks", ""),
+            };
+            let value = format_map(&[
+                ("shot".to_string(), q(shot.as_str())),
+                ("at".to_string(), q(&format_duration(at))),
+                ("by".to_string(), q(by)),
+            ]);
+            d.insert(Some(marks), id, &value);
+            put(files, "media/index.yaml", &d);
+            Ok(Risk::Low)
+        }
+        Op::Anchor { target, at, offset } => {
+            let oid =
+                OverrideId::parse(target).map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+            let ov = p
+                .overrides
+                .get(&oid)
+                .ok_or_else(|| rej(k, "invalid", format!("补丁 {oid} 不存在"), None))?;
+            beat_not_frozen(p, k, &ov.beat)?;
+            Anchor::parse(at, &p.config.fps).map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+            if let Some(o) = offset {
+                parse_duration(o, Some(&p.config.fps))
+                    .map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+            }
+            let mut items = vec![("at".to_string(), q(at))];
+            if let Some(o) = offset {
+                items.push(("offset".to_string(), q(o)));
+            }
+            let mut d = doc(files, "overrides.yaml");
+            let i = d.find(&[target, "anchor"]).ok_or_else(|| {
+                rej(
+                    k,
+                    "invalid",
+                    format!("overrides.yaml 里找不到 {target}.anchor"),
+                    None,
+                )
+            })?;
+            if d.inline_value(i).unwrap_or_default().is_empty() {
+                return Err(rej(
+                    k,
+                    "invalid",
+                    format!("{target}.anchor 不是行内写法，请手动修改"),
+                    None,
+                ));
+            }
+            d.set_inline(i, &format_map(&items))
+                .map_err(|e| rej(k, "invalid", e, None))?;
+            put(files, "overrides.yaml", &d);
+            Ok(if ov.by == "human" && !is_human(by) {
+                Risk::High
+            } else {
+                Risk::Low
+            })
+        }
+        Op::AddRule {
+            id,
+            scope,
+            action,
+            examples,
+        } => {
+            let rid = RuleId::parse(id).map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+            if p.rules.contains_key(&rid) {
+                return Err(rej(k, "invalid", format!("规则 {rid} 已经存在"), None));
+            }
+            let flow = |m: &BTreeMap<String, String>| {
+                let items: Vec<(String, String)> = m.iter().map(|(a, b)| (q(a), q(b))).collect();
+                format_map(&items)
+            };
+            let mut d = doc(files, "rules.yaml");
+            let r = d.insert(None, id, "");
+            d.insert(Some(r), "scope", &flow(scope));
+            d.insert(Some(r), "do", &flow(action));
+            d.insert(Some(r), "by", &q(by));
+            if !examples.is_empty() {
+                let ex: Vec<String> = examples.iter().map(|e| q(e)).collect();
+                d.insert(Some(r), "examples", &format_seq(&ex));
+            }
+            put(files, "rules.yaml", &d);
+            Ok(Risk::Medium)
+        }
+        Op::Retext { .. } | Op::Brief { .. } | Op::Generate { .. } => Err(rej(
+            k,
+            "unsupported",
+            "这个动词需要生成管线（TTS、生成素材），这一轮还不支持",
+            Some("先用 swap / set / remove 等动词"),
+        )),
+        Op::Answer { .. } => Err(rej(
+            k,
+            "unsupported",
+            "回答待决项要等待决队列（下一轮）",
+            None,
+        )),
+    }
+}
+
+/// 套用一组操作，得到新的源文件集合。只在内存里改。
+pub struct Applied {
+    pub src: SourceSet,
+    pub risk: Risk,
+    /// 改动过的文件
+    pub files: Vec<String>,
+}
+
+pub fn apply_ops(p: &Project, src: &SourceSet, ops: &[Op], by: &str) -> Result<Applied, Reject> {
+    if ops.is_empty() {
+        return Err(Reject::global("invalid", "变更集里没有操作", None));
+    }
+    let mut files: Files = src
+        .iter()
+        .map(|(n, t)| (n.to_string(), t.to_string()))
+        .collect();
+    let mut risk = Risk::Low;
+    for (k, op) in ops.iter().enumerate() {
+        risk = risk.max(apply_one(p, &mut files, op, by, k)?);
+    }
+    let mut out = SourceSet::default();
+    let mut changed = Vec::new();
+    for (n, t) in &files {
+        if src.get(n) != Some(t.as_str()) {
+            changed.push(n.clone());
+        }
+        out.insert(n, t.clone());
+    }
+    if changed.is_empty() {
+        return Err(Reject::global("invalid", "这些操作没有改变任何内容", None));
+    }
+    if let Err(errs) = load(&out) {
+        let msgs: Vec<String> = errs.0.iter().take(5).map(ToString::to_string).collect();
+        return Err(Reject::global(
+            "invalid",
+            format!("改完后工程无效：{}", msgs.join("；")),
+            Some("检查操作的值是否合法，例如停顿必须在 flex 区间内"),
+        ));
+    }
+    Ok(Applied {
+        src: out,
+        risk,
+        files: changed,
+    })
+}
+
+fn report_of(src: &SourceSet) -> Result<Value, Reject> {
+    let out = compile(src).map_err(|e| Reject::global("invalid", e.to_string(), None))?;
+    let bytes = out
+        .files
+        .get(REPORT)
+        .ok_or_else(|| Reject::global("invalid", "编译没有产出求解报告", None))?;
+    serde_json::from_slice(bytes).map_err(|e| Reject::global("invalid", e.to_string(), None))
+}
+
+fn cost_terms(r: &Value) -> BTreeMap<String, i64> {
+    r["cost"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| Some((x[0].as_str()?.to_string(), x[1].as_i64()?)))
+        .collect()
+}
+
+fn codes(r: &Value, field: &str) -> Vec<String> {
+    let mut v: Vec<String> = r[field]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["code"].as_str().map(str::to_string))
+        .collect();
+    v.sort();
+    v
+}
+
+/// 影响摘要：时长、状态、变化的区、代价变化、冲突变化。
+fn impact(before: &Value, after: &Value) -> Value {
+    let tb = before["total"].as_i64().unwrap_or(0);
+    let ta = after["total"].as_i64().unwrap_or(0);
+    let mut keys: Vec<String> = Vec::new();
+    for r in [before, after] {
+        if let Some(m) = r["sections"].as_object() {
+            keys.extend(m.keys().cloned());
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    let sections: Vec<&String> = keys
+        .iter()
+        .filter(|k| before["sections"][k.as_str()]["hash"] != after["sections"][k.as_str()]["hash"])
+        .collect();
+    let (cb, ca) = (cost_terms(before), cost_terms(after));
+    let mut cost = serde_json::Map::new();
+    for (name, a) in &ca {
+        let d = a - cb.get(name).copied().unwrap_or(0);
+        if d != 0 {
+            cost.insert(name.clone(), json!(d));
+        }
+    }
+    let (xb, xa) = (codes(before, "conflicts"), codes(after, "conflicts"));
+    let added: Vec<&String> = xa.iter().filter(|c| !xb.contains(c)).collect();
+    let removed: Vec<&String> = xb.iter().filter(|c| !xa.contains(c)).collect();
+    // 警告（例如同一段素材重复使用）不阻塞，但 AI 必须看得到
+    let (wb, wa) = (codes(before, "warnings"), codes(after, "warnings"));
+    let w_added: Vec<&String> = wa.iter().filter(|c| !wb.contains(c)).collect();
+    let w_removed: Vec<&String> = wb.iter().filter(|c| !wa.contains(c)).collect();
+    json!({
+        "status": [before["status"], after["status"]],
+        "total": [tb, ta],
+        "delta": ta - tb,
+        "sections_changed": sections,
+        "cost_delta": cost,
+        "conflicts_added": added,
+        "conflicts_removed": removed,
+        "warnings_added": w_added,
+        "warnings_removed": w_removed,
+    })
+}
+
+/// 提出变更集：不改任何源文件。
+pub fn propose(src: &SourceSet, ops: Vec<Op>, by: &str, intent: &str) -> Result<Proposal, Reject> {
+    if !valid_author(by) {
+        return Err(Reject::global(
+            "invalid",
+            format!("未知作者 `{by}`"),
+            Some("可选：human、ai、ai:<名字>"),
+        ));
+    }
+    let p = load(src).map_err(|e| {
+        Reject::global(
+            "invalid",
+            format!("工程本身无效：{e}"),
+            Some("先运行 clip validate"),
+        )
+    })?;
+    let applied = apply_ops(&p, src, &ops, by)?;
+    let before = report_of(src)?;
+    let after = report_of(&applied.src)?;
+    let base = version(src);
+    Ok(Proposal {
+        format: 1,
+        id: change_id(&base, by, &ops),
+        base,
+        by: by.to_string(),
+        intent: intent.to_string(),
+        ops,
+        risk: applied.risk,
+        files: applied.files,
+        impact: impact(&before, &after),
+    })
+}
+
+#[derive(Debug)]
+pub enum Outcome {
+    /// 生效：要写回的文件和生效后的版本
+    Applied {
+        files: BTreeMap<String, String>,
+        after: String,
+    },
+    /// 进入人工审阅
+    Pending,
+}
+
+/// 提交变更集。`reviewed` 为真表示人已经审阅接受。
+pub fn commit(src: &SourceSet, prop: &Proposal, reviewed: bool) -> Result<Outcome, Reject> {
+    let cur = version(src);
+    if cur != prop.base {
+        return Err(Reject::global(
+            "stale",
+            format!("工程已经变了：提案基于 {}，当前是 {cur}", prop.base),
+            Some("先看最新的工程状态，再重新 propose"),
+        ));
+    }
+    if prop.needs_review() && !reviewed {
+        return Ok(Outcome::Pending);
+    }
+    let p = load(src).map_err(|e| Reject::global("invalid", format!("工程本身无效：{e}"), None))?;
+    let applied = apply_ops(&p, src, &prop.ops, &prop.by)?;
+    let after = version(&applied.src);
+    let files = applied
+        .files
+        .iter()
+        .filter_map(|n| applied.src.get(n).map(|t| (n.clone(), t.to_string())))
+        .collect();
+    Ok(Outcome::Applied { files, after })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> SourceSet {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../golden/fixtures/min_explainer");
+        SourceSet::read_dir(&dir).unwrap()
+    }
+
+    fn set(target: &str, value: &str) -> Op {
+        Op::Set {
+            target: target.into(),
+            value: Some(value.into()),
+        }
+    }
+
+    fn changed_lines(a: &str, b: &str) -> usize {
+        assert_eq!(a.lines().count(), b.lines().count());
+        a.lines().zip(b.lines()).filter(|(x, y)| x != y).count()
+    }
+
+    #[test]
+    fn set_pause_changes_one_line_and_keeps_comments() {
+        let src = fixture();
+        let prop = propose(&src, vec![set("S2.b2.pause", "0.8s")], "ai", "").unwrap();
+        assert_eq!(prop.risk, Risk::Low);
+        assert_eq!(prop.files, vec!["content.yaml".to_string()]);
+        assert!(!prop.needs_review());
+        let p = load(&src).unwrap();
+        let a = apply_ops(&p, &src, &prop.ops, "ai").unwrap();
+        let before = src.get("content.yaml").unwrap();
+        let after = a.src.get("content.yaml").unwrap();
+        assert_eq!(changed_lines(before, after), 1);
+        assert!(after.contains("# 不与 S1 重复使用"));
+        assert!(after.contains("pause: {after: 0.8s, flex: 0.2s..1.0s}"));
+    }
+
+    #[test]
+    fn same_proposal_same_id_and_review_flow() {
+        let src = fixture();
+        let swap = vec![Op::Swap {
+            target: "S2.b1.visual[0]".into(),
+            shot: "shot:A.1".into(),
+        }];
+        let a = propose(&src, swap.clone(), "ai", "").unwrap();
+        let b = propose(&src, swap, "ai", "").unwrap();
+        assert_eq!(a.id, b.id);
+        assert_eq!(a.risk, Risk::Medium);
+        assert_eq!(
+            a.impact["warnings_added"],
+            json!(["source_reuse"]),
+            "和 S1 用了同一段素材"
+        );
+        assert!(matches!(commit(&src, &a, false).unwrap(), Outcome::Pending));
+        let Outcome::Applied { files, after } = commit(&src, &a, true).unwrap() else {
+            panic!("审阅接受后应生效");
+        };
+        assert_eq!(files.len(), 1);
+        let mut changed = src.clone();
+        changed.insert("content.yaml", files["content.yaml"].clone());
+        assert_eq!(version(&changed), after);
+        assert_eq!(commit(&changed, &a, true).unwrap_err().code, "stale");
+    }
+
+    #[test]
+    fn human_commit_applies_directly() {
+        let src = fixture();
+        let prop = propose(&src, vec![set("S2.budget", "7s")], "human", "收紧").unwrap();
+        assert_eq!(prop.risk, Risk::Medium);
+        assert!(matches!(
+            commit(&src, &prop, false).unwrap(),
+            Outcome::Applied { .. }
+        ));
+    }
+
+    #[test]
+    fn remove_rules() {
+        let src = fixture();
+        let must = propose(
+            &src,
+            vec![Op::Remove {
+                target: "S2.b1".into(),
+            }],
+            "human",
+            "",
+        );
+        assert_eq!(must.unwrap_err().code, "forbidden");
+        let patched = propose(
+            &src,
+            vec![Op::Remove {
+                target: "n:S2.2".into(),
+            }],
+            "human",
+            "",
+        );
+        assert_eq!(patched.unwrap_err().code, "needs_cleanup");
+        let last = propose(
+            &src,
+            vec![Op::Remove {
+                target: "n:S1.1".into(),
+            }],
+            "ai",
+            "",
+        );
+        assert_eq!(last.unwrap_err().code, "unsupported");
+        // 去掉 S2.b2 上的补丁和规则后就能删
+        let mut clean = src.clone();
+        let ov = src.get("overrides.yaml").unwrap();
+        let cut = ov.find("# 挂在素材内偏移上").unwrap();
+        clean.insert("overrides.yaml", ov[..cut].to_string());
+        clean.insert("rules.yaml", "{}\n".to_string());
+        let ok = propose(
+            &clean,
+            vec![Op::Remove {
+                target: "S2.b2".into(),
+            }],
+            "ai",
+            "",
+        )
+        .unwrap();
+        assert_eq!(ok.risk, Risk::High);
+        assert!(ok.needs_review());
+        let p = load(&clean).unwrap();
+        let a = apply_ops(&p, &clean, &ok.ops, "ai").unwrap();
+        assert!(a
+            .src
+            .get("structure.yaml")
+            .unwrap()
+            .contains("beats: [S2.b1]"));
+        assert!(!a.src.get("content.yaml").unwrap().contains("S2.b2:"));
+    }
+
+    #[test]
+    fn mark_rule_anchor_and_intent() {
+        let src = fixture();
+        let mark = propose(
+            &src,
+            vec![Op::Mark {
+                target: "shot:B.3@+1s".into(),
+                id: "mk:B.3.chart".into(),
+            }],
+            "ai",
+            "",
+        )
+        .unwrap();
+        assert_eq!(mark.risk, Risk::Low);
+        let mut scope = BTreeMap::new();
+        scope.insert("section".to_string(), "S2".to_string());
+        scope.insert("role".to_string(), "b-roll".to_string());
+        let mut action = BTreeMap::new();
+        action.insert("cut_on".to_string(), "beat.strong".to_string());
+        let rule = propose(
+            &src,
+            vec![Op::AddRule {
+                id: "r:2".into(),
+                scope,
+                action,
+                examples: vec![],
+            }],
+            "ai",
+            "",
+        )
+        .unwrap();
+        assert_eq!(rule.risk, Risk::Medium);
+        let anchor = propose(
+            &src,
+            vec![Op::Anchor {
+                target: "ov2".into(),
+                at: "ev:B.2.1".into(),
+                offset: Some("+2f".into()),
+            }],
+            "ai",
+            "",
+        )
+        .unwrap();
+        assert_eq!(anchor.risk, Risk::High, "AI 改人的补丁");
+        let intent = propose(&src, vec![set("intent.duration", "10s")], "ai", "").unwrap();
+        assert_eq!(intent.risk, Risk::High);
+    }
+
+    #[test]
+    fn invalid_and_unsupported() {
+        let src = fixture();
+        let out_of_flex = propose(&src, vec![set("S2.b2.pause", "5s")], "ai", "");
+        assert_eq!(out_of_flex.unwrap_err().code, "invalid");
+        let retext = propose(
+            &src,
+            vec![Op::Retext {
+                target: "n:S2.1".into(),
+                text: "x".into(),
+            }],
+            "ai",
+            "",
+        );
+        assert_eq!(retext.unwrap_err().code, "unsupported");
+        let noop = propose(&src, vec![set("S2.b2.pause", "0.6s")], "ai", "");
+        assert_eq!(noop.unwrap_err().code, "invalid");
+    }
+
+    #[test]
+    fn move_section() {
+        let src = fixture();
+        let prop = propose(
+            &src,
+            vec![Op::Move {
+                target: "S2".into(),
+                after: None,
+            }],
+            "human",
+            "",
+        )
+        .unwrap();
+        let Outcome::Applied { files, .. } = commit(&src, &prop, false).unwrap() else {
+            panic!();
+        };
+        assert!(files["structure.yaml"].contains("sequence: [S2, S1]"));
+    }
+}

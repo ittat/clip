@@ -1,9 +1,9 @@
-//! 分层剪辑器 CLI（阶段 0）。
+//! 分层剪辑器 CLI。
 //!
 //! 退出码：0 成功 / 1 硬约束冲突、用例失败或有差异 / 2 工程格式错误 / 3 内部错误
 //!
 //! 命令：compile · validate · explain · diff · determinism · golden run/bless ·
-//! freeze · unfreeze · lock accept/check
+//! freeze · unfreeze · lock accept/check · propose · commit · review · history
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -13,6 +13,7 @@ use core_compile::{compile, CompileError, Status};
 use core_store::{remove_source, write_build, write_source, SourceSet, SOLVER_LOCK};
 use serde_json::json;
 
+mod change;
 mod diff;
 mod golden;
 
@@ -21,7 +22,7 @@ pub const EXIT_FORMAT: u8 = 2;
 pub const EXIT_INTERNAL: u8 = 3;
 
 #[derive(Parser)]
-#[command(name = "clip", version, about = "分层剪辑器 CLI（阶段 0）")]
+#[command(name = "clip", version, about = "分层剪辑器 CLI")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -76,6 +77,45 @@ enum Cmd {
     Lock {
         #[command(subcommand)]
         cmd: LockCmd,
+    },
+    /// 提出变更集：在内存里试改并编译，给出影响摘要和风险等级。不改源文件
+    Propose {
+        dir: PathBuf,
+        /// 操作文件：JSON（数组或单个对象）或文本（一行一个操作）
+        #[arg(long = "ops")]
+        ops_file: Option<PathBuf>,
+        /// 一个文本写法的操作，可以重复，例如 --op "set S2.b2.pause 0.8s"
+        #[arg(long)]
+        op: Vec<String>,
+        /// 作者：human、ai、ai:<名字>
+        #[arg(long, default_value = "human")]
+        by: String,
+        /// 这次修改想做什么（记入历史）
+        #[arg(long, default_value = "")]
+        intent: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 提交变更集：版本必须没变；AI 的中、高风险变更进入人工审阅
+    Commit {
+        dir: PathBuf,
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 审阅 AI 的变更集：不带参数列出；accept / reject <ID>
+    Review {
+        dir: PathBuf,
+        action: Option<String>,
+        id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 列出生效过的变更集
+    History {
+        dir: PathBuf,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -134,6 +174,22 @@ fn main() -> ExitCode {
         Cmd::Lock {
             cmd: LockCmd::Check { dir },
         } => lock_check(&dir),
+        Cmd::Propose {
+            dir,
+            ops_file,
+            op,
+            by,
+            intent,
+            json,
+        } => change::propose_cmd(&dir, ops_file.as_deref(), &op, &by, &intent, json),
+        Cmd::Commit { dir, id, json } => change::commit_cmd(&dir, &id, json),
+        Cmd::Review {
+            dir,
+            action,
+            id,
+            json,
+        } => change::review_cmd(&dir, action.as_deref(), id.as_deref(), json),
+        Cmd::History { dir, json } => change::history_cmd(&dir, json),
     }
 }
 
