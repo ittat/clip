@@ -158,6 +158,7 @@ fn evaluate(src: &SourceSet, p: &Project, c: &Value, pos: usize, opt: &Value) ->
                     o["risk"] = json!(prop.risk);
                     o["resolves"] = json!(resolves);
                     o["delta"] = prop.impact["delta"].clone();
+                    o["adds"] = prop.impact["conflicts_added"].clone();
                 }
                 Err(r) => {
                     o["status"] = json!(r.code);
@@ -390,11 +391,8 @@ mod tests {
         assert_eq!(a["status"], "ok");
         assert_eq!(a["resolves"], true);
         assert_eq!(a["risk"], "high");
-        assert_eq!(
-            opt(over, "B")["status"],
-            "unsupported",
-            "删整个开场段这一轮不支持"
-        );
+        assert_eq!(opt(over, "B")["status"], "ok", "删整个开场段");
+        assert_eq!(opt(over, "B")["risk"], "high");
         assert_eq!(opt(over, "C")["status"], "manual");
         let div = item(&items, "q:anchor_diverged:ov2");
         assert_eq!(div["decidable"], "judgment");

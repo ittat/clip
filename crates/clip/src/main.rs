@@ -4,7 +4,7 @@
 //!
 //! 命令：compile · validate · explain · diff · determinism · golden run/bless ·
 //! freeze · unfreeze · lock accept/check · propose · commit · review · history ·
-//! onboard · view · query · queue · answer
+//! onboard · view · query · inspect · queue · answer · mcp
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -17,6 +17,7 @@ use serde_json::json;
 mod change;
 mod diff;
 mod golden;
+mod mcp;
 mod tools;
 
 pub const EXIT_CONFLICT: u8 = 1;
@@ -146,6 +147,10 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// 看一个对象的细节：段落、节拍、旁白、镜头、补丁、规则
+    Inspect { dir: PathBuf, target: String },
+    /// MCP 服务（协议 2026-07-28，stdio）：给 AI 客户端用，8 个工具
+    Mcp { dir: PathBuf },
     /// 待决队列：不带参数列出；sync 写回 queue.yaml
     Queue {
         dir: PathBuf,
@@ -245,6 +250,8 @@ fn main() -> ExitCode {
         } => tools::view_cmd(&dir, section.as_deref(), max_chars, json),
         Cmd::Query { dir, slot, n, json } => tools::query_cmd(&dir, &slot, n, json),
         Cmd::Queue { dir, action, json } => tools::queue_cmd(&dir, action.as_deref(), json),
+        Cmd::Inspect { dir, target } => tools::inspect_cmd(&dir, &target),
+        Cmd::Mcp { dir } => mcp::run(&dir),
         Cmd::Answer {
             dir,
             item,

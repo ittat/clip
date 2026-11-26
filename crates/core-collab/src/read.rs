@@ -255,7 +255,7 @@ const VERBS: &str = r#"
   set      {"op":"set","target":"S2.b1.pause","value":"0.3s"}    目标：<节拍>.pause / .pause.flex · <段>.budget · intent.duration / .tol
   swap     {"op":"swap","target":"S2.b1.visual[0]","shot":"shot:A.2"}
   move     {"op":"move","target":"S2","after":"S1"}              after 为 null 表示移到最前
-  remove   {"op":"remove","target":"S2.b2"}                      也可以写旁白 ID n:S2.2
+  remove   {"op":"remove","target":"S2.b2"}                      也可以写旁白 n:S2.2 或段落 S1
   mark     {"op":"mark","target":"shot:B.3@+1s","id":"mk:B.3.chart"}
   anchor   {"op":"anchor","target":"ov2","at":"ev:B.2.1","offset":"+2f"}
   add_rule {"op":"add_rule","id":"r:2","scope":{"section":"S2"},"do":{"cut_on":"beat.strong"}}
@@ -456,6 +456,188 @@ pub fn query(src: &SourceSet, slot: &str, n: usize) -> Result<Value, Reject> {
     }))
 }
 
+fn yaml_json(src: &SourceSet, name: &str) -> Value {
+    serde_json::to_value(yaml(src, name)).unwrap_or(Value::Null)
+}
+
+fn tk(t: Tick) -> Value {
+    json!({"flicks": t.0, "s": secs(t.0)})
+}
+
+/// 看一个对象的细节（文字结构，不抽帧）：段落 `S2`、节拍 `S2.b1`、旁白 `n:S2.1`、
+/// 镜头 `shot:B.2`、补丁 `ov2`、规则 `r:1`。
+pub fn inspect(src: &SourceSet, target: &str) -> Result<Value, Reject> {
+    let p = load_ok(src)?;
+    let r = report_of(src)?;
+    let not_found = || {
+        Reject::global(
+            "invalid",
+            format!("找不到 `{target}`"),
+            Some("可以看：段落 S2、节拍 S2.b1、旁白 n:S2.1、镜头 shot:B.2、补丁 ov2、规则 r:1"),
+        )
+    };
+    if let Ok(sid) = SectionId::parse(target) {
+        if !p.sections.contains_key(&sid) {
+            return Err(not_found());
+        }
+        let text = view(src, Some(target), 8000)?;
+        return Ok(json!({
+            "kind": "section",
+            "target": target,
+            "solve": r["sections"][target],
+            "text": text,
+        }));
+    }
+    if let Ok(bid) = BeatId::parse(target) {
+        if !p.beats.contains_key(&bid) {
+            return Err(not_found());
+        }
+        let prefix = format!("{target}.");
+        let patches: serde_json::Map<String, Value> = r["patches"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, v)| v["target"].as_str().is_some_and(|t| t.starts_with(&prefix)))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let clip_prefix = format!("{target}/");
+        let rules: serde_json::Map<String, Value> = r["rules"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, v)| {
+                v["clips"].as_array().into_iter().flatten().any(|c| {
+                    c["clip"]
+                        .as_str()
+                        .is_some_and(|x| x.starts_with(&clip_prefix))
+                })
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        return Ok(json!({
+            "kind": "beat",
+            "target": target,
+            "section": section_of_beat(&p, &bid),
+            "content": yaml_json(src, "content.yaml")["beats"][target],
+            "solve": r["beats"][target],
+            "patches": patches,
+            "rules": rules,
+        }));
+    }
+    if let Ok(nid) = NarrationId::parse(target) {
+        let n = p.narration.get(&nid).ok_or_else(not_found)?;
+        let words: Vec<Value> = p
+            .tts
+            .get(&nid)
+            .map(|t| {
+                t.words
+                    .iter()
+                    .map(|w| json!({"i": w.index, "txt": w.text, "t0": tk(w.t0), "t1": tk(w.t1)}))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let must: Vec<String> = p
+            .intent
+            .must
+            .iter()
+            .filter(|m| m.narration == nid)
+            .map(|m| format!("{}.w{}..w{}", m.narration, m.first, m.last))
+            .collect();
+        let used_by: Vec<&str> = p
+            .beats
+            .iter()
+            .filter(|(_, b)| b.voice.as_ref().is_some_and(|v| v.narration == nid))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        return Ok(json!({
+            "kind": "narration",
+            "target": target,
+            "text": plain(&n.text),
+            "source_text": n.text,
+            "voice": n.voice,
+            "dur": p.tts.get(&nid).map(|t| tk(t.dur)),
+            "words": words,
+            "must": must,
+            "used_by": used_by,
+        }));
+    }
+    if let Ok(shot) = ShotId::parse(target) {
+        let sh = p.media.shots.get(&shot).ok_or_else(not_found)?;
+        let events: Vec<Value> = p
+            .media
+            .events
+            .iter()
+            .filter(|(_, e)| e.shot == shot)
+            .map(|(id, e)| json!({"id": id.as_str(), "kind": e.kind, "at": tk(e.at), "in_shot": tk(e.at - sh.src_in)}))
+            .collect();
+        let marks: Vec<Value> = p
+            .media
+            .marks
+            .iter()
+            .filter(|(_, m)| m.shot == shot)
+            .map(|(id, m)| json!({"id": id.as_str(), "by": m.by, "at": tk(m.at), "in_shot": tk(m.at - sh.src_in)}))
+            .collect();
+        let mut used_by = Vec::new();
+        for (bid, b) in &p.beats {
+            for (i, v) in b.visual.iter().enumerate() {
+                if v.shot == shot {
+                    used_by.push(format!("{bid}.visual[{i}]"));
+                }
+            }
+        }
+        return Ok(json!({
+            "kind": "shot",
+            "target": target,
+            "src": sh.src,
+            "in": tk(sh.src_in),
+            "out": tk(sh.src_out),
+            "dur": tk(sh.duration()),
+            "desc": yaml_json(src, "media/index.yaml")["shots"][target]["desc"],
+            "events": events,
+            "marks": marks,
+            "used_by": used_by,
+        }));
+    }
+    if let Ok(oid) = OverrideId::parse(target) {
+        if !p.overrides.contains_key(&oid) {
+            return Err(not_found());
+        }
+        let conflicts: Vec<Value> = r["conflicts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c["override"] == target)
+            .cloned()
+            .collect();
+        return Ok(json!({
+            "kind": "override",
+            "target": target,
+            "source": yaml_json(src, "overrides.yaml")[target],
+            "solve": r["patches"][target],
+            "conflicts": conflicts,
+        }));
+    }
+    if let Ok(rid) = RuleId::parse(target) {
+        if !p.rules.contains_key(&rid) {
+            return Err(not_found());
+        }
+        return Ok(json!({
+            "kind": "rule",
+            "target": target,
+            "source": yaml_json(src, "rules.yaml")[target],
+            "solve": r["rules"][target],
+        }));
+    }
+    Err(not_found())
+}
+
+fn section_of_beat(p: &Project, b: &BeatId) -> Option<String> {
+    p.sequence
+        .iter()
+        .find(|s| p.sections[*s].beats.contains(b))
+        .map(ToString::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,6 +676,28 @@ mod tests {
         assert!(o.contains("n:S2.1.w1..w4（其实/这个/计划/从）"));
         assert!(o.contains("ov1、ov2、ov3"));
         assert!(o.contains("阻塞 0"));
+    }
+
+    #[test]
+    fn inspect_objects() {
+        let src = test_fixture();
+        let b = inspect(&src, "S2.b1").unwrap();
+        assert_eq!(b["section"], "S2");
+        assert!(b["patches"]["ov1"].is_object() && b["patches"]["ov2"].is_object());
+        assert!(b["patches"]["ov3"].is_null());
+        let n = inspect(&src, "n:S2.1").unwrap();
+        assert_eq!(n["text"], "其实，这个计划从一开始就注定失败了。");
+        assert_eq!(n["must"], json!(["n:S2.1.w1..w4"]));
+        assert_eq!(n["words"][4]["txt"], "一开始");
+        let sh = inspect(&src, "shot:B.2").unwrap();
+        assert_eq!(sh["events"][0]["id"], "ev:B.2.1");
+        assert_eq!(sh["events"][0]["in_shot"]["s"], "1.48s");
+        assert_eq!(sh["used_by"], json!(["S2.b1.visual[1]"]));
+        assert_eq!(inspect(&src, "ov2").unwrap()["source"]["by"], "human");
+        assert_eq!(inspect(&src, "r:1").unwrap()["kind"], "rule");
+        assert_eq!(inspect(&src, "S2").unwrap()["kind"], "section");
+        assert_eq!(inspect(&src, "ov9").unwrap_err().code, "invalid");
+        assert_eq!(inspect(&src, "zzz").unwrap_err().code, "invalid");
     }
 
     #[test]

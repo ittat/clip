@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use core_collab::queue::{build, sync_text, QUEUE};
-use core_collab::read::{onboard, query, view};
+use core_collab::read::{inspect, onboard, query, view};
 use core_store::{list_history, write_edited};
 use serde_json::{json, Map, Value};
 
@@ -108,6 +108,15 @@ fn item_text(id: &str, it: &Value) -> String {
         if o["resolves"] == true {
             tail.push_str("，能消除这个冲突");
         }
+        let adds: Vec<&str> = o["adds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !adds.is_empty() {
+            tail.push_str(&format!("，但会新增冲突 {}", adds.join("、")));
+        }
         let rec = if it["recommend"] == o["id"] {
             " ★推荐"
         } else {
@@ -202,5 +211,22 @@ pub fn queue_cmd(dir: &Path, action: Option<&str>, json_out: bool) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+    }
+}
+
+pub fn inspect_cmd(dir: &Path, target: &str) -> ExitCode {
+    let src = match read_src(dir) {
+        Ok(s) => s,
+        Err(c) => return c,
+    };
+    match inspect(&src, target) {
+        Ok(v) => {
+            match v["text"].as_str() {
+                Some(t) => print!("{t}"),
+                None => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
+            }
+            ExitCode::SUCCESS
+        }
+        Err(r) => reject_exit(&r, false),
     }
 }

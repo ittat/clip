@@ -386,33 +386,9 @@ fn apply_set(
     ))
 }
 
-fn apply_remove(p: &Project, files: &mut Files, k: usize, target: &str) -> Result<Risk, Reject> {
-    let bid = if target.starts_with("n:") {
-        p.beats
-            .iter()
-            .find(|(_, b)| {
-                b.voice
-                    .as_ref()
-                    .is_some_and(|v| v.narration.as_str() == target)
-            })
-            .map(|(id, _)| id.clone())
-            .ok_or_else(|| rej(k, "invalid", format!("没有节拍用到旁白 {target}"), None))?
-    } else {
-        beat_of(p, k, target)?
-    };
-    let sid = section_of(p, &bid)
-        .cloned()
-        .ok_or_else(|| rej(k, "invalid", format!("节拍 {bid} 不属于任何段落"), None))?;
-    not_frozen(p, k, &sid)?;
-    if p.sections[&sid].beats.len() == 1 {
-        return Err(rej(
-            k,
-            "unsupported",
-            format!("{bid} 是段落 {sid} 的最后一个节拍；删整个段落这一轮还不支持"),
-            Some("改用 set 调整这个段落，或请人手动删除段落"),
-        ));
-    }
-    let narration = p.beats[&bid].voice.as_ref().map(|v| v.narration.clone());
+/// 删节拍前的检查：不能含 must 词，不能还挂着补丁或规则。
+fn check_removable_beat(p: &Project, k: usize, bid: &BeatId) -> Result<(), Reject> {
+    let narration = p.beats[bid].voice.as_ref().map(|v| v.narration.clone());
     if p.intent
         .must
         .iter()
@@ -429,7 +405,7 @@ fn apply_remove(p: &Project, files: &mut Files, k: usize, target: &str) -> Resul
         .overrides
         .iter()
         .filter(|(_, o)| {
-            o.beat == bid
+            o.beat == *bid
                 || std::iter::once(&o.anchor).chain(&o.alt).any(|a| {
                     matches!(&a.at, Anchor::Word(w) if Some(&w.narration) == narration.as_ref())
                 })
@@ -439,28 +415,176 @@ fn apply_remove(p: &Project, files: &mut Files, k: usize, target: &str) -> Resul
     blockers.extend(
         p.rules
             .iter()
-            .filter(|(_, r)| r.scope.beat.as_ref() == Some(&bid))
+            .filter(|(_, r)| r.scope.beat.as_ref() == Some(bid))
             .map(|(id, _)| id.to_string()),
     );
-    if !blockers.is_empty() {
-        return Err(rej(
+    if blockers.is_empty() {
+        Ok(())
+    } else {
+        Err(rej(
             k,
             "needs_cleanup",
             format!("节拍 {bid} 上还有补丁或规则：{}", blockers.join("、")),
-            Some("先处理这些补丁和规则；把它们转成失锚待决项要等待决队列（下一轮）"),
-        ));
+            Some("先处理这些补丁和规则（改锚点，或请人删掉）"),
+        ))
     }
+}
+
+fn remove_beat_block(files: &mut Files, k: usize, bid: &BeatId) -> Result<(), Reject> {
     let mut d = doc(files, "content.yaml");
     let i = d
         .find(&["beats", bid.as_str()])
         .ok_or_else(|| rej(k, "invalid", format!("content.yaml 里找不到 {bid}"), None))?;
     d.remove_block(i);
     put(files, "content.yaml", &d);
+    Ok(())
+}
+
+/// 删整个段落：它的节拍、structure.yaml 里的定义和 sequence 里的位置。
+fn remove_section(
+    p: &Project,
+    files: &mut Files,
+    k: usize,
+    sid: &SectionId,
+) -> Result<Risk, Reject> {
+    let sec = p
+        .sections
+        .get(sid)
+        .ok_or_else(|| rej(k, "invalid", format!("段落 {sid} 不存在"), None))?;
+    not_frozen(p, k, sid)?;
+    if p.sequence.len() == 1 {
+        return Err(rej(k, "forbidden", "不能删掉唯一的段落", None));
+    }
+    for b in &sec.beats {
+        check_removable_beat(p, k, b)?;
+    }
+    let rules: Vec<String> = p
+        .rules
+        .iter()
+        .filter(|(_, r)| r.scope.section.as_ref() == Some(sid))
+        .map(|(id, _)| id.to_string())
+        .collect();
+    if !rules.is_empty() {
+        return Err(rej(
+            k,
+            "needs_cleanup",
+            format!("段落 {sid} 上还有规则：{}", rules.join("、")),
+            Some("先请人删掉这些规则"),
+        ));
+    }
+    for b in &sec.beats {
+        remove_beat_block(files, k, b)?;
+    }
+    let mut d = doc(files, "structure.yaml");
+    let i = d.find(&["sections", sid.as_str()]).ok_or_else(|| {
+        rej(
+            k,
+            "invalid",
+            format!("structure.yaml 里找不到 sections.{sid}"),
+            None,
+        )
+    })?;
+    d.remove_block(i);
+    put(files, "structure.yaml", &d);
+    let name = sid.to_string();
+    edit_seq(files, k, &["sequence"], |items| {
+        items.retain(|x| unquote(x) != name);
+    })?;
+    Ok(Risk::High)
+}
+
+fn beat_of_narration(p: &Project, target: &str) -> Option<BeatId> {
+    p.beats
+        .iter()
+        .find(|(_, b)| {
+            b.voice
+                .as_ref()
+                .is_some_and(|v| v.narration.as_str() == target)
+        })
+        .map(|(id, _)| id.clone())
+}
+
+/// 删节拍（`S2.b2`）、删句子（`n:S2.2`）或删段落（`S1`）。删掉段落的最后一个节拍 = 删段落。
+fn apply_remove(p: &Project, files: &mut Files, k: usize, target: &str) -> Result<Risk, Reject> {
+    if let Ok(sid) = SectionId::parse(target) {
+        return remove_section(p, files, k, &sid);
+    }
+    let bid = if target.starts_with("n:") {
+        beat_of_narration(p, target)
+            .ok_or_else(|| rej(k, "invalid", format!("没有节拍用到旁白 {target}"), None))?
+    } else {
+        beat_of(p, k, target)?
+    };
+    let sid = section_of(p, &bid)
+        .cloned()
+        .ok_or_else(|| rej(k, "invalid", format!("节拍 {bid} 不属于任何段落"), None))?;
+    not_frozen(p, k, &sid)?;
+    if p.sections[&sid].beats.len() == 1 {
+        return remove_section(p, files, k, &sid);
+    }
+    check_removable_beat(p, k, &bid)?;
+    remove_beat_block(files, k, &bid)?;
     let name = bid.to_string();
     edit_seq(files, k, &["sections", sid.as_str(), "beats"], |items| {
         items.retain(|x| unquote(x) != name);
     })?;
     Ok(Risk::High)
+}
+
+fn section_of_beat_str(p: &Project, s: &str) -> Option<SectionId> {
+    let b = BeatId::parse(s).ok()?;
+    section_of(p, &b).cloned()
+}
+
+/// 一组操作会改到哪些段落（用于租约检查）。`None` = 影响全片（意图、段落顺序、全片规则）
+/// 或者判断不了：这种情况下任何别人的租约都会挡住它。
+pub fn touched(p: &Project, ops: &[Op]) -> Option<std::collections::BTreeSet<SectionId>> {
+    let mut out = std::collections::BTreeSet::new();
+    for op in ops {
+        let s = match op {
+            Op::Set { target, .. } => {
+                if target.starts_with("intent.") {
+                    return None;
+                }
+                match target.strip_suffix(".budget") {
+                    Some(sec) => SectionId::parse(sec).ok(),
+                    None => target
+                        .split(".pause")
+                        .next()
+                        .and_then(|b| section_of_beat_str(p, b)),
+                }
+            }
+            Op::Swap { target, .. } => {
+                visual_target(target).and_then(|(b, _)| section_of_beat_str(p, b))
+            }
+            Op::Remove { target } => {
+                if let Ok(s) = SectionId::parse(target) {
+                    Some(s)
+                } else if target.starts_with("n:") {
+                    beat_of_narration(p, target).and_then(|b| section_of(p, &b).cloned())
+                } else {
+                    section_of_beat_str(p, target)
+                }
+            }
+            Op::Mark { .. } => continue,
+            Op::Anchor { target, .. } => OverrideId::parse(target)
+                .ok()
+                .and_then(|o| p.overrides.get(&o))
+                .and_then(|o| section_of(p, &o.beat).cloned()),
+            Op::AddRule { scope, .. } => {
+                if let Some(sec) = scope.get("section") {
+                    SectionId::parse(sec).ok()
+                } else if let Some(b) = scope.get("beat") {
+                    section_of_beat_str(p, b)
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        out.insert(s?);
+    }
+    Some(out)
 }
 
 fn apply_one(p: &Project, files: &mut Files, op: &Op, by: &str, k: usize) -> Result<Risk, Reject> {
@@ -1019,6 +1143,7 @@ mod tests {
             "",
         );
         assert_eq!(patched.unwrap_err().code, "needs_cleanup");
+        // 删段落的最后一个节拍 = 删整个段落
         let last = propose(
             &src,
             vec![Op::Remove {
@@ -1026,8 +1151,25 @@ mod tests {
             }],
             "ai",
             "",
+        )
+        .unwrap();
+        assert_eq!(last.risk, Risk::High);
+        let p0 = load(&src).unwrap();
+        let a0 = apply_ops(&p0, &src, &last.ops, "ai").unwrap();
+        let st = a0.src.get("structure.yaml").unwrap();
+        assert!(st.contains("sequence: [S2]"));
+        assert!(!st.contains("  S1:"));
+        assert!(st.contains("# sequence 是成片顺序"), "注释不动");
+        assert!(!a0.src.get("content.yaml").unwrap().contains("S1.b1:"));
+        let only = propose(
+            &a0.src,
+            vec![Op::Remove {
+                target: "S2".into(),
+            }],
+            "human",
+            "",
         );
-        assert_eq!(last.unwrap_err().code, "unsupported");
+        assert_eq!(only.unwrap_err().code, "forbidden", "不能删唯一的段落");
         // 去掉 S2.b2 上的补丁和规则后就能删
         let mut clean = src.clone();
         let ov = src.get("overrides.yaml").unwrap();
@@ -1126,6 +1268,45 @@ mod tests {
         assert_eq!(retext.unwrap_err().code, "unsupported");
         let noop = propose(&src, vec![set("S2.b2.pause", "0.6s")], "ai", "");
         assert_eq!(noop.unwrap_err().code, "invalid");
+    }
+
+    #[test]
+    fn touched_sections() {
+        let src = fixture();
+        let p = load(&src).unwrap();
+        let t = |ops: Vec<Op>| {
+            touched(&p, &ops).map(|s| s.iter().map(|x| x.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            t(vec![set("S2.b1.pause.flex", "0.1s..1s")]),
+            Some(vec!["S2".to_string()])
+        );
+        assert_eq!(
+            t(vec![
+                set("S1.budget", "3s"),
+                Op::Anchor {
+                    target: "ov3".into(),
+                    at: "shot:B.3@+2s".into(),
+                    offset: None,
+                },
+            ]),
+            Some(vec!["S1".to_string(), "S2".to_string()])
+        );
+        assert_eq!(t(vec![set("intent.duration", "12s")]), None);
+        assert_eq!(
+            t(vec![Op::Move {
+                target: "S2".into(),
+                after: None,
+            }]),
+            None
+        );
+        assert_eq!(
+            t(vec![Op::Mark {
+                target: "shot:B.3@+1s".into(),
+                id: "mk:B.3.x".into(),
+            }]),
+            Some(vec![])
+        );
     }
 
     #[test]
