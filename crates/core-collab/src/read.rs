@@ -262,6 +262,7 @@ const VERBS: &str = r#"
   answer   {"op":"answer","target":"q:intent_over","option":"A"}
   暂不支持：retext、brief、generate
 风险：低（停顿、标记、锚点）直接生效；中（换镜头、调顺序、预算、规则）和高（删内容、改意图、改人的补丁）要人审阅；
+全片或任一段落的时长变化达到 0.3s 或 3% 时，低风险升为中风险；
 禁止：删 must 词、直接改冻结段
 "#;
 

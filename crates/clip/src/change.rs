@@ -122,6 +122,13 @@ pub(crate) fn impact_text(p: &Proposal) -> String {
         i["status"][0].as_str().unwrap_or("?"),
         i["status"][1].as_str().unwrap_or("?"),
     );
+    if !p.risk_reasons.is_empty() {
+        s.push_str(&format!(
+            "风险按效果定为{}：{}\n",
+            p.risk.text(),
+            p.risk_reasons.join("；")
+        ));
+    }
     let changed = list_text(&i["sections_changed"]);
     if !changed.is_empty() {
         s.push_str(&format!("变化的区：{changed}\n"));
@@ -172,6 +179,7 @@ pub(crate) fn proposal_json(p: &Proposal) -> Value {
         "impact": p.impact,
         "answers": p.answers,
         "comments": p.comments,
+        "risk_reasons": p.risk_reasons,
         "next": p.next(),
     })
 }

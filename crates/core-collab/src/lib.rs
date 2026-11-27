@@ -109,6 +109,9 @@ pub struct Proposal {
     /// 改动的行带着注释：注释原样保留了，但内容可能已经过时
     #[serde(default)]
     pub comments: Vec<Value>,
+    /// 按效果上调风险的原因（时长变化太大）；空 = 风险只由操作类型决定
+    #[serde(default)]
+    pub risk_reasons: Vec<String>,
 }
 
 impl Proposal {
@@ -958,6 +961,54 @@ fn impact(before: &Value, after: &Value) -> Value {
     })
 }
 
+/// 时长变化达到这个绝对值就算“效果大”：0.3s
+const EFFECT_ABS: i64 = FLICKS_PER_SECOND * 3 / 10;
+/// 或者达到原长度的这个百分比：3%
+const EFFECT_PCT: i64 = 3;
+
+/// 按效果定风险：全片或任一段落的时长变化达到 0.3s 或原长度的 3%，低风险升为中风险。
+/// 返回（风险, 原因）。原因总是列出，即使操作本身已经是中、高风险。
+fn effect_risk(base: Risk, before: &Value, after: &Value) -> (Risk, Vec<String>) {
+    let mut items: Vec<(String, i64, i64)> = vec![(
+        "全片".to_string(),
+        before["total"].as_i64().unwrap_or(0),
+        after["total"].as_i64().unwrap_or(0),
+    )];
+    let mut keys: Vec<String> = Vec::new();
+    for r in [before, after] {
+        if let Some(m) = r["sections"].as_object() {
+            keys.extend(m.keys().cloned());
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    for k in keys {
+        let dur = |r: &Value| r["sections"][k.as_str()]["dur"].as_i64().unwrap_or(0);
+        items.push((format!("段落 {k}"), dur(before), dur(after)));
+    }
+    let mut reasons = Vec::new();
+    for (label, b, a) in items {
+        let d = (a - b).abs();
+        if d == 0 {
+            continue;
+        }
+        if d >= EFFECT_ABS || d * 100 >= b * EFFECT_PCT {
+            reasons.push(format!(
+                "{label}时长 {} → {}（{}），超过 0.3s 或 3%",
+                secs(b),
+                secs(a),
+                secs(a - b)
+            ));
+        }
+    }
+    let risk = if reasons.is_empty() {
+        base
+    } else {
+        base.max(Risk::Medium)
+    };
+    (risk, reasons)
+}
+
 /// 提出变更集：不改任何源文件。
 pub fn propose(src: &SourceSet, ops: Vec<Op>, by: &str, intent: &str) -> Result<Proposal, Reject> {
     if !valid_author(by) {
@@ -979,6 +1030,7 @@ pub fn propose(src: &SourceSet, ops: Vec<Op>, by: &str, intent: &str) -> Result<
     let before = report_of(src)?;
     let after = report_of(&applied.src)?;
     let base = version(src);
+    let (risk, risk_reasons) = effect_risk(applied.risk, &before, &after);
     Ok(Proposal {
         format: 1,
         id: change_id(&base, by, &ops),
@@ -986,11 +1038,12 @@ pub fn propose(src: &SourceSet, ops: Vec<Op>, by: &str, intent: &str) -> Result<
         by: by.to_string(),
         intent: intent.to_string(),
         ops,
-        risk: applied.risk,
+        risk,
         files: applied.files,
         impact: impact(&before, &after),
         answers,
         comments: applied.comments,
+        risk_reasons,
     })
 }
 
@@ -1109,6 +1162,29 @@ mod tests {
         changed.insert("content.yaml", files["content.yaml"].clone());
         assert_eq!(version(&changed), after);
         assert_eq!(commit(&changed, &a, true).unwrap_err().code, "stale");
+    }
+
+    #[test]
+    fn big_effect_raises_risk() {
+        let src = fixture();
+        // 停顿在允许范围内，但 S2 和全片都短了 0.5s：升为中风险，要人审阅
+        let prop = propose(&src, vec![set("S2.b2.pause", "0.3s")], "ai", "").unwrap();
+        assert_eq!(prop.risk, Risk::Medium);
+        assert!(prop.needs_review());
+        assert!(
+            prop.risk_reasons.iter().any(|r| r.starts_with("段落 S2")),
+            "{:?}",
+            prop.risk_reasons
+        );
+        assert!(prop.risk_reasons.iter().any(|r| r.starts_with("全片")));
+        assert!(matches!(
+            commit(&src, &prop, false).unwrap(),
+            Outcome::Pending
+        ));
+        // 时长不变的停顿调整仍是低风险
+        let small = propose(&src, vec![set("S2.b2.pause", "0.8s")], "ai", "").unwrap();
+        assert_eq!(small.risk, Risk::Low);
+        assert!(small.risk_reasons.is_empty());
     }
 
     #[test]
