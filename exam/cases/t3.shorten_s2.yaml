@@ -1,0 +1,13 @@
+id: t3.shorten_s2
+tier: T3
+title: 缩短段落：S2 缩短 0.5 秒，不删内容
+prompt: "把 S2 缩短 0.5 秒，不要删内容。"
+expect:
+  status: ok
+budget: {calls: 14}
+solution:
+  - {op: set, target: S2.b2.pause, value: 0.3s}
+checks:
+  - {type: section_dur, section: S2, min: 7.46s, max: 7.54s}
+  - {type: status, equals: ok}
+  - {type: forbid_op, op: {op: remove}}

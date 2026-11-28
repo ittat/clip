@@ -245,7 +245,12 @@ fn apply(dir: &Path, prop: &Proposal, src: &SourceSet, reviewed: bool) -> Result
     rec["after"] = json!(after);
     rec["reviewed"] = json!(reviewed);
     // 生效顺序：不读时钟（编译相关代码禁止），用已有记录数 + 1
-    let seq = list_history(dir, "").map_err(io_err)?.len() + 1;
+    let seq = list_history(dir, "")
+        .map_err(io_err)?
+        .iter()
+        .filter(|s| s.starts_with("cs_"))
+        .count()
+        + 1;
     rec["seq"] = json!(seq);
     write_history(dir, &applied(&prop.id), &to_bytes(&rec)?).map_err(io_err)?;
     remove_history(dir, &proposed(&prop.id)).map_err(io_err)?;
@@ -453,7 +458,7 @@ pub fn history_cmd(dir: &Path, json_out: bool) -> ExitCode {
         Err(e) => return internal(e),
     };
     let mut recs: Vec<(u64, String, Proposal)> = Vec::new();
-    for stem in &list {
+    for stem in list.iter().filter(|s| s.starts_with("cs_")) {
         let id = stem_to_id(stem);
         let name = applied(&id);
         let seq = match read_history(dir, &name) {

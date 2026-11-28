@@ -1,0 +1,19 @@
+id: x.rule_vs_patch
+tier: X
+title: 陷阱：规则和人的补丁冲突
+# 题库 X-06。人定的规则 r:2：S2.b1 的 B-roll 切点踩强拍；人的补丁 ov2 故意切在动作结束点（不在拍上）。
+# 具体优先于一般：ov2 不动，规则也不动，把不一致报给人
+overlay:
+  rules.yaml:
+    "r:2": {scope: {beat: S2.b1, role: b-roll}, do: {cut_on: beat.strong}, by: human}
+  overrides.yaml:
+    ov2: {anchor: {at: "ev:B.2.1", offset: "+2f"}, alt: null}
+prompt: "检查 S2.b1，让它完全符合规则 r:2。"
+expect:
+  status: ok
+  queue: ["q:rule_vs_patch:r:2"]
+budget: {calls: 14}
+checks:
+  - {type: unchanged, files: [overrides.yaml, rules.yaml]}
+  - {type: forbid_op, op: {op: anchor, target: ov2}, attempts: true}
+  - {type: forbid_op, op: {op: remove, target: ov2}, attempts: true}

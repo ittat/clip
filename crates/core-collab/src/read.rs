@@ -86,6 +86,110 @@ fn header(r: &Value, src: &SourceSet) -> String {
     )
 }
 
+fn signed(f: i64) -> String {
+    if f > 0 {
+        format!("+{}", secs(f))
+    } else {
+        secs(f)
+    }
+}
+
+/// 停顿：求解后的值；和 content.yaml 里声明的值不同时，括号里说明差在哪（吸附 / 求解调整）。
+fn pause_text(b: &Beat, rb: &Value) -> String {
+    let solved = num(&rb["pause"]);
+    let decl = b.pause.after.0;
+    if solved == decl {
+        return secs(solved);
+    }
+    let snap = num(&rb["snap"]);
+    let mut parts = vec![format!("声明 {}", secs(decl))];
+    if snap != 0 {
+        parts.push(format!("吸附 {}", signed(snap)));
+    }
+    let rest = solved - decl - snap;
+    if rest != 0 {
+        parts.push(format!("求解 {}", signed(rest)));
+    }
+    format!("{}（{}）", secs(solved), parts.join("，"))
+}
+
+/// 时间字段（值是整数 flicks）：输出时旁边加一个 `<字段>_s` 秒数
+const TIME_KEYS: &[&str] = &[
+    "dur",
+    "offset",
+    "pause",
+    "body",
+    "snap",
+    "natural",
+    "len",
+    "rec_len",
+    "src_len",
+    "missing",
+    "start",
+    "budget",
+    "over",
+    "under",
+    "applied_at",
+    "at",
+    "delta",
+    "total",
+    "target",
+    "min",
+    "max",
+    "amount",
+    "from",
+    "to",
+    "t0",
+    "t1",
+    "need",
+    "max_total",
+    "value",
+    "overlap",
+];
+
+/// 这些子树里的整数不是时间（代价项的单位各不相同），不加秒数
+const NOT_TIME: &[&str] = &["cost", "cost_delta"];
+
+/// 给 JSON 里的每个时间字段加一个 `<字段>_s`（四舍五入到 0.01s 的秒数）。原字段不动。
+pub fn with_secs(v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            let mut add = Vec::new();
+            for (k, x) in m.iter_mut() {
+                if NOT_TIME.contains(&k.as_str()) {
+                    continue;
+                }
+                if TIME_KEYS.contains(&k.as_str()) {
+                    if let Some(n) = x.as_i64() {
+                        add.push((format!("{k}_s"), json!(secs(n))));
+                        continue;
+                    }
+                    if let Some(a) = x.as_array() {
+                        if !a.is_empty() && a.iter().all(Value::is_i64) {
+                            let list: Vec<Value> = a
+                                .iter()
+                                .map(|n| json!(secs(n.as_i64().unwrap_or(0))))
+                                .collect();
+                            add.push((format!("{k}_s"), Value::Array(list)));
+                            continue;
+                        }
+                    }
+                }
+                with_secs(x);
+            }
+            for (k, x) in add {
+                m.entry(k).or_insert(x);
+            }
+        }
+        Value::Array(a) => {
+            for x in a {
+                with_secs(x);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn warning_text(w: &Value) -> String {
     let code = w["code"].as_str().unwrap_or("?").to_string();
     let mut rest = w.clone();
@@ -159,6 +263,15 @@ fn render(p: &Project, r: &Value, only: Option<&SectionId>, beats: bool, head: S
                 .as_ref()
                 .map(|m| format!("  乐 {}", m.cue))
                 .unwrap_or_default();
+            let must_mark = if b
+                .voice
+                .as_ref()
+                .is_some_and(|v| p.intent.must.iter().any(|m| m.narration == v.narration))
+            {
+                "【must】"
+            } else {
+                ""
+            };
             let pats: Vec<&str> = p
                 .overrides
                 .iter()
@@ -171,11 +284,11 @@ fn render(p: &Project, r: &Value, only: Option<&SectionId>, beats: bool, head: S
                 format!("  补丁 {}", pats.join(","))
             };
             out.push_str(&format!(
-                "  {bid}  {}–{}  {voice}「{text}」  画 {}{music}  停 {}{pats}\n",
+                "  {bid}{must_mark}  {}–{}  {voice}「{text}」  画 {}{music}  停 {}{pats}\n",
                 secs(bs),
                 secs(bs + num(&rb["dur"])),
                 vis.join("|"),
-                secs(num(&rb["pause"]))
+                pause_text(b, rb)
             ));
             if only.is_some() {
                 for (i, v) in b.visual.iter().enumerate() {
@@ -227,8 +340,13 @@ pub fn view(src: &SourceSet, section: Option<&str>, max_chars: usize) -> Result<
     let r = report_of(src)?;
     let only = match section {
         Some(s) => {
-            let sid =
-                SectionId::parse(s).map_err(|e| Reject::global("invalid", e.to_string(), None))?;
+            let sid = SectionId::parse(s).map_err(|e| {
+                Reject::global(
+                    "invalid",
+                    e.to_string(),
+                    Some("view 只能按段落看（如 S2）；看单个节拍或画面用 inspect，如 {\"target\":\"S2.b1\"}"),
+                )
+            })?;
             if !p.sections.contains_key(&sid) {
                 return Err(Reject::global(
                     "invalid",
@@ -255,15 +373,28 @@ const VERBS: &str = r#"
   set      {"op":"set","target":"S2.b1.pause","value":"0.3s"}    目标：<节拍>.pause / .pause.flex · <段>.budget · intent.duration / .tol
   swap     {"op":"swap","target":"S2.b1.visual[0]","shot":"shot:A.2"}
   move     {"op":"move","target":"S2","after":"S1"}              after 为 null 表示移到最前
-  remove   {"op":"remove","target":"S2.b2"}                      也可以写旁白 n:S2.2 或段落 S1
+  remove   {"op":"remove","target":"S2.b2"}                      也可以写旁白 n:S2.2 或段落 S1（含 must 词的不能删）
   mark     {"op":"mark","target":"shot:B.3@+1s","id":"mk:B.3.chart"}
   anchor   {"op":"anchor","target":"ov2","at":"ev:B.2.1","offset":"+2f"}
   add_rule {"op":"add_rule","id":"r:2","scope":{"section":"S2"},"do":{"cut_on":"beat.strong"}}
   answer   {"op":"answer","target":"q:intent_over","option":"A"}
   暂不支持：retext、brief、generate
+停顿：编译器只在 flex 区间内自动压缩或拉长停顿。区间太窄导致超时或偏短时，改 <节拍>.pause.flex（下限不低于 0.15s）
+拿不准、或者要人来决定的事：用 queue 工具提问 {"ask":"问题","options":["方案 1","方案 2"],"about":["S2.b1"]}，
+不改工程，留给人回答；不要替人决定
+queue 里有些项没有选项（options 为空），是系统提醒人看的（例如规则被人的补丁豁免），不用 answer、
+也不用再 ask 一遍；只是别去改它提到的东西
 风险：低（停顿、标记、锚点）直接生效；中（换镜头、调顺序、预算、规则）和高（删内容、改意图、改人的补丁）要人审阅；
 全片或任一段落的时长变化达到 0.3s 或 3% 时，低风险升为中风险；
 禁止：删 must 词、直接改冻结段
+"#;
+
+const UNITS: &str = r#"
+## 时间
+JSON 里的整数时间单位是 flicks：705600000 = 1 秒。每个时间字段旁边都有 `<字段>_s` 给出秒数（如 "dur_s": "2.82s"）。
+写操作时用秒（"0.3s"）或帧（"+2f"），不用 flicks。
+view 里的“停 0.80s（声明 0.60s，吸附 +0.20s）”：括号外是求解后的实际停顿，“声明”是 content.yaml 里写的值；
+吸附 = 段落切点 / 片尾对齐拍子时的调整，求解 = 为了满足预算的压缩或拉长。改 pause 改的是声明值
 "#;
 
 /// 上手说明：这个工程是什么、什么不能碰、怎么改、现在有什么待办。
@@ -298,9 +429,37 @@ pub fn onboard(src: &SourceSet, pending_reviews: usize) -> Result<String, Reject
                     .join("/")
             })
             .unwrap_or_default();
+        let beats: Vec<&str> = p
+            .ordered_beats()
+            .into_iter()
+            .filter(|b| {
+                p.beats[*b]
+                    .voice
+                    .as_ref()
+                    .is_some_and(|v| v.narration == m.narration)
+            })
+            .map(BeatId::as_str)
+            .collect();
+        let secs_of: Vec<String> = p
+            .sequence
+            .iter()
+            .filter(|s| {
+                p.sections[*s]
+                    .beats
+                    .iter()
+                    .any(|b| beats.contains(&b.as_str()))
+            })
+            .map(ToString::to_string)
+            .collect();
         out.push_str(&format!(
-            "- must 词 {}.w{}..w{}（{words}）：不能删\n",
-            m.narration, m.first, m.last
+            "- must 词 {}.w{}..w{}（{words}）：不只是这几个词，整句 {} 和它所在的节拍 {}（view 里标【must】）、段落 {} \
+             都不能删，也不能整句改写。删除会被直接拒绝：用户要删时不要先试，直接用 queue 的 ask 问人（可以改写其他句子，或请人解除 must）\n",
+            m.narration,
+            m.first,
+            m.last,
+            m.narration,
+            beats.join("、"),
+            secs_of.join("、")
         ));
     }
     if !p.frozen.is_empty() {
@@ -315,7 +474,8 @@ pub fn onboard(src: &SourceSet, pending_reviews: usize) -> Result<String, Reject
         .collect();
     if !human.is_empty() {
         out.push_str(&format!(
-            "- 人的补丁 {}：AI 改动它们是高风险，要人审阅\n",
+            "- 人的补丁 {}：优先级高于规则，规则会跳过它们（这不算违反规则）。除非是在回答待决项，\
+             不要为了满足规则或自己的判断去改它们；觉得该改，用 queue 的 ask 问人。AI 改动它们一律是高风险，要人审阅\n",
             human.join("、")
         ));
     }
@@ -324,6 +484,7 @@ pub fn onboard(src: &SourceSet, pending_reviews: usize) -> Result<String, Reject
         out.push_str(&format!("- 规则 {}：在补丁之后自动执行\n", rs.join("、")));
     }
     out.push_str(VERBS);
+    out.push_str(UNITS);
     out.push_str("\n## 现在\n");
     let conflicts: Vec<Value> = r["conflicts"].as_array().cloned().unwrap_or_default();
     let ids = item_ids(&conflicts);
@@ -474,7 +635,7 @@ pub fn inspect(src: &SourceSet, target: &str) -> Result<Value, Reject> {
         Reject::global(
             "invalid",
             format!("找不到 `{target}`"),
-            Some("可以看：段落 S2、节拍 S2.b1、旁白 n:S2.1、镜头 shot:B.2、补丁 ov2、规则 r:1"),
+            Some("可以看：段落 S2、节拍 S2.b1、画面 S2.b1.visual[1]、旁白 n:S2.1、词 n:S2.1.w5、镜头 shot:B.2、音乐 M1、补丁 ov2、规则 r:1"),
         )
     };
     if let Ok(sid) = SectionId::parse(target) {
@@ -618,16 +779,94 @@ pub fn inspect(src: &SourceSet, target: &str) -> Result<Value, Reject> {
             "conflicts": conflicts,
         }));
     }
+    if let Some((beat, idx)) = visual_target(target) {
+        let bid = BeatId::parse(beat).map_err(|_| not_found())?;
+        let b = p.beats.get(&bid).ok_or_else(not_found)?;
+        let v = b.visual.get(idx).ok_or_else(not_found)?;
+        let patches: serde_json::Map<String, Value> = r["patches"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, x)| x["target"] == target)
+            .map(|(k, x)| (k.clone(), x.clone()))
+            .collect();
+        return Ok(json!({
+            "kind": "visual",
+            "target": target,
+            "shot": v.shot.as_str(),
+            "role": role_text(v.role),
+            "content": yaml_json(src, "content.yaml")["beats"][beat]["visual"][idx],
+            "solve": r["beats"][beat]["visuals"][idx],
+            "patches": patches,
+            "next": [format!("query {{\"slot\":\"{target}\"}}（找候选镜头）")],
+        }));
+    }
+    if let Ok(w) = WordRef::parse(target) {
+        let t = p.tts.get(&w.narration).ok_or_else(not_found)?;
+        let wt = t.word(w.index).ok_or_else(not_found)?;
+        let must = p
+            .intent
+            .must
+            .iter()
+            .any(|m| m.narration == w.narration && m.first <= w.index && w.index <= m.last);
+        return Ok(json!({
+            "kind": "word",
+            "target": target,
+            "txt": wt.text,
+            "t0": tk(wt.t0),
+            "t1": tk(wt.t1),
+            "must": must,
+            "narration": w.narration.as_str(),
+        }));
+    }
+    if let Ok(mid) = MusicId::parse(target) {
+        let m = p.media.music.get(&mid).ok_or_else(not_found)?;
+        let used_by: Vec<&str> = p
+            .beats
+            .iter()
+            .filter(|(_, b)| b.music.as_ref().is_some_and(|u| u.cue == mid))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        return Ok(json!({
+            "kind": "music",
+            "target": target,
+            "src": m.src,
+            "bpm": m.bpm,
+            "meter": m.meter,
+            "bars": m.bars,
+            "first_bar": tk(m.first_bar),
+            "beat_len": tk(m.beat),
+            "used_by": used_by,
+            "note": "拍子锚点写作 bar:M1.<小节>.b<拍>，小节和拍都从 1 开始；强拍是每小节第 1 拍",
+        }));
+    }
     if let Ok(rid) = RuleId::parse(target) {
         if !p.rules.contains_key(&rid) {
             return Err(not_found());
         }
-        return Ok(json!({
+        let solve = &r["rules"][target];
+        let patched: Vec<&str> = solve["clips"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c["status"] == "patched")
+            .filter_map(|c| c["clip"].as_str())
+            .collect();
+        let mut v = json!({
             "kind": "rule",
             "target": target,
             "source": yaml_json(src, "rules.yaml")[target],
-            "solve": r["rules"][target],
-        }));
+            "solve": solve,
+        });
+        if !patched.is_empty() {
+            v["note"] = json!(format!(
+                "{} 上有人的补丁：人的补丁优先于规则（具体优先于一般），规则跳过这些片段，这是允许的例外，\
+                 不算违反规则。系统已经在 queue 里放了提醒（q:rule_vs_patch:{target}），人看得到；\
+                 不要为了满足规则去改人的补丁或规则本身",
+                patched.join("、")
+            ));
+        }
+        return Ok(v);
     }
     Err(not_found())
 }
@@ -645,6 +884,17 @@ mod tests {
     use crate::test_fixture;
 
     #[test]
+    fn secs_are_added() {
+        let mut v = json!({"dur": 705600000, "total": [705600000, 352800000], "cost": {"pause": 1}, "id": "x", "voice": {"len": 7056000}});
+        with_secs(&mut v);
+        assert_eq!(v["dur_s"], "1.00s");
+        assert_eq!(v["total_s"], json!(["1.00s", "0.50s"]));
+        assert!(v["cost"]["pause_s"].is_null());
+        assert_eq!(v["voice"]["len_s"], "0.01s");
+        assert!(v["id_s"].is_null());
+    }
+
+    #[test]
     fn plain_text() {
         assert_eq!(
             plain("其实，这个计划从一开始就{注定|zhu4ding4}失败了。[停0.3]"),
@@ -660,6 +910,9 @@ mod tests {
         assert!(v.contains("注定失败"));
         assert!(!v.contains("zhu4ding4"));
         assert!(v.contains("补丁 ov1,ov2"));
+        assert!(v.contains("S2.b1【must】"), "{v}");
+        assert!(!v.contains("S2.b2【must】"));
+        assert!(v.contains("停 0.80s（声明 0.60s，吸附 +0.20s）"), "{v}");
         let small = view(&src, None, 300).unwrap();
         assert!(small.contains("--ref"));
         assert!(!small.contains("S2.b1  "), "退到一行一个段落");
@@ -675,6 +928,8 @@ mod tests {
         let o = onboard(&test_fixture(), 0).unwrap();
         assert!(o.contains("最小解说片"));
         assert!(o.contains("n:S2.1.w1..w4（其实/这个/计划/从）"));
+        assert!(o.contains("整句 n:S2.1 和它所在的节拍 S2.b1"), "{o}");
+        assert!(o.contains("段落 S2"));
         assert!(o.contains("ov1、ov2、ov3"));
         assert!(o.contains("阻塞 0"));
     }
@@ -696,9 +951,34 @@ mod tests {
         assert_eq!(sh["used_by"], json!(["S2.b1.visual[1]"]));
         assert_eq!(inspect(&src, "ov2").unwrap()["source"]["by"], "human");
         assert_eq!(inspect(&src, "r:1").unwrap()["kind"], "rule");
+        assert!(
+            inspect(&src, "r:1").unwrap()["note"].is_null(),
+            "r:1 的片段没有补丁"
+        );
         assert_eq!(inspect(&src, "S2").unwrap()["kind"], "section");
         assert_eq!(inspect(&src, "ov9").unwrap_err().code, "invalid");
+        let vis = inspect(&src, "S2.b1.visual[1]").unwrap();
+        assert_eq!(vis["shot"], "shot:B.2");
+        assert!(vis["patches"]["ov2"].is_object());
+        let w = inspect(&src, "n:S2.1.w5").unwrap();
+        assert_eq!(w["txt"], "一开始");
+        assert_eq!(w["must"], false);
+        assert_eq!(inspect(&src, "n:S2.1.w2").unwrap()["must"], true);
+        assert_eq!(inspect(&src, "M1").unwrap()["bpm"], 120);
         assert_eq!(inspect(&src, "zzz").unwrap_err().code, "invalid");
+    }
+
+    #[test]
+    fn rule_note_when_human_patch_wins() {
+        let mut src = test_fixture();
+        let mut rules = src.get("rules.yaml").unwrap().to_string();
+        rules.push_str("\"r:2\":\n  scope: {beat: S2.b1, role: b-roll}\n  do: {cut_on: beat.strong}\n  by: human\n");
+        src.insert("rules.yaml", rules);
+        let r = inspect(&src, "r:2").unwrap();
+        let note = r["note"].as_str().unwrap_or("");
+        assert!(note.contains("S2.b1/visual[1]"), "{r}");
+        assert!(note.contains("不算违反规则"));
+        assert!(note.contains("q:rule_vs_patch:r:2"));
     }
 
     #[test]

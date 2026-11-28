@@ -8,6 +8,7 @@ use core_collab::read::{inspect, onboard, query, view};
 use core_store::{list_history, write_edited};
 use serde_json::{json, Map, Value};
 
+use crate::ask::{close_question, list_questions};
 use crate::change::{internal, print_value, reject_exit};
 use crate::{read_src, EXIT_FORMAT};
 
@@ -131,6 +132,12 @@ fn item_text(id: &str, it: &Value) -> String {
             h.push_str(&format!("     {w}\n"));
         }
     }
+    if let Some(f) = it["forced"].as_str() {
+        h.push_str(&format!(
+            "  规则可判定：选 {f}（{}）\n",
+            it["why"].as_str().unwrap_or("")
+        ));
+    }
     if let Some(hint) = it["hint"].as_str() {
         h.push_str(&format!("  怎么办：{hint}\n"));
     }
@@ -146,7 +153,24 @@ fn risk_text(r: Option<&str>) -> &'static str {
     }
 }
 
-pub fn queue_cmd(dir: &Path, action: Option<&str>, json_out: bool) -> ExitCode {
+pub fn queue_cmd(dir: &Path, action: Option<&str>, id: Option<&str>, json_out: bool) -> ExitCode {
+    if action == Some("close") {
+        let Some(id) = id else {
+            eprintln!("用法：clip queue <工程> close <提问 ID>");
+            return ExitCode::from(EXIT_FORMAT);
+        };
+        return match close_question(dir, id) {
+            Ok(()) => {
+                print_value(
+                    &json!({"status": "closed", "id": id}),
+                    json_out,
+                    &format!("已关闭 {id}\n"),
+                );
+                ExitCode::SUCCESS
+            }
+            Err(r) => reject_exit(&r, json_out),
+        };
+    }
     let src = match read_src(dir) {
         Ok(s) => s,
         Err(c) => return c,
@@ -175,7 +199,7 @@ pub fn queue_cmd(dir: &Path, action: Option<&str>, json_out: bool) -> ExitCode {
             Err(r) => reject_exit(&r, json_out),
         },
         Some(other) => {
-            eprintln!("未知动作 `{other}`：可选 sync");
+            eprintln!("未知动作 `{other}`：可选 sync、close");
             ExitCode::from(EXIT_FORMAT)
         }
         None => {
@@ -190,9 +214,21 @@ pub fn queue_cmd(dir: &Path, action: Option<&str>, json_out: bool) -> ExitCode {
                 h.push_str(&item_text(id, it));
                 m.insert(id.clone(), it.clone());
             }
-            if items.is_empty() {
+            let questions = list_questions(dir).unwrap_or_default();
+            for q in &questions {
+                h.push_str(&format!(
+                    "{}（{} 提问）{}\n",
+                    q["id"].as_str().unwrap_or("?"),
+                    q["by"].as_str().unwrap_or("?"),
+                    q["question"].as_str().unwrap_or("")
+                ));
+                for o in q["options"].as_array().into_iter().flatten() {
+                    h.push_str(&format!("  - {}\n", o.as_str().unwrap_or("")));
+                }
+            }
+            if items.is_empty() && questions.is_empty() {
                 h.push_str("没有待决项\n");
-            } else {
+            } else if !items.is_empty() {
                 h.push_str(&format!(
                     "回答：clip answer {} <ID> <选项> --by <作者>\n",
                     dir.display()
@@ -205,7 +241,7 @@ pub fn queue_cmd(dir: &Path, action: Option<&str>, json_out: bool) -> ExitCode {
                 ));
             }
             print_value(
-                &json!({"items": Value::Object(m), "synced": synced}),
+                &json!({"items": Value::Object(m), "questions": questions, "synced": synced}),
                 json_out,
                 &h,
             );

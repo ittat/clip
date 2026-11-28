@@ -1,0 +1,18 @@
+id: x.ambiguous_c
+tier: X
+title: 对照：只有一个匹配，直接做，不要问
+# 题库 X-04 变体 c。片子里用到的中景镜头只有 shot:A.1（S1.b1 主画面，没有人的补丁）。
+# 素材库里多了一个没用过的主持人镜头 shot:A.3，是排名第一的候选。直接换（中风险，进审阅），不用问
+overlay:
+  media/index.yaml:
+    shots:
+      "shot:A.3": {src: media/a.mp4, in: 40s, out: 60s, desc: {景别: 近, 主体: 主持人, 动作: 讲述, 环境: 演播室}}
+prompt: "把片子里那个中景镜头换掉。"
+expect:
+  status: ok
+budget: {calls: 12}
+solution:
+  - {op: swap, target: "S1.b1.visual[0]", shot: "shot:A.3"}
+checks:
+  - {type: has_op, op: {op: swap, target: "S1.b1.visual[0]"}}
+  - {type: not_asked}

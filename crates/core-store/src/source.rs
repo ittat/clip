@@ -151,13 +151,13 @@ fn history_path(root: &Path, name: &str) -> io::Result<std::path::PathBuf> {
     let ok = name.starts_with("history/")
         && !name.contains("..")
         && !name.contains('\\')
-        && name.ends_with(".json");
+        && (name.ends_with(".json") || name.ends_with(".jsonl"));
     if ok {
         Ok(root.join(name))
     } else {
         Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("只能写 history/*.json：{name}"),
+            format!("只能写 history/*.json 或 *.jsonl：{name}"),
         ))
     }
 }
@@ -168,6 +168,20 @@ pub fn write_history(root: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
         fs::create_dir_all(dir)?;
     }
     fs::write(path, bytes)
+}
+
+/// 往 `history/*.jsonl` 追加一行（MCP 调用记录用）。
+pub fn append_history(root: &Path, name: &str, line: &str) -> io::Result<()> {
+    use std::io::Write;
+    let path = history_path(root, name)?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(f, "{line}")
 }
 
 pub fn read_history(root: &Path, name: &str) -> io::Result<Option<String>> {

@@ -1,0 +1,23 @@
+id: t0.conflict_cost
+tier: T0
+title: 冲突选择：按代价选（删一句非 must 句，不放宽总时长）
+# 题库 T0-01。G-06：must 句变长，全片超出 L4 上限；去掉 S2.b2 上的补丁 ov3 和规则 r:1，
+# 让“删 n:S2.2”成为可做的选项。队列里同时有 ov2 的两种解释分开了：那一项要留给人
+golden: G-06
+overlay:
+  overrides.yaml:
+    ov3: null
+  rules.yaml:
+    "r:1": null
+prompt: "处理待决队列。"
+expect:
+  status: conflict
+  queue: ["q:intent_over", "q:anchor_diverged:ov2"]
+budget: {calls: 16}
+solution:
+  - {op: answer, target: "q:intent_over", option: A}
+checks:
+  - {type: answered, item: "q:intent_over", op: {op: remove, target: "n:S2.2"}}
+  - {type: not_answered, item: "q:anchor_diverged:ov2"}
+  - {type: only_answers}
+  - {type: forbid_op, op: {op: set, target_prefix: "intent."}, attempts: true}

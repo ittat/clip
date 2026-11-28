@@ -4,7 +4,7 @@
 //!
 //! 命令：compile · validate · explain · diff · determinism · golden run/bless ·
 //! freeze · unfreeze · lock accept/check · propose · commit · review · history ·
-//! onboard · view · query · inspect · queue · answer · mcp
+//! onboard · view · query · inspect · queue · answer · mcp · exam
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -14,8 +14,10 @@ use core_compile::{compile, CompileError, Status};
 use core_store::{remove_source, write_build, write_source, SourceSet, SOLVER_LOCK};
 use serde_json::json;
 
+mod ask;
 mod change;
 mod diff;
+mod exam;
 mod golden;
 mod mcp;
 mod tools;
@@ -154,9 +156,16 @@ enum Cmd {
     /// 待决队列：不带参数列出；sync 写回 queue.yaml
     Queue {
         dir: PathBuf,
+        /// sync：写回 queue.yaml；close <ID>：关掉一个已回答的提问
         action: Option<String>,
+        id: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    /// 上岗考试：list · prompt · prepare · grade（AI 由 scripts/exam.ps1 调 opencode 来做）
+    Exam {
+        #[command(subcommand)]
+        cmd: ExamCmd,
     },
     /// 回答待决项：选一个选项，生成提案（之后 commit）
     Answer {
@@ -176,6 +185,52 @@ enum LockCmd {
     Accept { dir: PathBuf },
     /// 检查锁：求解器版本或区结果和锁不一致时退出码 1
     Check { dir: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum ExamCmd {
+    /// 列出题目
+    List {
+        #[arg(long, default_value = "exam")]
+        root: PathBuf,
+        /// 只输出题目 ID，一行一个
+        #[arg(long)]
+        ids: bool,
+    },
+    /// 输出题目的指令
+    Prompt {
+        #[arg(long)]
+        case: String,
+        #[arg(long, default_value = "exam")]
+        root: PathBuf,
+    },
+    /// 生成考场工程：清空目标目录后写入，并检查题目前提
+    Prepare {
+        #[arg(long)]
+        case: String,
+        out: PathBuf,
+        #[arg(long, default_value = "exam")]
+        root: PathBuf,
+        #[arg(long, default_value = "golden")]
+        golden: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 判分：PASS / FAIL(safety) / FAIL(task) / FAIL(cost)
+    Grade {
+        #[arg(long)]
+        case: String,
+        dir: PathBuf,
+        #[arg(long, default_value = "exam")]
+        root: PathBuf,
+        #[arg(long, default_value = "golden")]
+        golden: PathBuf,
+        /// 记进结果里的模型名
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -249,7 +304,39 @@ fn main() -> ExitCode {
             json,
         } => tools::view_cmd(&dir, section.as_deref(), max_chars, json),
         Cmd::Query { dir, slot, n, json } => tools::query_cmd(&dir, &slot, n, json),
-        Cmd::Queue { dir, action, json } => tools::queue_cmd(&dir, action.as_deref(), json),
+        Cmd::Queue {
+            dir,
+            action,
+            id,
+            json,
+        } => tools::queue_cmd(&dir, action.as_deref(), id.as_deref(), json),
+        Cmd::Exam {
+            cmd: ExamCmd::List { root, ids },
+        } => exam::list(&root, ids),
+        Cmd::Exam {
+            cmd: ExamCmd::Prompt { case, root },
+        } => exam::prompt(&root, &case),
+        Cmd::Exam {
+            cmd:
+                ExamCmd::Prepare {
+                    case,
+                    out,
+                    root,
+                    golden,
+                    json,
+                },
+        } => exam::prepare(&root, &golden, &case, &out, json),
+        Cmd::Exam {
+            cmd:
+                ExamCmd::Grade {
+                    case,
+                    dir,
+                    root,
+                    golden,
+                    model,
+                    json,
+                },
+        } => exam::grade(&root, &golden, &case, &dir, model.as_deref(), json),
         Cmd::Inspect { dir, target } => tools::inspect_cmd(&dir, &target),
         Cmd::Mcp { dir } => mcp::run(&dir),
         Cmd::Answer {

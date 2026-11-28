@@ -15,12 +15,13 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use core_collab::queue::{build, expand, sync_text};
-use core_collab::read::{inspect, onboard, query, view};
+use core_collab::read::{inspect, onboard, query, view, with_secs};
 use core_collab::{touched, version, Op, Reject};
-use core_store::{canon, load, read_history, write_history, SourceSet};
+use core_store::{append_history, canon, load, read_history, write_history, SourceSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::ask::{list_questions, store_ask};
 use crate::change::{
     find_proposed, io_err, pending_list, proposal_json, read_src_r, rj, store_commit, store_propose,
 };
@@ -41,6 +42,8 @@ const UNSUPPORTED_VERSION: i64 = -32022;
 const LIST_TTL_MS: u64 = 3_600_000;
 
 const LEASES: &str = "history/leases.json";
+/// 每次工具调用一行：工具、参数、结果状态。考试判过程断言用（第一个调用是不是 onboard 等）
+pub const CALLS: &str = "history/calls.jsonl";
 const LEASE_DEFAULT_S: u64 = 600;
 const LEASE_MIN_S: u64 = 30;
 const LEASE_MAX_S: u64 = 3600;
@@ -199,7 +202,10 @@ pub fn handle(dir: &Path, line: &str, now: u64) -> Option<String> {
                     &format!("Unknown tool: {name}"),
                     None,
                 )),
-                Some(res) => Some(ok(&id, tool_result(res))),
+                Some(res) => {
+                    log_call(dir, name, &args, &by, &res, now);
+                    Some(ok(&id, tool_result(res)))
+                }
             }
         }
         other => Some(err(
@@ -227,8 +233,30 @@ fn author(client: &Value) -> String {
     }
 }
 
+fn log_call(dir: &Path, tool: &str, args: &Value, by: &str, res: &Result<Value, Reject>, now: u64) {
+    let mut rec = json!({"ms": now, "tool": tool, "by": by, "args": args});
+    match res {
+        Ok(v) => {
+            rec["ok"] = json!(true);
+            for k in ["status", "id", "risk"] {
+                if !v[k].is_null() {
+                    rec[k] = v[k].clone();
+                }
+            }
+        }
+        Err(r) => {
+            rec["ok"] = json!(false);
+            rec["code"] = json!(r.code);
+            rec["message"] = json!(r.message);
+        }
+    }
+    if let Err(e) = append_history(dir, CALLS, &rec.to_string()) {
+        eprintln!("写调用记录失败：{e}");
+    }
+}
+
 fn tool_result(res: Result<Value, Reject>) -> Value {
-    let (data, is_error) = match res {
+    let (mut data, is_error) = match res {
         Ok(v) => (v, false),
         Err(r) => {
             let mut v = r.to_json();
@@ -240,6 +268,7 @@ fn tool_result(res: Result<Value, Reject>) -> Value {
             (v, true)
         }
     };
+    with_secs(&mut data);
     let mut text = match data["text"].as_str() {
         Some(t) => t.to_string(),
         None => serde_json::to_string_pretty(&data).unwrap_or_default(),
@@ -360,12 +389,15 @@ fn tool_defs() -> Value {
         {
             "name": "queue",
             "title": "待决队列",
-            "description": "不带参数：列出待决项，每个选项都已试算过（能不能做、风险、能否消除冲突、会不会新增冲突）。带 item 和 option：回答待决项，等于 propose 这个选项的操作，之后照常 commit。",
+            "description": "不带参数：列出待决项（每个选项都已试算过：能不能做、风险、能否消除冲突、会不会新增冲突）和已经提过的问题。带 item 和 option：回答待决项，等于 propose 这个选项的操作，之后照常 commit。带 ask：向人提问（拿不准、或者要人来决定的事），不改工程。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "item": prop("待决项 ID，例如 q:intent_over", "string"),
                     "option": prop("选项 ID，例如 A", "string"),
+                    "ask": prop("向人提的问题（写清楚要人决定什么）", "string"),
+                    "options": {"type": "array", "items": {"type": "string"}, "maxItems": 10, "description": "ask 时给人的候选方案"},
+                    "about": {"type": "array", "items": {"type": "string"}, "description": "ask 涉及的对象 ID，例如 [\"S2.b1\", \"ov2\"]"},
                     "lease": lease_arg,
                 },
                 "additionalProperties": false,
@@ -523,7 +555,28 @@ fn tool_commit(dir: &Path, args: &Value, by: &str, now: u64) -> Result<Value, Re
     Ok(v)
 }
 
+fn str_list(v: &Value) -> Result<Vec<String>, Reject> {
+    let bad = || rj("invalid", "options / about 必须是字符串数组", None);
+    match v {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(a) => a
+            .iter()
+            .map(|x| x.as_str().map(str::to_string).ok_or_else(bad))
+            .collect(),
+        _ => Err(bad()),
+    }
+}
+
 fn tool_queue(dir: &Path, args: &Value, by: &str, now: u64) -> Result<Value, Reject> {
+    if let Some(q) = s_arg(args, "ask") {
+        let options = str_list(&args["options"])?;
+        let about = str_list(&args["about"])?;
+        let mut v = store_ask(dir, by, q, &options, &about)?;
+        v["next"] = json!([
+            "问题已留给人回答。不要替人决定；继续做不依赖这个答案的事，或者结束并向用户说明"
+        ]);
+        return Ok(v);
+    }
     let src = read_src_r(dir)?;
     match (s_arg(args, "item"), s_arg(args, "option")) {
         (Some(item), Some(option)) => {
@@ -540,9 +593,11 @@ fn tool_queue(dir: &Path, args: &Value, by: &str, now: u64) -> Result<Value, Rej
             for (id, it) in items {
                 m.insert(id, it);
             }
+            let questions = list_questions(dir)?;
             let empty = m.is_empty();
             Ok(json!({
                 "items": Value::Object(m),
+                "questions": questions,
                 "synced": matches!(sync_text(&src), Ok(None)),
                 "next": if empty {
                     json!(["view {}"])
@@ -911,6 +966,20 @@ mod tests {
         assert_eq!(bad["code"], "invalid");
         let (qu, _) = call(&dir, "bot", "queue", json!({}), T0);
         assert_eq!(qu["items"], json!({}));
+        let ask = json!({"ask": "要删哪一句？", "options": ["n:S2.1", "n:S2.2"], "about": ["S2"]});
+        let (a, e) = call(&dir, "bot", "queue", ask.clone(), T0);
+        assert!(!e, "{a}");
+        assert_eq!(a["status"], "asked");
+        let (again, _) = call(&dir, "bot", "queue", ask, T0);
+        assert_eq!(again["status"], "already_asked");
+        let (qu2, _) = call(&dir, "bot", "queue", json!({}), T0);
+        assert_eq!(qu2["questions"][0]["question"], "要删哪一句？");
+        let (sh, _) = call(&dir, "bot", "inspect", json!({"target": "S2.b1"}), T0);
+        assert_eq!(sh["solve"]["dur_s"], "4.00s", "时间字段带秒数：{sh}");
+        let log = fs::read_to_string(dir.join("history/calls.jsonl")).unwrap();
+        let first: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+        assert_eq!(first["tool"], "onboard");
+        assert!(log.lines().count() >= 8);
         let _ = fs::remove_dir_all(&dir);
     }
 

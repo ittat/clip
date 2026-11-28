@@ -28,10 +28,10 @@
 | `inspect` | 看段落 / 节拍 / 旁白 / 镜头 / 补丁 / 规则的细节（文字结构，不抽帧） | 否 |
 | `propose` | 试改并返回影响摘要和风险 | 只写 `history/proposed/` |
 | `commit` | 提交提案；版本变了就拒绝（`stale`）；同一 ID 只生效一次 | 是 |
-| `queue` | 列待决项；带 `item` + `option` 等于 propose 这个选项 | 只写 `history/proposed/` |
+| `queue` | 列待决项和提问；带 `item` + `option` 等于 propose 这个选项；带 `ask` 向人提问 | 只写 `history/proposed/` 或 `history/questions/` |
 | `lease` | 段落租约：`acquire` / `renew` / `release` / `list` | 只写 `history/leases.json` |
 
-每个结果的 `structuredContent.next` 是下一步菜单；出错时 `isError: true`，`code` / `message` / `fix` 说明原因和改法。
+每个结果的 `structuredContent.next` 是下一步菜单；时间字段（整数 flicks，705600000 = 1 秒）旁边都有 `<字段>_s` 秒数；出错时 `isError: true`，`code` / `message` / `fix` 说明原因和改法。
 
 ## 租约
 
@@ -50,3 +50,8 @@
 
 - `cargo test -p clip`：协议基础、读取工具、propose → commit 流程、租约（用固定时间，不依赖真实时钟）
 - `scripts\smoke_mcp.ps1`：把 `scripts\smoke_mcp.jsonl` 里的固定请求喂给 `clip mcp`，响应写到 `logs\6_mcp.txt`
+
+## 记录
+
+- 每次工具调用追加一行到 `history/calls.jsonl`（工具、参数、作者、结果状态），考试判过程断言用
+- AI 的提问存在 `history/questions/`，不是源文件，不改变工程版本；人回答后 `clip queue <工程> close <ID>`

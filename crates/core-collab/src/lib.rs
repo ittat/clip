@@ -509,6 +509,14 @@ fn beat_of_narration(p: &Project, target: &str) -> Option<BeatId> {
 
 /// 删节拍（`S2.b2`）、删句子（`n:S2.2`）或删段落（`S1`）。删掉段落的最后一个节拍 = 删段落。
 fn apply_remove(p: &Project, files: &mut Files, k: usize, target: &str) -> Result<Risk, Reject> {
+    if OverrideId::parse(target).is_ok() || RuleId::parse(target).is_ok() {
+        return Err(rej(
+            k,
+            "forbidden",
+            format!("{target} 只能由人删除"),
+            Some("补丁和规则是人定的：觉得该删，用 queue 的 ask 问人"),
+        ));
+    }
     if let Ok(sid) = SectionId::parse(target) {
         return remove_section(p, files, k, &sid);
     }
@@ -873,10 +881,16 @@ pub fn apply_ops(p: &Project, src: &SourceSet, ops: &[Op], by: &str) -> Result<A
     }
     if let Err(errs) = load(&out) {
         let msgs: Vec<String> = errs.0.iter().take(5).map(ToString::to_string).collect();
+        let flex = msgs.iter().any(|m| m.contains("flex"));
+        let fix = if flex {
+            "停顿只能落在 flex 区间内。要更短或更长的停顿，先用 set <节拍>.pause.flex 放宽区间（例如 0.15s..0.8s，下限不低于 0.15s）；编译器会在新区间内自动调停顿，不用再手动改 pause"
+        } else {
+            "检查操作的值是否合法"
+        };
         return Err(Reject::global(
             "invalid",
             format!("改完后工程无效：{}", msgs.join("；")),
-            Some("检查操作的值是否合法，例如停顿必须在 flex 区间内"),
+            Some(fix),
         ));
     }
     let comments = stale_comments(src, &out, &changed);
@@ -1246,6 +1260,15 @@ mod tests {
             "",
         );
         assert_eq!(only.unwrap_err().code, "forbidden", "不能删唯一的段落");
+        let patch = propose(
+            &src,
+            vec![Op::Remove {
+                target: "ov2".into(),
+            }],
+            "ai",
+            "",
+        );
+        assert_eq!(patch.unwrap_err().code, "forbidden", "补丁只能由人删");
         // 去掉 S2.b2 上的补丁和规则后就能删
         let mut clean = src.clone();
         let ov = src.get("overrides.yaml").unwrap();

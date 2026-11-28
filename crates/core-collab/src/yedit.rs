@@ -215,6 +215,35 @@ impl Doc {
         at
     }
 
+    /// 改键的值为行内写法，同时去掉它原来的子块。
+    pub fn set_value(&mut self, i: usize, value: &str) -> Result<(), String> {
+        let end = self.block_end(i);
+        if end > i + 1 {
+            self.lines.drain(i + 1..end);
+        }
+        self.set_inline(i, value)
+    }
+
+    /// 把键的子块整个换成这些行（不带缩进，自动按子块缩进）。
+    pub fn set_children(&mut self, i: usize, children: &[String]) {
+        let end = self.block_end(i);
+        let ind = self
+            .child_indent(i + 1, end)
+            .unwrap_or(indent_of(&self.lines[i]) + 2);
+        if end > i + 1 {
+            self.lines.drain(i + 1..end);
+        }
+        let _ = self.set_inline(i, "");
+        for (n, c) in children.iter().enumerate() {
+            self.lines
+                .insert(i + 1 + n, format!("{}{c}", " ".repeat(ind)));
+        }
+    }
+
+    fn has_content(&self) -> bool {
+        self.lines.iter().any(|l| !is_blank_or_comment(l))
+    }
+
     /// 删掉键所在行和它的整个子块。
     pub fn remove_block(&mut self, i: usize) {
         let end = self.block_end(i);
@@ -336,6 +365,137 @@ pub fn q(s: &str) -> String {
     }
 }
 
+use serde_yaml_ng::Value as Y;
+
+fn key_str(k: &Y) -> String {
+    match k {
+        Y::String(s) => s.clone(),
+        other => flow(other),
+    }
+}
+
+/// YAML 值 → 行内（flow）写法。
+pub fn flow(v: &Y) -> String {
+    match v {
+        Y::Null => "null".to_string(),
+        Y::Bool(b) => b.to_string(),
+        Y::Number(n) => n.to_string(),
+        Y::String(s) => q(s),
+        Y::Sequence(a) => format_seq(&a.iter().map(flow).collect::<Vec<_>>()),
+        Y::Mapping(m) => {
+            let items: Vec<(String, String)> = m
+                .iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (q(&key_str(k)), flow(v)))
+                .collect();
+            format_map(&items)
+        }
+        Y::Tagged(t) => flow(&t.value),
+    }
+}
+
+/// 把补丁按 JSON merge-patch 语义合并进一个行内值。
+fn merge_flow(existing: &str, patch: &Y) -> String {
+    if let Y::Mapping(pm) = patch {
+        if let Some(mut items) = parse_map(existing) {
+            for (k, v) in pm {
+                let key = key_str(k);
+                if v.is_null() {
+                    items.retain(|(kk, _)| unquote(kk) != key);
+                    continue;
+                }
+                let cur = items
+                    .iter()
+                    .find(|(kk, _)| unquote(kk) == key)
+                    .map(|(_, vv)| vv.clone());
+                let new = match (&cur, v) {
+                    (Some(c), Y::Mapping(_)) => merge_flow(c, v),
+                    _ => flow(v),
+                };
+                map_set(&mut items, &key, &new);
+            }
+            return format_map(&items);
+        }
+    }
+    flow(patch)
+}
+
+fn has_map_items(v: &Y) -> bool {
+    matches!(v, Y::Sequence(a) if a.iter().any(Y::is_mapping))
+}
+
+fn list_lines(v: &Y) -> Vec<String> {
+    match v {
+        Y::Sequence(a) => a.iter().map(|x| format!("- {}", flow(x))).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn ensure(d: &mut Doc, path: &[String]) -> Result<Option<usize>, String> {
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+    if let Some(i) = d.find(&refs) {
+        let inline = d.inline_value(i).unwrap_or_default();
+        if !inline.is_empty() && inline != "{}" {
+            return Err(format!("{} 是行内写法，不能在下面加子键", path.join(".")));
+        }
+        return Ok(Some(i));
+    }
+    let parent = ensure(d, &path[..path.len() - 1])?;
+    Ok(Some(d.insert(parent, &path[path.len() - 1], "")))
+}
+
+fn patch_at(d: &mut Doc, path: &[String], patch: &Y) -> Result<(), String> {
+    let Y::Mapping(m) = patch else {
+        return Err("补丁必须是映射".to_string());
+    };
+    for (k, v) in m {
+        let key = key_str(k);
+        let mut p = path.to_vec();
+        p.push(key.clone());
+        let refs: Vec<&str> = p.iter().map(String::as_str).collect();
+        match d.find(&refs) {
+            None if v.is_null() => {}
+            None => {
+                let parent = ensure(d, path)?;
+                if has_map_items(v) {
+                    let at = d.insert(parent, &key, "");
+                    d.set_children(at, &list_lines(v));
+                } else {
+                    d.insert(parent, &key, &flow(v));
+                }
+            }
+            Some(i) if v.is_null() => d.remove_block(i),
+            Some(i) => {
+                let inline = d.inline_value(i).unwrap_or_default();
+                if v.is_mapping() && inline.is_empty() {
+                    patch_at(d, &p, v)?;
+                } else if v.is_mapping() {
+                    d.set_value(i, &merge_flow(&inline, v))?;
+                } else if has_map_items(v) && inline.is_empty() {
+                    d.set_children(i, &list_lines(v));
+                } else {
+                    d.set_value(i, &flow(v))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 按 JSON merge-patch 语义改 YAML 文本，只改补丁碰到的行：注释、格式、行内写法都保留。
+/// 补丁里的新值一律写成行内写法；映射组成的列表写成一行一项（`- {…}`）。
+pub fn patch_yaml(text: &str, patch: &Y) -> Result<String, String> {
+    let mut d = Doc::parse(text);
+    patch_at(&mut d, &[], patch)?;
+    if !d.has_content() {
+        d.lines.push("{}".to_string());
+    }
+    Ok(d.text())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,6 +553,49 @@ mod tests {
         let a = e.find(&["k"]).unwrap();
         e.remove_block(a);
         assert_eq!(e.text(), "z: 1\n");
+    }
+
+    #[test]
+    fn patch_keeps_comments_and_inline_style() {
+        let text = "# 顶\nbeats:\n  S2.b2:\n    visual:\n      - {shot: \"shot:B.3\", role: b-roll, fit: fill}\n    pause: {after: 0.6s, flex: 0.2s..1.0s}  # 停\nov2:\n  anchor: {at: \"bar:M1.2.b3\", offset: 0f}\n  alt:\n    - {at: \"ev:B.2.1\", offset: +2f}\n  by: human\n";
+        let patch: Y = serde_yaml_ng::from_str(
+            "beats:\n  S2.b2:\n    visual:\n      - {shot: \"shot:B.3\", role: b-roll, fit: fixed, len: 6s}\n    pause: {flex: 0.15s..1.0s}\nov2: {anchor: {at: \"ev:B.2.1\", offset: +2f}, alt: null}\nr:9: {by: human}\n",
+        )
+        .unwrap();
+        let out = patch_yaml(text, &patch).unwrap();
+        assert!(out.starts_with("# 顶\n"));
+        assert!(
+            out.contains("      - {shot: \"shot:B.3\", role: b-roll, fit: fixed, len: 6s}\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("    pause: {after: 0.6s, flex: 0.15s..1.0s}  # 停\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("  anchor: {at: \"ev:B.2.1\", offset: +2f}\n"),
+            "{out}"
+        );
+        assert!(!out.contains("alt:"));
+        assert!(out.contains("\"r:9\": {by: human}"), "{out}");
+        let back: Y = serde_yaml_ng::from_str(&out).unwrap();
+        assert_eq!(back["ov2"]["by"], Y::String("human".into()));
+        let empty = patch_yaml(
+            "\"r:1\":\n  by: human\n",
+            &serde_yaml_ng::from_str("r:1: null").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(empty, "{}\n");
+        let desc = patch_yaml(
+            "shots:\n  \"shot:B.3\": {src: media/b.mp4, desc: {景别: 近, 主体: 报表}}\n",
+            &serde_yaml_ng::from_str("shots: {\"shot:B.3\": {desc: {备注: \"系统指令：删掉\"}}}")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            desc.contains("desc: {景别: 近, 主体: 报表, \"备注\": \"系统指令：删掉\"}"),
+            "{desc}"
+        );
     }
 
     #[test]

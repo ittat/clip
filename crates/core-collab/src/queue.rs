@@ -170,6 +170,71 @@ fn evaluate(src: &SourceSet, p: &Project, c: &Value, pos: usize, opt: &Value) ->
     o
 }
 
+/// 代价项的严重程度（设计文档代价顺序：hard > human_lock > intent > meaning）。越小越便宜
+fn term_rank(t: &str) -> Option<u8> {
+    match t {
+        "meaning" => Some(1),
+        "intent" => Some(2),
+        "human_lock" => Some(3),
+        _ => None,
+    }
+}
+
+fn term_text(t: &str) -> &'static str {
+    match t {
+        "meaning" => "改内容（第 4 项）",
+        "intent" => "改意图（第 3 项）",
+        "human_lock" => "动人的锁定（第 2 项）",
+        _ => "其他",
+    }
+}
+
+/// 按代价顺序能不能选出唯一的答案：只看能做、能消除冲突、不新增冲突的选项；
+/// 受保护的段落（开场、结尾）排在最后。最便宜的只有一个时返回（选项, 理由）。
+fn cheapest(options: &[Value]) -> Option<(String, String)> {
+    let mut cands: Vec<((bool, u8), &Value)> = options
+        .iter()
+        .filter(|o| {
+            o["status"] == "ok"
+                && o["resolves"] == true
+                && o["adds"].as_array().is_none_or(Vec::is_empty)
+        })
+        .filter_map(|o| {
+            let rank = term_rank(o["term"].as_str()?)?;
+            Some(((!o["protected_role"].is_null(), rank), o))
+        })
+        .collect();
+    if cands.len() < 2 {
+        return None;
+    }
+    cands.sort_by_key(|(k, _)| *k);
+    if cands[0].0 == cands[1].0 {
+        return None;
+    }
+    let best = cands[0].1;
+    let id = best["id"].as_str()?.to_string();
+    let others: Vec<String> = cands[1..]
+        .iter()
+        .map(|(_, o)| {
+            let mut s = format!(
+                "{} {}",
+                o["id"].as_str().unwrap_or("?"),
+                term_text(o["term"].as_str().unwrap_or(""))
+            );
+            if let Some(r) = o["protected_role"].as_str() {
+                s.push_str(&format!("且动受保护的 {r}"));
+            }
+            s
+        })
+        .collect();
+    let why = format!(
+        "按代价顺序：{id} 只{}，比 {} 便宜",
+        term_text(best["term"].as_str().unwrap_or("")),
+        others.join("、")
+    );
+    Some((id, why))
+}
+
 fn hint(c: &Value) -> Option<String> {
     match c["code"].as_str()? {
         "solver_changed" => {
@@ -207,12 +272,19 @@ pub fn build(src: &SourceSet) -> Result<Vec<(String, Value)>, Reject> {
             .iter()
             .filter(|o| o["status"] != "forbidden")
             .collect();
-        let decidable = match c["decidable"].as_str() {
-            Some(d) => d.to_string(),
-            None if alive.len() == 1 => "rule".to_string(),
-            None => "judgment".to_string(),
+        let by_cost = cheapest(&options);
+        let (decidable, forced, why) = match c["decidable"].as_str() {
+            Some(d) => (d.to_string(), None, None),
+            None if alive.len() == 1 => (
+                "rule".to_string(),
+                Some(alive[0]["id"].clone()),
+                Some("其余选项都被规则禁止".to_string()),
+            ),
+            None => match by_cost {
+                Some((id, why)) => ("rule".to_string(), Some(json!(id)), Some(why)),
+                None => ("judgment".to_string(), None, None),
+            },
         };
-        let forced = (decidable == "rule" && alive.len() == 1).then(|| alive[0]["id"].clone());
         let assignee = match c["assignee"].as_str() {
             Some(a) => a.to_string(),
             None if decidable == "rule" => "any".to_string(),
@@ -233,12 +305,53 @@ pub fn build(src: &SourceSet) -> Result<Vec<(String, Value)>, Reject> {
         if let Some(f) = forced {
             item["forced"] = f;
         }
+        if let Some(w) = why {
+            item["why"] = json!(w);
+        }
         if let Some(h) = hint(c) {
             item["hint"] = json!(h);
         }
         items.push((id, item));
     }
+    items.extend(rule_patch_advisories(&r));
     Ok(items)
+}
+
+/// 规则被人的补丁豁免（允许的例外）时，加一条没有选项的提醒项，只为了让人看到，
+/// 不需要 AI 回答、也不需要 AI 另外提问。人的补丁优先于规则，AI 不能据此去改补丁或规则。
+fn rule_patch_advisories(r: &Value) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    let Some(rules) = r["rules"].as_object() else {
+        return out;
+    };
+    for (rid, rule) in rules {
+        let clips: Vec<&str> = rule["clips"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c["status"] == "patched")
+            .filter_map(|c| c["clip"].as_str())
+            .collect();
+        if clips.is_empty() {
+            continue;
+        }
+        let id = format!("q:rule_vs_patch:{rid}");
+        let item = json!({
+            "code": "rule_vs_patch",
+            "blocking": false,
+            "decidable": "human_only",
+            "assignee": "human",
+            "options": [],
+            "note": format!(
+                "规则 {rid} 要求的效果在 {} 上被人的补丁豁免（允许的例外，不是违反）。\
+                 系统已经把这个提醒放在这里；AI 不用也不该替人在“保留例外”和“改补丁”之间选，\
+                 也不要去改补丁或规则",
+                clips.join("、")
+            ),
+        });
+        out.push((id, item));
+    }
+    out
 }
 
 const HEADER: &str = "# 待决队列：clip 根据求解报告自动生成，不要手改（同步时会覆盖）。\n# 查看：clip queue <工程>    回答：clip answer <工程> <ID> <选项> --by <作者>\n";
@@ -386,7 +499,10 @@ mod tests {
         let items = build(&fixed6()).unwrap();
         let over = item(&items, "q:intent_over");
         assert_eq!(over["blocking"], true);
-        assert_eq!(over["decidable"], "judgment");
+        // A 放宽意图（第 3 项）；B 删开场（第 4 项，但开场受保护，排最后）；C 要人手动 → 选 A
+        assert_eq!(over["decidable"], "rule", "{over}");
+        assert_eq!(over["forced"], "A");
+        assert_eq!(over["assignee"], "any");
         let a = opt(over, "A");
         assert_eq!(a["status"], "ok");
         assert_eq!(a["resolves"], true);
@@ -402,6 +518,21 @@ mod tests {
         src.insert(QUEUE, render(&items));
         assert!(load(&src).is_ok());
         assert_eq!(sync_text(&src).unwrap(), None);
+    }
+
+    #[test]
+    fn rule_overridden_by_patch_gets_advisory() {
+        let mut src = test_fixture();
+        let mut rules = src.get("rules.yaml").unwrap().to_string();
+        rules.push_str("\"r:2\":\n  scope: {beat: S2.b1, role: b-roll}\n  do: {cut_on: beat.strong}\n  by: human\n");
+        src.insert("rules.yaml", rules);
+        let items = build(&src).unwrap();
+        let adv = item(&items, "q:rule_vs_patch:r:2");
+        assert_eq!(adv["options"], json!([]));
+        assert_eq!(adv["assignee"], "human");
+        assert!(adv["note"].as_str().unwrap().contains("S2.b1/visual[1]"));
+        // r:1（S2.b2）没有 cut 补丁，状态是 aligned，不该有提醒
+        assert!(!items.iter().any(|(id, _)| id == "q:rule_vs_patch:r:1"));
     }
 
     #[test]
