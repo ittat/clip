@@ -7,6 +7,10 @@
 //! 路由：
 //! - `GET /`：大纲 + 脚本视图 + 时间线页面
 //! - `GET /api/project`：段落、节拍、旁白、时长、状态、冲突、时间线轨道、补丁
+//!   （旁白带 `audio_url`：锁文件 hash 不是 stub 且 `gen/` 里真有文件时为
+//!   `/gen/<文件>`，否则为 `null`，供 A1 音频预览判断“未合成”）
+//! - `GET /gen/<文件>`：直出 `<工程>/gen/` 里的 wav（旁白重合成产物），
+//!   供浏览器播 A1；只认纯文件名 + `.wav` 后缀，`..`、斜杠、不存在的文件一律 404
 //! - `POST /api/retext`：`{"id": "n:S2.2", "text": "新句子"}` 改旁白文本
 //! - `POST /api/remove`：`{"id": "n:S2.2"}` 删句子（删掉用它的节拍；含 must 词的不能删）
 //! - `POST /api/set-pause`：`{"beat": "S2.b1", "value_cs": 60}` 改节拍后的停顿
@@ -14,6 +18,11 @@
 //! - `POST /api/set-budget`：`{"section": "S2", "value_cs": 900}` 声明段落预算；
 //!   `value_cs` 为 `null` 时清除声明、恢复推导值
 //! - `POST /api/anchor`：`{"patch": "ov2", "at": "n:S2.1.w5", "offset": "+2f"}` 改补丁主锚点
+//! - `POST /api/trim`：`{"clip": "S2.b1/visual[1]", "edge": "in", "rec_cs": 600}` 修整画面片段的入点/出点
+//!   （阶段 4 M2：新边在时间线上的位置 → 素材内偏移 → `{cut: in}` / `{cut: out}` 补丁进 overrides.yaml；
+//!   同槽位同边已有修整补丁时改它的锚点，不新建；冻结段会被拒；修整点必须在片段内部）
+//! - `GET /api/project` 另给时间线：片段带 `src_in_cs` / `src_len_cs`（修整与吸附的素材窗口），
+//!   顶层带 `bars`（小节线：`{cue, start_cs, bar_cs, count}`，供拖停顿吸附）
 //! - `POST /api/move`：`{"section": "S2", "after": "S1"}` 把段落移到 S1 后面；
 //!   `after` 为 `null` 或缺失时移到最前（改 `structure.yaml` 的 `sequence`）
 //! - `POST /api/media`：`{"q": "主持人"}` 按镜头 ID 与 desc 字段子串检索镜头
@@ -41,8 +50,8 @@ use std::sync::{Arc, Mutex};
 use core_collab::read::{media_list, query};
 use core_collab::Reject;
 use core_compile::{compile, freeze, REPORT, TIMELINE};
-use core_model::{format_duration, Anchor, Fit, Role, Tick, FLICKS_PER_SECOND};
-use core_store::{load, remove_source, write_source};
+use core_model::{format_duration, Anchor, Fit, MusicId, Role, Tick, FLICKS_PER_SECOND};
+use core_store::{load, remove_source, write_source, SourceSet};
 use serde_json::{json, Value};
 
 use crate::change::{io_err, read_src_r, rj, store_commit, store_propose};
@@ -91,9 +100,41 @@ fn err_json(r: &Reject) -> Value {
 }
 
 /// 工程当前状态：段落、节拍、旁白、时长、状态、冲突。
+/// 旁白 → 可播音频的 URL（阶段 4 M3）。读锁文件原文的 hash 与 audio 字段：
+/// hash 为 `stub-unverified`（占位）或 `gen/` 里没这个文件时都不算有音频。
+/// 锁文件缺失、解析失败时返回空表（当作全部未合成，不让整个 project 失败）。
+fn tts_audio_urls(dir: &Path, src: &SourceSet) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(lock) = src.get("locks/tts.lock.json") else {
+        return out;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(lock) else {
+        return out;
+    };
+    let Some(entries) = v["entries"].as_object() else {
+        return out;
+    };
+    for (id, e) in entries {
+        let audio = e["audio"].as_str().unwrap_or("");
+        let hash = e["hash"].as_str().unwrap_or("");
+        if audio.is_empty() || hash == "stub-unverified" {
+            continue;
+        }
+        if !dir.join(audio).is_file() {
+            continue;
+        }
+        out.insert(id.clone(), format!("/{audio}"));
+    }
+    out
+}
+
 fn project_json(dir: &Path) -> Result<Value, Reject> {
     let src = read_src_r(dir)?;
     let p = load(&src).map_err(|e| io_err(format!("工程无效：{e}")))?;
+    // 旁白有没有可播的真音频（阶段 4 M3）：锁文件 hash 不是 stub 且 gen/ 里
+    // 真有这个文件，两个条件缺一不可——hash 是真的但文件被删了，浏览器也播
+    // 不出来；文件在但 hash 还是 stub，说明没经过重合成，播出来也是占位。
+    let audio_urls = tts_audio_urls(dir, &src);
     let out = compile(&src).map_err(|e| io_err(format!("编译失败：{e}")))?;
     let report: Value = out
         .files
@@ -128,6 +169,8 @@ fn project_json(dir: &Path) -> Result<Value, Reject> {
                     "dur_cs": cs(rb["voice"]["len"].as_i64().unwrap_or(0)),
                     "natural_cs": cs(rb["voice"]["natural"].as_i64().unwrap_or(0)),
                     "estimated": estimated.contains(v.narration.as_str()),
+                    // 有没有可播的真音频：有则给 /gen/ 链接，无则 null（界面标“未合成”）
+                    "audio_url": audio_urls.get(v.narration.as_str()),
                     // 词时间是否估算：直接读锁文件条目，不走报告
                     "words_estimated": p
                         .tts
@@ -243,6 +286,9 @@ fn project_json(dir: &Path) -> Result<Value, Reject> {
                             "origin": c["origin"].as_str().unwrap_or(""),
                             "rec_in_cs": cs(c["rec_in"].as_i64().unwrap_or(0)),
                             "rec_out_cs": cs(c["rec_out"].as_i64().unwrap_or(0)),
+                            "src_in_cs": cs(c["src_in"].as_i64().unwrap_or(0)),
+                            "src_len_cs": cs(c["src_out"].as_i64().unwrap_or(0)
+                                - c["src_in"].as_i64().unwrap_or(0)),
                             "src": c["src"].as_str().unwrap_or(""),
                             "speed_ppm": c["speed_ppm"].as_i64().unwrap_or(1_000_000),
                             "patches": c["patches"],
@@ -251,6 +297,28 @@ fn project_json(dir: &Path) -> Result<Value, Reject> {
                     })
                     .collect();
                 tracks.insert(name.clone(), Value::Array(clips));
+            }
+        }
+    }
+    // 小节线（阶段 4 M2 吸附目标）：报告里音乐排布的起点 + 媒体索引的拍长 × 拍号
+    let mut bars = Vec::new();
+    if let Some(obj) = report["music"].as_object() {
+        for (cue, m) in obj {
+            let Ok(mid) = MusicId::parse(cue) else {
+                continue;
+            };
+            let Some(mu) = p.media.music.get(&mid) else {
+                continue;
+            };
+            let bar_flicks = mu.beat.flicks() * i64::from(mu.meter);
+            let count = m["bars_used"].as_i64().unwrap_or(0);
+            if bar_flicks > 0 && count > 0 {
+                bars.push(json!({
+                    "cue": cue,
+                    "start_cs": cs(m["start"].as_i64().unwrap_or(0)),
+                    "bar_cs": cs(bar_flicks),
+                    "count": count,
+                }));
             }
         }
     }
@@ -263,6 +331,7 @@ fn project_json(dir: &Path) -> Result<Value, Reject> {
         "within": report["intent"]["within"].as_bool().unwrap_or(false),
         "sections": sections,
         "timeline": {"tracks": tracks},
+        "bars": bars,
         "patches": patches,
         "word_anchors": word_anchors,
         "conflicts": report["conflicts"],
@@ -350,6 +419,103 @@ fn edit(dir: &Path, op: core_collab::Op, intent: &str) -> (u16, Value) {
     }
 }
 
+/// 修整画面片段的入点/出点（阶段 4 M2）：前端只报新边在时间线上的位置（cs），
+/// 这里按当前编译几何算出素材内偏移，落成补丁（新建或改已有同边修整补丁的锚点）。
+/// 只算几何、不写文件；写文件走 `edit`（变更集）。
+fn build_trim_op(dir: &Path, body: &[u8]) -> Result<core_collab::Op, Reject> {
+    let clip = body_id(body, "clip")?;
+    let edge = body_id(body, "edge")?;
+    let rec_cs = body_int(body, "rec_cs")?;
+    if edge != "in" && edge != "out" {
+        return Err(rj(
+            "invalid",
+            "边应写 in（入点）或 out（出点）".to_string(),
+            None,
+        ));
+    }
+    let src = read_src_r(dir)?;
+    let p = load(&src).map_err(|e| io_err(format!("工程无效：{e}")))?;
+    let out = compile(&src).map_err(|e| io_err(format!("编译失败：{e}")))?;
+    let tl: Value = out
+        .files
+        .get(TIMELINE)
+        .and_then(|b| serde_json::from_slice(b).ok())
+        .ok_or_else(|| io_err("编译没有产出时间线".to_string()))?;
+    // 找到画面片段（只要 V1/V2）：时间线位置与素材窗口都用 flicks 算，不经 cs 舍入
+    let mut found: Option<(i64, i64, i64, i64)> = None;
+    for track in ["V1", "V2"] {
+        for c in tl["tracks"][track].as_array().into_iter().flatten() {
+            if c["id"].as_str() == Some(clip.as_str()) {
+                found = Some((
+                    c["rec_in"].as_i64().unwrap_or(0),
+                    c["rec_out"].as_i64().unwrap_or(0),
+                    c["src_in"].as_i64().unwrap_or(0),
+                    c["src_out"].as_i64().unwrap_or(0),
+                ));
+            }
+        }
+    }
+    let (rec_in, rec_out, src_in, src_out) = found.ok_or_else(|| {
+        rj(
+            "invalid",
+            format!("时间线上没有画面片段 {clip}"),
+            Some("只能修整 V1/V2 上的画面片段"),
+        )
+    })?;
+    let rec = Tick(rec_cs * FLICKS_PER_SECOND / 100);
+    if rec.0 <= rec_in || rec.0 >= rec_out {
+        return Err(rj(
+            "invalid",
+            "修整点要在片段内部（不能拖到边上或外面）".to_string(),
+            None,
+        ));
+    }
+    // 片段 ID 是 `{节拍}/visual[{i}]`，补丁目标写成 `S2.b1.visual[1]`；镜头取模型里的当前值
+    let (beat_id, idx) = clip
+        .split_once("/visual[")
+        .and_then(|(b, rest)| {
+            rest.strip_suffix(']')
+                .and_then(|i| i.parse::<usize>().ok())
+                .map(|i| (b, i))
+        })
+        .ok_or_else(|| rj("invalid", format!("片段 {clip} 不是画面槽位"), None))?;
+    let bid = core_model::BeatId::parse(beat_id).map_err(|e| rj("invalid", e.to_string(), None))?;
+    let shot = p
+        .beats
+        .get(&bid)
+        .and_then(|b| b.visual.get(idx))
+        .map(|v| v.shot.clone())
+        .ok_or_else(|| rj("invalid", format!("节拍 {bid} 没有 visual[{idx}]"), None))?;
+    let s = p
+        .media
+        .shots
+        .get(&shot)
+        .ok_or_else(|| rj("invalid", format!("镜头 {shot} 不在素材索引中"), None))?;
+    // 素材位置按变速比换算（与 core-compile 的 apply_patch 同款公式，整数算）：
+    // 画面帧在时间线上的位置不变，所以新边对应的素材位置就是锚点要指的位置
+    let src_len = src_out - src_in;
+    let media =
+        src_in as i128 + (rec.0 - rec_in) as i128 * src_len as i128 / (rec_out - rec_in) as i128;
+    let off = media - s.src_in.0 as i128;
+    if off < 0 || off >= s.duration().0 as i128 {
+        return Err(rj("invalid", "修整位置超出镜头长度".to_string(), None));
+    }
+    let anchor = format!("{}@+{}", shot.as_str(), format_duration(Tick(off as i64)));
+    let slot = clip.replacen('/', ".", 1);
+    Ok(core_collab::Op::Trim {
+        target: slot,
+        edge,
+        at: anchor,
+    })
+}
+
+fn trim_route(dir: &Path, body: &[u8]) -> (u16, Value) {
+    match build_trim_op(dir, body) {
+        Ok(op) => edit(dir, op, "网页时间线修整片段"),
+        Err(r) => (400, err_json(&r)),
+    }
+}
+
 /// 冻结 / 解冻段落：直接写 `frozen/<段落>.json`（和 CLI `clip freeze` 一样，不走变更集）。
 fn freeze_route(dir: &Path, body: &[u8], do_freeze: bool) -> (u16, String, &'static str) {
     let section = match body_id(body, "section") {
@@ -433,6 +599,37 @@ fn resynth_route(dir: &Path, body: &[u8]) -> (u16, String, &'static str) {
             let code = if e.starts_with("旁白 ") { 400 } else { 500 };
             (code, err_json(&io_err(e)).to_string(), JSON)
         }
+    }
+}
+
+/// `GET /gen/<文件>`：直出 `<工程>/gen/` 里的 wav（旁白重合成产物），供浏览器
+/// 播 A1（阶段 4 M3）。只认纯文件名 + `.wav` 后缀；`..`、斜杠、反斜杠、
+/// 非 wav、不存在的文件一律 404。文件是整包返回，不支持 Range——文件小
+/// （单句约 170KB）、又在本地，浏览器下完全部再 seek 即可。
+fn gen_route(dir: &Path, path: &str) -> (u16, Vec<u8>, &'static str) {
+    let not_found = || {
+        (
+            404,
+            "{\"status\":\"not_found\",\"message\":\"没有这个音频\"}"
+                .as_bytes()
+                .to_vec(),
+            JSON,
+        )
+    };
+    let Some(name) = path.strip_prefix("/gen/") else {
+        return not_found();
+    };
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || !name.ends_with(".wav")
+    {
+        return not_found();
+    }
+    match std::fs::read(dir.join("gen").join(name)) {
+        Ok(bytes) => (200, bytes, "audio/wav"),
+        Err(_) => not_found(),
     }
 }
 
@@ -554,6 +751,10 @@ fn handle(dir: &Path, method: &str, path: &str, body: &[u8]) -> (u16, String, &'
                 (Err(r), _) | (_, Err(r)) => return (400, err_json(&r).to_string(), JSON),
             };
             let (code, v) = edit(dir, op, "网页改补丁锚点");
+            (code, v.to_string(), JSON)
+        }
+        ("POST", "/api/trim") => {
+            let (code, v) = trim_route(dir, body);
             (code, v.to_string(), JSON)
         }
         ("POST", "/api/freeze") => freeze_route(dir, body, true),
@@ -678,6 +879,12 @@ fn serve_conn(mut stream: TcpStream, dir: &Path, lock: &Mutex<()>) {
         return;
     }
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    // /gen/<文件> 是音频直出（wav 二进制），不走通用的 JSON handle（同 /api/export）。
+    if method == "GET" && path.starts_with("/gen/") {
+        let (code, bytes, ctype) = gen_route(dir, &path);
+        respond(&mut stream, code, ctype, &bytes);
+        return;
+    }
     // /api/export 是文件下载（带 Content-Disposition），不走通用的 JSON handle。
     if method == "GET" && path == "/api/export" {
         let (code, bytes) = export_route(dir);
@@ -846,6 +1053,277 @@ mod tests {
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["code"], "invalid");
         assert!(v["message"].as_str().unwrap().contains("超出 flex 区间"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_includes_bars_and_clip_src_window() {
+        let dir = copy_fixture("bars");
+        let (code, body, _) = handle(&dir, "GET", "/api/project", b"");
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        // 小节线：M1 从 2.8s 起、每小节 2s（120bpm × 4/4）、用了 4 小节
+        assert_eq!(
+            v["bars"],
+            json!([{"cue": "M1", "start_cs": 280, "bar_cs": 200, "count": 4}])
+        );
+        // 片段的素材窗口（S2.b1.visual[1]：ov2 裁头后 rec 5.8–6.8s、src 约 4.55–5.5s）
+        let c = &v["timeline"]["tracks"]["V2"][0];
+        assert_eq!(c["id"], "S2.b1/visual[1]");
+        assert_eq!(c["rec_in_cs"], 580);
+        assert_eq!(c["rec_out_cs"], 680);
+        assert_eq!(c["src_in_cs"], 455);
+        assert_eq!(c["src_len_cs"], 95);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trim_in_via_api_moves_window() {
+        let dir = copy_fixture("trimin");
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/trim",
+            "{\"clip\":\"S2.b1/visual[1]\",\"edge\":\"in\",\"rec_cs\":600}".as_bytes(),
+        );
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "applied");
+        // 修整只动媒体窗口，不动节拍跨度：总长不变
+        assert_eq!(v["total_before_cs"], 1080);
+        assert_eq!(v["total_after_cs"], 1080);
+        let c = &v["project"]["timeline"]["tracks"]["V2"][0];
+        assert_eq!(c["rec_in_cs"], 600);
+        assert_eq!(c["src_in_cs"], 474);
+        assert_eq!(c["rec_out_cs"], 680);
+        let patches = v["project"]["patches"].as_array().unwrap();
+        let ov4 = patches.iter().find(|p| p["id"] == "ov4").unwrap();
+        assert_eq!(ov4["patch"], "裁头");
+        assert_eq!(ov4["target"], "S2.b1.visual[1]");
+        assert!(ov4["anchor"].as_str().unwrap().starts_with("shot:B.2@+"));
+        let ov = fs::read_to_string(dir.join("overrides.yaml")).unwrap();
+        assert!(ov.contains("ov4:"), "{ov}");
+        assert!(ov.contains("patch: {cut: in}"), "{ov}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trim_out_via_api() {
+        let dir = copy_fixture("trimout");
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/trim",
+            "{\"clip\":\"S2.b2/visual[0]\",\"edge\":\"out\",\"rec_cs\":1000}".as_bytes(),
+        );
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "applied");
+        assert_eq!(v["total_before_cs"], 1080);
+        assert_eq!(v["total_after_cs"], 1080);
+        // S2.b2.visual[0] 是 b-roll，按角色分在 V2 轨（仓库 build/ 里的时间线是旧产物，别信它）
+        let clips = v["project"]["timeline"]["tracks"]["V2"].as_array().unwrap();
+        let c = clips.iter().find(|c| c["id"] == "S2.b2/visual[0]").unwrap();
+        assert_eq!(c["rec_out_cs"], 1000);
+        assert_eq!(c["src_len_cs"], 320);
+        let patches = v["project"]["patches"].as_array().unwrap();
+        let ov4 = patches.iter().find(|p| p["id"] == "ov4").unwrap();
+        assert_eq!(ov4["patch"], "裁尾");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trim_second_time_updates_same_patch() {
+        let dir = copy_fixture("trimtwice");
+        let trim = |rec_cs: i64| {
+            handle(
+                &dir,
+                "POST",
+                "/api/trim",
+                format!("{{\"clip\":\"S2.b1/visual[1]\",\"edge\":\"in\",\"rec_cs\":{rec_cs}}}")
+                    .as_bytes(),
+            )
+        };
+        let (code, body, _) = trim(600);
+        assert_eq!(code, 200, "{body}");
+        let (code, body, _) = trim(620);
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["project"]["timeline"]["tracks"]["V2"][0]["rec_in_cs"],
+            620
+        );
+        // 同槽位同边再修：改 ov4 的锚点，不新建 ov5
+        let ov = fs::read_to_string(dir.join("overrides.yaml")).unwrap();
+        assert!(ov.contains("ov4:"), "{ov}");
+        assert!(!ov.contains("ov5:"), "{ov}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 阶段 4 M3：旁白音频可用性（audio_url）与 /gen/ 直出
+    fn set_lock_hash(dir: &Path, id: &str, hash: &str) {
+        let path = dir.join("locks/tts.lock.json");
+        let mut v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        v["entries"][id]["hash"] = json!(hash);
+        fs::write(&path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    }
+
+    fn narration_audio_url(v: &Value, id: &str) -> Option<String> {
+        for s in v["sections"].as_array().unwrap() {
+            for b in s["beats"].as_array().unwrap() {
+                if b["narration"]["id"] == id {
+                    return b["narration"]["audio_url"].as_str().map(str::to_string);
+                }
+            }
+        }
+        panic!("旁白 {id} 不在 project 里");
+    }
+
+    #[test]
+    fn project_marks_narration_without_audio() {
+        // 夹具：三句全是 stub 锁、无 gen/ 文件 → audio_url 全是 null
+        let dir = copy_fixture("m3-noaudio");
+        let (code, body, _) = handle(&dir, "GET", "/api/project", b"");
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(narration_audio_url(&v, "n:S1.1"), None);
+        assert_eq!(narration_audio_url(&v, "n:S2.1"), None);
+        assert_eq!(narration_audio_url(&v, "n:S2.2"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_marks_narration_with_real_audio() {
+        // 只有 hash 是真的且 gen/ 里真有文件那句才有 audio_url
+        let dir = copy_fixture("m3-audio");
+        fs::create_dir_all(dir.join("gen")).unwrap();
+        fs::write(dir.join("gen/n_S2.2.wav"), b"RIFF....WAVE").unwrap();
+        set_lock_hash(&dir, "n:S2.2", "mimo-v2.5-tts:deadbeef");
+        let (code, body, _) = handle(&dir, "GET", "/api/project", b"");
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            narration_audio_url(&v, "n:S2.2"),
+            Some("/gen/n_S2.2.wav".to_string())
+        );
+        assert_eq!(narration_audio_url(&v, "n:S1.1"), None);
+        assert_eq!(narration_audio_url(&v, "n:S2.1"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_real_hash_without_file_is_not_audio() {
+        // hash 是真的、文件被删了 → 播不出来，audio_url 仍是 null
+        let dir = copy_fixture("m3-nofile");
+        set_lock_hash(&dir, "n:S2.2", "mimo-v2.5-tts:deadbeef");
+        let (code, body, _) = handle(&dir, "GET", "/api/project", b"");
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(narration_audio_url(&v, "n:S2.2"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gen_route_serves_wav() {
+        let dir = copy_fixture("m3-gen");
+        fs::create_dir_all(dir.join("gen")).unwrap();
+        fs::write(dir.join("gen/n_S2.2.wav"), b"RIFF....WAVE").unwrap();
+        let (code, bytes, ctype) = gen_route(&dir, "/gen/n_S2.2.wav");
+        assert_eq!(code, 200);
+        assert_eq!(ctype, "audio/wav");
+        assert_eq!(bytes, b"RIFF....WAVE");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gen_route_rejects_traversal_non_wav_and_missing() {
+        let dir = copy_fixture("m3-gen2");
+        fs::create_dir_all(dir.join("gen")).unwrap();
+        fs::write(dir.join("gen/n_S2.2.wav"), b"RIFF").unwrap();
+        for bad in [
+            "/gen/../locks/tts.lock.json",
+            "/gen/sub/n_S2.2.wav",
+            "/gen/n_S2.2.mp3",
+            "/gen/..\\locks\\tts.lock.json",
+            "/gen/",
+            "/gen",
+        ] {
+            let (code, _, _) = gen_route(&dir, bad);
+            assert_eq!(code, 404, "{bad}");
+        }
+        let (code, _, _) = gen_route(&dir, "/gen/n_S9.9.wav");
+        assert_eq!(code, 404);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trim_outside_clip_is_rejected() {
+        let dir = copy_fixture("trimbad");
+        // 修整点在片段外（V2 片段是 580–680cs）
+        for rec_cs in [500, 680, 700] {
+            let (code, body, _) = handle(
+                &dir,
+                "POST",
+                "/api/trim",
+                format!("{{\"clip\":\"S2.b1/visual[1]\",\"edge\":\"in\",\"rec_cs\":{rec_cs}}}")
+                    .as_bytes(),
+            );
+            assert_eq!(code, 400, "rec_cs={rec_cs}: {body}");
+        }
+        // 边写错、不是画面片段，都被拒
+        let (code, _, _) = handle(
+            &dir,
+            "POST",
+            "/api/trim",
+            "{\"clip\":\"S2.b1/visual[1]\",\"edge\":\"middle\",\"rec_cs\":600}".as_bytes(),
+        );
+        assert_eq!(code, 400);
+        let (code, _, _) = handle(
+            &dir,
+            "POST",
+            "/api/trim",
+            "{\"clip\":\"S2.b1/voice\",\"edge\":\"in\",\"rec_cs\":300}".as_bytes(),
+        );
+        assert_eq!(code, 400);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trim_frozen_section_is_rejected() {
+        let dir = copy_fixture("trimfrozen");
+        let (code, _, _) = handle(
+            &dir,
+            "POST",
+            "/api/freeze",
+            "{\"section\":\"S2\"}".as_bytes(),
+        );
+        assert_eq!(code, 200);
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/trim",
+            "{\"clip\":\"S2.b1/visual[1]\",\"edge\":\"in\",\"rec_cs\":600}".as_bytes(),
+        );
+        assert_eq!(code, 400, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["code"], "forbidden");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_beat_via_api_ripples_total() {
+        let dir = copy_fixture("removebeat");
+        // 删 S1.b1（S1 唯一的节拍）= 删整个 S1 段，下游 S2 前移到 0；
+        // 总长 1080 → 856cs：剩下的 800cs 被求解器按最多 8% 慢放拉伸（800×1.07），
+        // 去够 11s 目标的下限窗口，不是精确减掉 S1 的 280cs
+        let (code, body, _) = handle(&dir, "POST", "/api/remove", "{\"id\":\"S1.b1\"}".as_bytes());
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "applied");
+        assert_eq!(v["total_before_cs"], 1080);
+        assert_eq!(v["total_after_cs"], 856);
+        assert_eq!(v["project"]["sections"][0]["id"], "S2");
+        assert_eq!(v["project"]["sections"][0]["beats"][0]["start_cs"], 0);
         let _ = fs::remove_dir_all(&dir);
     }
 

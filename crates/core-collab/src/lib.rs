@@ -587,6 +587,9 @@ pub fn touched(p: &Project, ops: &[Op]) -> Option<std::collections::BTreeSet<Sec
             Op::Swap { target, .. } => {
                 visual_target(target).and_then(|(b, _)| section_of_beat_str(p, b))
             }
+            Op::Trim { target, .. } => {
+                visual_target(target).and_then(|(b, _)| section_of_beat_str(p, b))
+            }
             Op::Remove { target } => {
                 if let Ok(s) = SectionId::parse(target) {
                     Some(s)
@@ -797,6 +800,99 @@ fn apply_one(p: &Project, files: &mut Files, op: &Op, by: &str, k: usize) -> Res
             } else {
                 Risk::Low
             })
+        }
+        Op::Trim { target, edge, at } => {
+            let (beat, idx) = visual_target(target).ok_or_else(|| {
+                rej(
+                    k,
+                    "invalid",
+                    format!("`{target}` 应写成 S2.b1.visual[0]"),
+                    None,
+                )
+            })?;
+            let bid = beat_of(p, k, beat)?;
+            beat_not_frozen(p, k, &bid)?;
+            if idx >= p.beats[&bid].visual.len() {
+                return Err(rej(k, "invalid", format!("{bid} 没有 visual[{idx}]"), None));
+            }
+            let want_cut_in = match edge.as_str() {
+                "in" => true,
+                "out" => false,
+                _ => {
+                    return Err(rej(
+                        k,
+                        "invalid",
+                        format!("边 `{edge}` 应写 in（入点）或 out（出点）"),
+                        None,
+                    ));
+                }
+            };
+            let anchor = Anchor::parse(at, &p.config.fps)
+                .map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+            let Anchor::Offset(shot, off) = anchor else {
+                return Err(rej(
+                    k,
+                    "invalid",
+                    "修整的锚点应写成 shot:B.3@+2.5s（素材内偏移）",
+                    Some("入点/出点是素材坐标，只能用镜头内偏移定位"),
+                ));
+            };
+            let s =
+                p.media.shots.get(&shot).ok_or_else(|| {
+                    rej(k, "invalid", format!("镜头 {shot} 不在素材索引中"), None)
+                })?;
+            if off < Tick::ZERO || off >= s.duration() {
+                return Err(rej(k, "invalid", "修整位置超出镜头长度", None));
+            }
+            // 已有同边修整补丁（cut + 镜头内偏移锚点）时改它的锚点，不再新建。
+            // 规则驱动的裁头（如 ov2 的 bar 锚点）不是修整补丁，不碰它。
+            let existing = p.overrides.iter().find(|(_, o)| {
+                o.beat == bid
+                    && o.slot == Slot::Visual(idx)
+                    && matches!(
+                        (&o.patch, want_cut_in),
+                        (Patch::CutIn, true) | (Patch::CutOut, false)
+                    )
+                    && matches!(o.anchor.at, Anchor::Offset(..))
+            });
+            if let Some((oid, _)) = existing {
+                let oid = oid.to_string();
+                return apply_one(
+                    p,
+                    files,
+                    &Op::Anchor {
+                        target: oid,
+                        at: at.clone(),
+                        offset: None,
+                    },
+                    by,
+                    k,
+                );
+            }
+            // 新建：编号取现有最大 ovN + 1，块按仓库既有写法追加到 overrides.yaml 末尾
+            let next = p
+                .overrides
+                .keys()
+                .filter_map(|id| id.as_str().strip_prefix("ov")?.parse::<u32>().ok())
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let id = format!("ov{next}");
+            let mut d = doc(files, "overrides.yaml");
+            let r = d.insert(None, &id, "");
+            d.insert(Some(r), "anchor", &format_map(&[("at".to_string(), q(at))]));
+            d.insert(Some(r), "target", target);
+            d.insert(
+                Some(r),
+                "patch",
+                &format_map(&[(
+                    "cut".to_string(),
+                    if want_cut_in { "in" } else { "out" }.to_string(),
+                )]),
+            );
+            d.insert(Some(r), "by", &q(by));
+            put(files, "overrides.yaml", &d);
+            Ok(Risk::Low)
         }
         Op::AddRule {
             id,
@@ -1442,6 +1538,146 @@ mod tests {
         assert!(ov.contains("# 挂在素材内偏移上"), "其他注释不动");
         let intent = propose(&src, vec![set("intent.duration", "10s")], "ai", "").unwrap();
         assert_eq!(intent.risk, Risk::High);
+    }
+
+    #[test]
+    fn trim_creates_cut_patch_and_applies() {
+        let src = fixture();
+        // S2.b1.visual[1] 是 B.2（b.mp4 3–5.5s），显示窗口 rec 5.8–6.8s、src 约 4.55–5.5s
+        // （ov2 已按小节裁头）；把入点修到 6.0s：素材约 4.74s，相对镜头起点 3s 的偏移 1.74s
+        let trim = Op::Trim {
+            target: "S2.b1.visual[1]".into(),
+            edge: "in".into(),
+            at: "shot:B.2@+1.74s".into(),
+        };
+        let prop = propose(&src, vec![trim], "human", "").unwrap();
+        assert_eq!(prop.risk, Risk::Low);
+        assert_eq!(prop.files, vec!["overrides.yaml".to_string()]);
+        let p = load(&src).unwrap();
+        let a = apply_ops(&p, &src, &prop.ops, "human").unwrap();
+        let ov = a.src.get("overrides.yaml").unwrap();
+        assert!(ov.contains("ov4:"), "{ov}");
+        assert!(ov.contains("anchor: {at: \"shot:B.2@+1.74s\"}"), "{ov}");
+        assert!(ov.contains("target: S2.b1.visual[1]"), "{ov}");
+        assert!(ov.contains("patch: {cut: in}"), "{ov}");
+        assert!(ov.contains("# 挂在素材内偏移上"), "旧注释不动");
+        // 编译后补丁应用：裁头到 6.0s 附近（整数除法允许 1cs 误差），总长不变
+        let after = report_of(&a.src).unwrap();
+        assert_eq!(after["total"].as_i64().unwrap(), 7620480000);
+        assert_eq!(after["patches"]["ov4"]["status"], "applied");
+        let at = after["patches"]["ov4"]["applied_at"].as_i64().unwrap();
+        assert!((at - 4233600000).abs() <= 7056000, "applied_at={at}");
+        // ov2 的规则裁头不动：仍按 bar 锚点应用
+        assert_eq!(after["patches"]["ov2"]["status"], "applied");
+        // 时间线片段的入点就是补丁的落点
+        let out = compile(&a.src).unwrap();
+        let tl: Value =
+            serde_json::from_slice(out.files.get(core_compile::TIMELINE).unwrap()).unwrap();
+        let clip = tl["tracks"]["V2"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "S2.b1/visual[1]")
+            .unwrap();
+        assert_eq!(clip["rec_in"], after["patches"]["ov4"]["applied_at"]);
+    }
+
+    #[test]
+    fn trim_out_and_update_in_place() {
+        let src = fixture();
+        // S2.b2.visual[0] 是 B.3（显示窗口 rec 6.8–10.8s、src 12–16s），出点修到 10.0s：
+        // 素材 15.2s，相对镜头起点 12s 的偏移 3.2s
+        let out = Op::Trim {
+            target: "S2.b2.visual[0]".into(),
+            edge: "out".into(),
+            at: "shot:B.3@+3.2s".into(),
+        };
+        let prop = propose(&src, vec![out], "human", "").unwrap();
+        let p = load(&src).unwrap();
+        let a = apply_ops(&p, &src, &prop.ops, "human").unwrap();
+        let ov = a.src.get("overrides.yaml").unwrap();
+        assert!(ov.contains("ov4:"), "{ov}");
+        assert!(ov.contains("patch: {cut: out}"), "{ov}");
+        let after = report_of(&a.src).unwrap();
+        assert_eq!(after["patches"]["ov4"]["status"], "applied");
+        let at = after["patches"]["ov4"]["applied_at"].as_i64().unwrap();
+        assert!((at - 7056000000).abs() <= 7056000, "applied_at={at}");
+        // 同槽位同边再修一次：改 ov4 的锚点，不新建 ov5
+        let again = Op::Trim {
+            target: "S2.b2.visual[0]".into(),
+            edge: "out".into(),
+            at: "shot:B.3@+2.5s".into(),
+        };
+        let prop2 = propose(&a.src, vec![again], "human", "").unwrap();
+        let p2 = load(&a.src).unwrap();
+        let a2 = apply_ops(&p2, &a.src, &prop2.ops, "human").unwrap();
+        let ov2 = a2.src.get("overrides.yaml").unwrap();
+        assert!(ov2.contains("anchor: {at: \"shot:B.3@+2.5s\"}"), "{ov2}");
+        assert!(!ov2.contains("ov5:"), "{ov2}");
+    }
+
+    #[test]
+    fn trim_frozen_section_is_rejected() {
+        let src = fixture();
+        let (name, bytes) = core_compile::freeze(&src, "S2").unwrap();
+        let mut frozen = src.clone();
+        frozen.insert(&name, String::from_utf8(bytes).unwrap());
+        let err = propose(
+            &frozen,
+            vec![Op::Trim {
+                target: "S2.b1.visual[1]".into(),
+                edge: "in".into(),
+                at: "shot:B.2@+1.74s".into(),
+            }],
+            "human",
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "forbidden");
+    }
+
+    #[test]
+    fn trim_rejects_bad_anchor_and_slot() {
+        let src = fixture();
+        // 不是镜头内偏移锚点
+        let err = propose(
+            &src,
+            vec![Op::Trim {
+                target: "S2.b1.visual[1]".into(),
+                edge: "in".into(),
+                at: "bar:M1.2.b3".into(),
+            }],
+            "human",
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid");
+        // 偏移超出镜头长度（B.2 只有 2.5s）
+        let err = propose(
+            &src,
+            vec![Op::Trim {
+                target: "S2.b1.visual[1]".into(),
+                edge: "in".into(),
+                at: "shot:B.2@+9s".into(),
+            }],
+            "human",
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid");
+        // 槽位不存在
+        let err = propose(
+            &src,
+            vec![Op::Trim {
+                target: "S2.b1.visual[9]".into(),
+                edge: "in".into(),
+                at: "shot:B.2@+1s".into(),
+            }],
+            "human",
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid");
     }
 
     #[test]

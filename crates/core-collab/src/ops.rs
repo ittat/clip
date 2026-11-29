@@ -39,6 +39,16 @@ pub enum Op {
         #[serde(default)]
         offset: Option<String>,
     },
+    /// 修整画面槽位的入点/出点（阶段 4 M2）：`S2.b1.visual[1]` 的 `in` 边或 `out` 边
+    /// 落到 `shot:B.3@+2.5s`。已有同边修整补丁（cut + 镜头内偏移锚点）时改它的
+    /// 锚点，否则新建一个 `{cut: in}` / `{cut: out}` 补丁进 overrides.yaml。
+    /// 几何校验（修整点在片段内部）由调用方在 propose 前做；编译时出界会报
+    /// patch_out_of_range 冲突，补丁不应用（与 Anchor 同款诚实度）。
+    Trim {
+        target: String,
+        edge: String,
+        at: String,
+    },
     AddRule {
         id: String,
         scope: BTreeMap<String, String>,
@@ -168,6 +178,20 @@ pub fn parse_line(line: &str) -> Result<Op, String> {
                 offset: t.get(3).map(|x| (*x).to_string()),
             })
         }
+        Some("trim") => {
+            need(4)?;
+            let edge = s(2);
+            if edge != "in" && edge != "out" {
+                return Err(format!(
+                    "`{line}`：边应写 in（入点）或 out（出点），不是 `{edge}`"
+                ));
+            }
+            Ok(Op::Trim {
+                target: s(1),
+                edge,
+                at: s(3),
+            })
+        }
         Some("retext") => {
             need(3)?;
             Ok(Op::Retext {
@@ -213,13 +237,14 @@ mod tests {
 
     #[test]
     fn text_and_json_agree() {
-        let text = "# 注释\nswap S2.b2.visual[0] → shot:C.08\nset S2.budget none\nmove S3 after:S4\nanchor ov2 ev:B.2.1 +2f\n";
+        let text = "# 注释\nswap S2.b2.visual[0] → shot:C.08\nset S2.budget none\nmove S3 after:S4\nanchor ov2 ev:B.2.1 +2f\ntrim S2.b1.visual[1] in shot:B.3@+2.5s\n";
         let ops = parse_ops(text).unwrap();
         let json = r#"[
             {"op": "swap", "target": "S2.b2.visual[0]", "shot": "shot:C.08"},
             {"op": "set", "target": "S2.budget", "value": null},
             {"op": "move", "target": "S3", "after": "S4"},
-            {"op": "anchor", "target": "ov2", "at": "ev:B.2.1", "offset": "+2f"}
+            {"op": "anchor", "target": "ov2", "at": "ev:B.2.1", "offset": "+2f"},
+            {"op": "trim", "target": "S2.b1.visual[1]", "edge": "in", "at": "shot:B.3@+2.5s"}
         ]"#;
         assert_eq!(ops, parse_ops(json).unwrap());
         assert_eq!(
@@ -237,5 +262,7 @@ mod tests {
         assert!(parse_ops("swap S2.b1.visual[0]").is_err());
         assert!(parse_ops("add_rule r:2").is_err());
         assert!(parse_ops(r#"{"op": "nope"}"#).is_err());
+        assert!(parse_ops("trim S2.b1.visual[1] middle shot:B.3@+2.5s").is_err());
+        assert!(parse_ops("trim S2.b1.visual[1] in").is_err());
     }
 }
