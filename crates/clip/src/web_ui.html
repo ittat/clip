@@ -15,6 +15,8 @@
   header nav a { color: #2563eb; text-decoration: none; margin-left: 12px; }
   header .dl { color: #fff; background: #2563eb; text-decoration: none; border-radius: 6px; padding: 5px 12px; font-size: 13px; }
   header .dl:hover { background: #1d4ed8; }
+  .layout-btn { border: 1px solid #dfe3e8; background: #fff; border-radius: 6px; padding: 5px 12px; font: inherit; font-size: 13px; cursor: pointer; }
+  .layout-btn:hover { background: #eef2f5; }
   .badge { font-size: 12px; padding: 2px 8px; border-radius: 20px; background: #e6f4ea; color: #137333; }
   .badge.bad { background: #fce8e6; color: #a50e0e; }
   main { max-width: 760px; margin: 0 auto; padding: 20px; }
@@ -42,21 +44,48 @@
   #status { font-size: 13px; color: #555; padding: 4px 0 16px; min-height: 20px; }
   #status .err { color: #a50e0e; }
   footer { max-width: 760px; margin: 0 auto; padding: 0 20px 30px; font-size: 12px; color: #888; line-height: 1.7; }
-  /* 时间线 */
+  /* 时间线（阶段 4 M1：缩放、标尺、轨道头、布局切换、报告贴原位） */
   .tl-card { background: #fff; border: 1px solid #e3e6ea; border-radius: 10px; padding: 14px 16px; margin-bottom: 16px; }
   .tl-card h2 { font-size: 15px; margin: 0 0 4px; }
   .tl-hint { font-size: 12px; color: #888; margin-bottom: 10px; }
+  .tl-toolbar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; font-size: 12px; }
+  .tl-toolbar button { border: 1px solid #dfe3e8; background: #fff; border-radius: 6px; padding: 3px 10px; font: inherit; font-size: 12px; cursor: pointer; }
+  .tl-toolbar button:hover { background: #eef2f5; }
+  .tl-toolbar #zoomLabel { min-width: 92px; text-align: center; color: #555; }
+  .tl-toolbar .tl-hint { margin: 0; }
   .tl-scroll { overflow-x: auto; }
   .tl-canvas { position: relative; }
-  .tl-ruler { position: relative; height: 18px; border-bottom: 1px solid #e3e6ea; font-size: 11px; color: #999; }
-  .tl-tick { position: absolute; top: 0; border-left: 1px solid #e3e6ea; padding-left: 3px; }
-  .tl-lane { position: relative; height: 40px; border-bottom: 1px solid #f0f2f4; }
-  .tl-lane-label { font-size: 11px; color: #888; padding: 2px 0 0; }
-  .tl-el { position: absolute; top: 5px; height: 30px; border-radius: 5px; font-size: 11px; line-height: 30px; padding: 0 6px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .tl-row { display: flex; }
+  .tl-head { flex: none; width: 148px; position: sticky; left: 0; z-index: 3; background: #fff; border-right: 1px solid #e3e6ea; padding: 4px 8px 4px 0; font-size: 11px; line-height: 1.5; }
+  .tl-head b { font-size: 12px; color: #1a1d21; }
+  .tl-head .th-sub { color: #888; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tl-head .th-lock { color: #92400e; }
+  .tl-ruler-wrap { position: relative; height: 26px; border-bottom: 1px solid #e3e6ea; flex: none; cursor: pointer; }
+  .tl-playhead { position: absolute; top: 0; bottom: 0; width: 2px; background: #dc2626; z-index: 5; pointer-events: none; }
+  .tl-playhead-label { position: absolute; top: 1px; left: 3px; background: #dc2626; color: #fff; font-size: 10px; line-height: 1.4; padding: 1px 4px; border-radius: 3px; white-space: nowrap; }
+  .tl-noaudio { font-size: 10px; background: #fef7e0; color: #7a5c00; border: 1px solid #f5c66b; border-radius: 3px; padding: 0 4px; margin-left: 4px; white-space: nowrap; }
+  .tl-clip.no-audio { border-style: dashed; }
+  #playheadLabel { min-width: 170px; color: #555; }
+  .tl-tick { position: absolute; top: 0; height: 10px; border-left: 1px solid #d0d5db; padding-left: 3px; font-size: 11px; color: #999; line-height: 1; white-space: nowrap; }
+  .tl-tick-min { position: absolute; bottom: 0; height: 5px; border-left: 1px solid #e3e6ea; }
+  .tl-secmark { position: absolute; top: 12px; font-size: 11px; color: #2563eb; font-weight: 600; white-space: nowrap; }
+  .tl-secmark::before { content: ''; display: inline-block; width: 0; height: 0; border: 4px solid transparent; border-top-color: #2563eb; margin-right: 2px; vertical-align: 2px; }
+  .tl-lane { position: relative; height: 48px; border-bottom: 1px solid #f0f2f4; flex: none; }
+  .tl-el { position: absolute; top: 5px; height: 38px; border-radius: 5px; font-size: 11px; padding: 3px 6px; overflow: hidden; }
+  .tl-name { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 11px; line-height: 1.4; }
+  .tl-sub { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 10px; line-height: 1.4; opacity: 0.75; }
+  .tl-pin { color: #92400e; }
   .tl-beat { background: #dbeafe; border: 1px solid #2563eb; color: #1e40af; cursor: pointer; }
   .tl-beat.sel { outline: 2px solid #2563eb; outline-offset: 1px; }
   .tl-beat .handle { position: absolute; right: 0; top: 0; width: 8px; height: 100%; cursor: ew-resize; }
-  .tl-spring { background: repeating-linear-gradient(45deg, #fef3c7 0 6px, #fde68a 6px 12px); border: 1px dashed #d97706; color: #92400e; cursor: ew-resize; text-align: center; }
+  /* 修整手柄（阶段 4 M2）：画面片段左右边，悬停才显形；冻结片段没有手柄 */
+  .tl-clip .tl-trim { position: absolute; top: 0; bottom: 0; width: 8px; cursor: ew-resize; }
+  .tl-clip .tl-trim.l { left: 0; }
+  .tl-clip .tl-trim.r { right: 0; }
+  .tl-clip:hover .tl-trim { background: rgba(255, 255, 255, 0.45); }
+  .tl-spring.snapped { box-shadow: inset 0 0 0 2px #b7791f; }
+  .tl-beat.frozen, .tl-clip.frozen { border-left: 3px solid #d97706; }
+  .tl-spring { background: repeating-linear-gradient(45deg, #fef3c7 0 6px, #fde68a 6px 12px); border: 1px dashed #d97706; color: #92400e; cursor: ew-resize; text-align: center; line-height: 32px; }
   .tl-clip { background: #e6f4ea; border: 1px solid #137333; color: #137333; cursor: pointer; }
   .tl-clip.v { background: #ede9fe; border-color: #6d28d9; color: #5b21b6; }
   .tl-clip.retime { background: repeating-linear-gradient(45deg, #ede9fe 0 6px, #ddd6fe 6px 12px); }
@@ -67,6 +96,15 @@
   .tl-band { position: absolute; top: 0; bottom: 0; background: rgba(37, 99, 235, 0.04); border-left: 1px solid #dbeafe; pointer-events: none; }
   .tl-band-label { position: absolute; top: 2px; font-size: 11px; color: #2563eb; }
   body.dragging, body.dragging * { user-select: none; cursor: ew-resize !important; }
+  /* 布局切换（设计 §10 两种默认布局）：时间线为主时时间线排最前、页变宽 */
+  body.layout-timeline main { display: flex; flex-direction: column; max-width: 1180px; }
+  body.layout-timeline .conflicts { order: -3; }
+  body.layout-timeline #timeline { order: -2; }
+  body.layout-timeline #outline { order: -1; }
+  /* 小屏幕只留脚本视图（设计 §10）：大纲、时间线、素材库、补丁都隐藏 */
+  @media (max-width: 640px) {
+    header nav, #layoutToggle, #outline, #timeline, #media, #patches { display: none; }
+  }
   /* 预算与冻结 */
   .budget-row { display: flex; gap: 10px; align-items: center; font-size: 12px; color: #555; margin: 2px 0 10px; flex-wrap: wrap; }
   .budget-row input[type=range] { flex: 1; min-width: 160px; accent-color: #2563eb; }
@@ -138,6 +176,7 @@
   <span class="target" id="target"></span>
   <span class="badge" id="statusBadge">—</span>
   <nav><a href="#outline">大纲</a><a href="#sections">脚本</a><a href="#timeline">时间线</a><a href="#media">素材库</a><a href="#patches">补丁</a></nav>
+  <button class="layout-btn" id="layoutToggle" title="切换默认布局：时间线为主 / 脚本视图为主（宽屏默认时间线为主，窄屏默认脚本为主）">布局：脚本</button>
   <a class="dl" href="/api/export" download="export.otio" title="按当前编译结果导出通用 OTIO 文件，达芬奇等剪辑软件可读回">导出 OTIO</a>
 </header>
 <main>
@@ -151,7 +190,17 @@
   <div id="sections"></div>
   <div class="tl-card" id="timeline">
     <h2>时间线</h2>
-    <div class="tl-hint">拖弹簧或节拍右缘改停顿（只能在 flex 区间里，拖动时半透明预演，松手提交）；点任意一块选中节拍，和脚本视图联动。节拍时长由内容决定，不能直接拖。</div>
+    <div class="tl-hint">拖弹簧或节拍右缘改停顿（只能在 flex 区间里，拖动时半透明预演，松手提交；停顿终点会吸附到段落起点、节拍起点、小节线，吸附值仍受 flex 夹制）；拖画面片段的左右边修整入点/出点（只改媒体窗口，不动节拍跨度，落成补丁）；选中节拍按 Delete 波纹删除（预演下游前移，按 Enter 确认，Esc 取消）。点任意一块选中节拍，和脚本视图联动。节拍时长由内容决定，不能直接拖。片段上直接写变速、裁剪与代价原因，冻结片段带钉子标记。点标尺放播放头（红线 + 时间码），点 ▶ 从播放头播旁白音频（A1，空格键也可），播放头跟随音频走；没真音频的句子标“未合成”，那段静音、不跳过位置。</div>
+    <div class="tl-toolbar">
+      <button id="zoomOut" title="缩小（快捷键 -）">−</button>
+      <span id="zoomLabel">80 px/s</span>
+      <button id="zoomIn" title="放大（快捷键 +）">＋</button>
+      <button id="zoomFit" title="缩放到全片（快捷键 0）">全片</button>
+      <button id="zoomSel" title="缩放到选中（有节拍放节拍，只有段落放段落；快捷键 F）">选中</button>
+      <button id="playBtn" title="从播放头开始播旁白音频（空格键）；播的是 A1 旁白，未合成的句子那段静音">▶ 播放</button>
+      <span id="playheadLabel">播放头 —（点标尺放置）</span>
+      <span class="tl-hint">快捷键 + / − 缩放，0 全片，F 选中，空格 播放/暂停</span>
+    </div>
     <div class="tl-scroll"><div class="tl-canvas" id="tlCanvas"></div></div>
   </div>
   <div class="tl-card" id="media">
@@ -176,16 +225,24 @@
   标「估算」的旁白是文本改过、时长按旧语速估算的，待真实重合成；没标的是锁文件里的实测时长。
   每句旁白旁有「重新合成」按钮（冻结段禁用）：调 MiMo 真合成，写锁文件，去「估算」标签；词时间由本地 faster-whisper 对齐出真实值，对不齐时回落到等比估算，标「词时间估算」。
   每次改动都记成一条变更集（作者是人），删含 must 词的句子会被拒绝，改 must 句时 must 词必须保留。
-  时间线里能拖的只有停顿：节拍时长由旁白和画面决定；段落预算在脚本视图里拖滑杆改（往小拖立刻压缩，往大拖只留空间）。
+  时间线里能拖的是停顿和画面片段的边：节拍时长由旁白和画面决定；段落预算在脚本视图里拖滑杆改（往小拖立刻压缩，往大拖只留空间）。
   冻结直接写 frozen/ 文件（和 CLI 相同），不走变更集；预算、补丁锚点的改动走变更集；重合成写锁文件和音频，也不走变更集。
   预算是段落的时间上限：往小拖立刻压缩，往大拖只预留空间，求解器不会为了填满预算去拉长。
   大纲在最上方：拖段落卡片重排顺序，预算条空心是推导值、实心是声明值；情绪曲线按每段的 mood 字段画（低落→平静→上扬→高潮）。
   素材库：搜镜头 ID 与描述字段；点节拍看每个画面槽位的可替换候选（top 5，附理由），点候选换镜头，走变更集；冻结段不能换。
   右上角“导出 OTIO”按当前编译结果生成通用 .otio 文件（轨道、片段、空隙、变速都在里面），达芬奇等剪辑软件可读回。
+  时间线：五档缩放（20/40/80/160/320 px/s）+ 全片/选中 + 快捷键 + / − / 0 / F；标尺有小刻度、时间码与段落标记；左列是轨道头（轨道名、片段数、冻结锁定态）；片段上直接写变速、裁剪与代价原因，冻结片段带钉子标记；宽屏默认时间线为主、窄屏默认脚本为主，右上角可切换。
+  时间线（阶段 4 M2）：拖停顿时停顿终点吸附到段落起点、节拍起点、小节线（吸附值仍受 flex 夹制，超了不吸附，吸附时弹簧描金边、总长栏写吸附目标）；拖画面片段左右边修整入点/出点，只改媒体窗口、不动节拍跨度，落成 {cut: in}/{cut: out} 补丁（同槽位同边再修就改原补丁的锚点，不新建；修整 V1 片段的入点会在该槽位留出空隙，属实）；选中节拍按 Delete 波纹删除，下游前移预演、按 Enter 确认、Esc 取消，总长变化写状态栏；冻结段修整/删除被拒。
+  时间线（阶段 4 M3）：点标尺放播放头（红线 + 时间码），点 ▶ 或按空格从播放头播旁白音频（A1 的 gen/*.wav，浏览器播），播放头按墙钟跟随音频走，播完停在片尾；没真音频的句子在 A1 片段与脚本视图里都标“未合成”，播到那段静音、不跳过位置；音频文件损坏/不存在时状态栏明确报错。求解器可能把某句旁白变速 ±8%，那句里音频与播放头会差一点，属实。
+  小屏幕（≤640px）只留脚本视图（设计 §10）：大纲、时间线、素材库、补丁都隐藏，时间线操作请用桌面浏览器。
 </footer>
 <script>
 const $ = (s) => document.querySelector(s);
-const PX = 80; // 每秒多少像素
+// 时间线缩放（阶段 4 M1）：五档 px/s；自适应缩放（全片/选中）可取档外值
+const ZOOM_LEVELS = [20, 40, 80, 160, 320];
+const TL_HEAD_W = 148; // 轨道头列宽（px）
+let pxPerSec = 80; // 每秒多少像素
+let layoutMode = null; // 'timeline' | 'script'
 
 function fmt(cs) {
   return (cs / 100).toFixed(2) + 's';
@@ -218,6 +275,14 @@ function sectionOfBeat(id) {
   return s ? s.id : null;
 }
 
+// 节拍是否算选中：有明确选中的节拍只认它；只选了段落（点大纲卡片）时，
+// 该段的全部节拍都算选中——时间线高亮与“选中”缩放都按它走
+function beatSelected(id) {
+  if (selected) return id === selected;
+  if (selectedSection == null) return false;
+  return sectionOfBeat(id) === selectedSection;
+}
+
 function applySelection() {
   document.querySelectorAll('.outline-card').forEach((el) => {
     el.classList.toggle('sel', el.dataset.section === selectedSection);
@@ -229,7 +294,7 @@ function applySelection() {
     el.classList.toggle('sel', el.dataset.section === selectedSection);
   });
   document.querySelectorAll('.tl-beat, .tl-clip').forEach((el) => {
-    el.classList.toggle('sel', el.dataset.beat === selected);
+    el.classList.toggle('sel', beatSelected(el.dataset.beat));
   });
   document.querySelectorAll('.beat').forEach((el) => {
     el.classList.toggle('sel', el.dataset.beat === selected);
@@ -242,6 +307,7 @@ function applySelection() {
 }
 
 function selectBeat(id, scroll) {
+  if (ripple) cancelRippleDelete();
   selected = id;
   selectedSection = sectionOfBeat(id);
   selectedSlot = null; // 换节拍后默认它的第一个画面槽位
@@ -254,6 +320,7 @@ function selectBeat(id, scroll) {
 }
 
 function selectSection(id, scroll) {
+  if (ripple) cancelRippleDelete();
   selectedSection = id;
   selected = null;
   selectedSlot = null;
@@ -265,7 +332,32 @@ function selectSection(id, scroll) {
   }
 }
 
+// 警告文案（阶段 4 修复轮）：编译侧警告只有 code + 业务字段、没有 message，
+// 这里按 code 翻译成人话；有 message/detail 的（冲突）原样保留“code：message”；
+// 任何一项都必须有可读内容，不出现“code：”后面空白
+function warningText(c) {
+  if (!c) return '';
+  // 冲突与警告的人话字段：message/detail/note 任一有就用它（冲突主要用 note）
+  if (c.message || c.detail || c.note) return (c.code ? c.code + '：' : '') + (c.message || c.detail || c.note);
+  const code = c.code || '';
+  // 数值字段是 flicks（1cs = 7056000 flicks），转回厘秒再显示
+  const dur = (v) => (typeof v === 'number' ? fmt(Math.round(v / 7056000)) : (v || ''));
+  if (code === 'source_reuse') {
+    const src = (c.src || '').split('/').pop() || c.src || '素材';
+    const clips = (c.clips || []).join(' 与 ');
+    return '素材复用：' + src + (clips ? ' 在 ' + clips + ' 两处重叠使用' : '被重复使用') + (c.overlap != null ? '，重叠 ' + dur(c.overlap) : '');
+  }
+  if (code === 'music_start_ignored') return '音乐入点被忽略：' + (c.cue || '') + ' 在 ' + (c.beat || '') + ' 的指定入点不起作用（音乐整段连续铺）';
+  if (code === 'music_too_short') return '音乐太短：' + (c.cue || '') + ' 可用长度为 0，未铺上';
+  if (code === 'visual_shortfall') return '画面不够：' + (c.shot || '') + ' 在 ' + (c.beat || '') + ' 缺 ' + dur(c.missing);
+  if (code === 'fixed_exceeds_source') return '定长片段超出素材：' + (c.target || '') + ' 要 ' + dur(c.len) + '，素材只有 ' + dur(c.have) + '，缺 ' + dur(c.missing);
+  if (code === 'intent_over') return '全片超过意图上限，多 ' + dur(c.over) + '（看状态栏的选项处理）';
+  return code;
+}
+
 function render(p) {
+  pausePlayback(); // 改动后重渲染：停掉播放（播放头位置留着），数据变了不能再按旧时间播
+  warmupAudio(p); // 有新工程数据就预热旁白音频（同一对象只预热一次）
   $('#total').textContent = '总长 ' + fmt(p.total_cs);
   $('#target').textContent = '目标 ' + fmt(p.target_cs) + '（' + fmt(p.min_cs) + '–' + fmt(p.max_cs) + '）';
   const badge = $('#statusBadge');
@@ -273,7 +365,8 @@ function render(p) {
   badge.classList.toggle('bad', p.status !== 'ok');
   const conf = $('#conflicts');
   const items = (p.conflicts || []).concat(p.warnings || []);
-  conf.innerHTML = items.map((c) => '<div>' + esc(c.code || '') + '：' + esc(c.message || c.detail || '') + '</div>').join('');
+  const texts = items.map((c) => warningText(c)).filter((t) => t);
+  conf.innerHTML = texts.map((t) => '<div>' + esc(t) + '</div>').join('');
   renderOutline(p);
   renderMood(p);
   const host = $('#sections');
@@ -313,7 +406,9 @@ function render(p) {
     slider.type = 'range';
     slider.min = s.min_cs;
     slider.max = max;
-    slider.step = 5;
+    // 步长 1cs：预算值必须落在格子上，否则浏览器会把它吸到最近的格点
+    // （S2 下限 766cs、步长 5 时 800cs 会被吸成 801cs，标签标成 8.01s）
+    slider.step = 1;
     slider.value = declared ? s.budget_cs : s.natural_cs;
     slider.disabled = s.frozen;
     slider.title = '拖动改声明预算（上限；往小拖立刻压缩，往大拖只留空间。最短 ' + fmt(s.min_cs) + '，推导 ' + fmt(s.natural_cs) + '）';
@@ -351,6 +446,7 @@ function render(p) {
         let m = '<span>' + esc(b.id) + '</span><span>' + esc(n.id) + '</span>'
           + '<span>旁白 ' + fmt(n.dur_cs) + '</span>' + (n.estimated ? '<span class="tag est">估算</span>' : '')
           + (n.words_estimated ? '<span class="tag est">词时间估算</span>' : '')
+          + (n.audio_url ? '' : '<span class="tag est">未合成</span>')
           + '<span>停顿 ' + fmt(b.pause_cs) + '</span>';
         if (n.must) m += '<span class="tag must">must</span>';
         meta.innerHTML = m;
@@ -809,17 +905,144 @@ async function swapShot(target, shot) {
   render(v.project);
 }
 
+// 标尺时间码：60 秒内按秒标（半秒档标一位小数），60 秒以上按分:秒标
+function tcLabel(sec) {
+  if (sec >= 60) {
+    const m = Math.floor(sec / 60);
+    const s = Math.floor(sec % 60);
+    return m + ':' + String(s).padStart(2, '0');
+  }
+  if (Math.abs(sec - Math.round(sec)) < 1e-9) return Math.round(sec) + 's';
+  return sec.toFixed(1) + 's';
+}
+
+// 缩放档位：放大取比当前大的最近一档，缩小取比当前小的最近一档（自适应值也适用）
+function nearestLevel(px, dir) {
+  if (dir > 0) {
+    for (const lv of ZOOM_LEVELS) if (lv > px) return lv;
+    return ZOOM_LEVELS[ZOOM_LEVELS.length - 1];
+  }
+  for (let i = ZOOM_LEVELS.length - 1; i >= 0; i--) if (ZOOM_LEVELS[i] < px) return ZOOM_LEVELS[i];
+  return ZOOM_LEVELS[0];
+}
+
+function updateZoomLabel() {
+  const el = $('#zoomLabel');
+  if (!el) return;
+  el.textContent = pxPerSec + ' px/s' + (ZOOM_LEVELS.indexOf(pxPerSec) === -1 ? '（自适应）' : '');
+}
+
+// 换缩放：keepRatio 时按比例保持滚动位置（左缘时间不变）
+function applyZoom(px, keepRatio) {
+  const sc = document.querySelector('.tl-scroll');
+  const oldPx = pxPerSec;
+  const leftTime = (sc && oldPx) ? sc.scrollLeft / oldPx : 0;
+  pxPerSec = Math.round(px * 10) / 10;
+  if (current) renderTimeline(current);
+  updateZoomLabel();
+  if (keepRatio && sc) sc.scrollLeft = leftTime * pxPerSec;
+}
+
+function zoomIn() { applyZoom(nearestLevel(pxPerSec, 1), true); }
+function zoomOut() { applyZoom(nearestLevel(pxPerSec, -1), true); }
+
+function zoomFitAll() {
+  if (!current) return;
+  const sc = document.querySelector('.tl-scroll');
+  const avail = Math.max(200, (sc ? sc.clientWidth : 760) - TL_HEAD_W - 8);
+  applyZoom(Math.max(8, Math.min(640, avail / (current.total_cs / 100))), false);
+  if (sc) sc.scrollLeft = 0;
+}
+
+// “选中”缩放：有选中节拍放大到节拍；只有段落选中（点大纲卡片）放大到段落；
+// 两者都没有才回落全片——绝不在有选中的时候悄悄回到全片值
+function zoomFitSelection() {
+  if (!current) return;
+  const beat = selected
+    ? current.sections.flatMap((s) => s.beats).find((b) => b.id === selected)
+    : null;
+  let startCs = null;
+  let spanCs = null;
+  if (beat) {
+    startCs = beat.start_cs;
+    spanCs = beat.dur_cs;
+  } else if (selectedSection) {
+    const sec = current.sections.find((s) => s.id === selectedSection);
+    if (sec && sec.beats.length) {
+      startCs = sec.beats[0].start_cs;
+      spanCs = sec.beats[sec.beats.length - 1].start_cs + sec.beats[sec.beats.length - 1].dur_cs - startCs;
+    }
+  }
+  if (startCs == null) { zoomFitAll(); return; }
+  const sc = document.querySelector('.tl-scroll');
+  const avail = Math.max(200, (sc ? sc.clientWidth : 760) - TL_HEAD_W - 8);
+  const span = Math.max(0.5, spanCs / 100 * 1.2); // 留 20% 余量
+  applyZoom(Math.max(8, Math.min(640, avail / span)), false);
+  if (sc) sc.scrollLeft = Math.max(0, (startCs / 100) * pxPerSec - 20);
+}
+
+// 布局切换（设计 §10 两种默认布局）：宽屏默认时间线为主，窄屏默认脚本为主
+function setLayout(mode) {
+  layoutMode = mode;
+  document.body.classList.toggle('layout-timeline', mode === 'timeline');
+  document.body.classList.toggle('layout-script', mode === 'script');
+  const btn = $('#layoutToggle');
+  if (btn) btn.textContent = mode === 'timeline' ? '布局：时间线' : '布局：脚本';
+}
+
+function initLayout() {
+  setLayout(window.innerWidth >= 1280 ? 'timeline' : 'script');
+}
+
 function renderTimeline(p) {
   const cv = $('#tlCanvas');
-  const width = Math.ceil(p.total_cs / 100 * PX) + 30;
-  cv.style.width = width + 'px';
+  const totalSec = p.total_cs / 100;
+  const contentW = Math.ceil(totalSec * pxPerSec) + 30;
+  cv.style.width = (TL_HEAD_W + contentW) + 'px';
+  const beatById = {};
+  for (const s of p.sections) for (const b of s.beats) beatById[b.id] = { beat: b, section: s };
+  const patchById = {};
+  for (const pt of p.patches || []) patchById[pt.id] = pt;
+  const frozenOf = (id) => (beatById[id] ? beatById[id].section.frozen : false);
+  // 片段第二行：先找提到该画面槽位的代价原因，再补补丁文本（裁头/曝光等）
+  const clipSub = (c) => {
+    const parts = [];
+    const m = /^(.+)\/visual\[(\d+)\]$/.exec(c.id);
+    const origin = beatById[c.origin];
+    if (m && origin) {
+      const hit = (origin.beat.reasons || []).find((r) => r.indexOf('visual[' + m[2] + ']') !== -1);
+      if (hit) parts.push(hit);
+    }
+    if (c.patches && c.patches.length) {
+      for (const id of c.patches) {
+        const pt = patchById[id];
+        if (pt && pt.patch) parts.push(pt.patch);
+      }
+    }
+    if (c.attrs && c.attrs.exposure && !parts.some((x) => x.indexOf('exposure') !== -1)) parts.push('曝光 ' + c.attrs.exposure);
+    return parts.join(' · ');
+  };
+  const x = (cs) => cs / 100 * pxPerSec;
+  const w = (cs) => Math.max(4, cs / 100 * pxPerSec);
   let h = '';
-  // 标尺
-  h += '<div class="tl-ruler">';
-  for (let s = 0; s * 100 <= p.total_cs; s++) {
-    h += '<span class="tl-tick" style="left:' + (s * PX) + 'px">' + s + 's</span>';
+  // 标尺：小刻度 + 时间码 + 段落标记（刻度密度随缩放变；刻度太多时自动放稀）
+  let labelEvery = pxPerSec >= 200 ? 0.5 : pxPerSec >= 40 ? 1 : pxPerSec >= 12 ? 5 : 10;
+  let minorEvery = pxPerSec >= 60 ? 0.1 : pxPerSec >= 20 ? 0.5 : 1;
+  while (totalSec / labelEvery > 400) labelEvery *= 2;
+  while (totalSec / minorEvery > 2000) minorEvery *= 5;
+  h += '<div class="tl-row"><div class="tl-head"><b>时间</b><div class="th-sub">' + esc(tcLabel(totalSec)) + ' 全片</div></div><div class="tl-ruler-wrap" style="width:' + contentW + 'px">';
+  for (let i = 0; ; i++) {
+    const t = +(i * minorEvery).toFixed(3);
+    if (t > totalSec + 1e-9) break;
+    const isLabel = Math.abs(t / labelEvery - Math.round(t / labelEvery)) < 1e-9;
+    if (isLabel) h += '<span class="tl-tick" style="left:' + (t * pxPerSec) + 'px">' + esc(tcLabel(t)) + '</span>';
+    else h += '<span class="tl-tick-min" style="left:' + (t * pxPerSec) + 'px"></span>';
   }
-  h += '</div>';
+  for (const s of p.sections) {
+    if (!s.beats.length) continue;
+    h += '<span class="tl-secmark" data-start-cs="' + s.beats[0].start_cs + '" style="left:' + x(s.beats[0].start_cs) + 'px">' + esc(s.id) + '</span>';
+  }
+  h += '</div></div>';
   const beats = p.sections.flatMap((s) => s.beats.map((b) => ({ ...b, section: s.id, frozen: s.frozen })));
   // 段落底色
   let bandTop = '';
@@ -827,34 +1050,33 @@ function renderTimeline(p) {
     if (!s.beats.length) continue;
     const start = s.beats[0].start_cs;
     const end = s.beats[s.beats.length - 1].start_cs + s.beats[s.beats.length - 1].dur_cs;
-    bandTop += '<div class="tl-band' + (selectedSection === s.id ? ' sel' : '') + '" data-section="' + esc(s.id) + '" style="left:' + (start / 100 * PX) + 'px;width:' + ((end - start) / 100 * PX) + 'px">'
+    bandTop += '<div class="tl-band' + (selectedSection === s.id ? ' sel' : '') + '" data-section="' + esc(s.id) + '" data-start-cs="' + start + '" style="left:' + x(start) + 'px;width:' + (x(end) - x(start)) + 'px">'
       + '<span class="tl-band-label">' + esc(s.id) + (s.frozen ? ' · 已冻结' : '') + '</span></div>';
   }
-  // 节拍行：实心块（内容）+ 弹簧（停顿）
-  h += '<div class="tl-lane-label">节拍 · 实心是内容，弹簧是停顿</div><div class="tl-lane" id="lane-beats">' + bandTop;
+  // 节拍行：实心块（内容）+ 弹簧（停顿）；冻结节拍带钉子标记，代价原因写第二行
+  const frozenBeats = beats.filter((b) => b.frozen).length;
+  h += '<div class="tl-row"><div class="tl-head"><b>节拍</b><div class="th-sub">' + beats.length + ' 个节拍' + (frozenBeats ? ' · <span class="th-lock">📌 ' + frozenBeats + ' 锁定</span>' : '') + '</div></div><div class="tl-lane" style="width:' + contentW + 'px">' + bandTop;
   for (const b of beats) {
-    const x = b.start_cs / 100 * PX;
-    const w = Math.max(4, b.body_cs / 100 * PX);
+    const pin = b.frozen ? '<span class="tl-pin" title="已冻结，人工锁定">📌</span> ' : '';
+    // 面上并列全部原因（停顿压缩 + 语速 % 都可见；太长时由容器截断，悬停看全文）
+    const sub = (b.reasons && b.reasons.length) ? '<span class="tl-sub">' + esc(b.reasons.join(' · ')) + '</span>' : '';
     const title = (b.reasons || []).join('\n') || b.id;
-    h += '<div class="tl-el tl-beat' + (selected === b.id ? ' sel' : '') + '" data-beat="' + esc(b.id) + '" data-start-cs="' + b.start_cs + '" style="left:' + x + 'px;width:' + w + 'px" title="' + esc(title) + '">'
-      + esc(b.id) + ' ' + fmt(b.body_cs)
+    h += '<div class="tl-el tl-beat' + (beatSelected(b.id) ? ' sel' : '') + (b.frozen ? ' frozen' : '') + '" data-beat="' + esc(b.id) + '" data-start-cs="' + b.start_cs + '" style="left:' + x(b.start_cs) + 'px;width:' + w(b.body_cs) + 'px" title="' + esc(title) + '">'
+      + '<span class="tl-name">' + pin + esc(b.id) + ' ' + fmt(b.body_cs) + '</span>' + sub
       + '<span class="handle" data-beat="' + esc(b.id) + '" data-min="' + b.pause_min_cs + '" data-max="' + b.pause_max_cs + '" data-orig="' + b.pause_cs + '" data-start-cs="' + (b.start_cs + b.body_cs + b.pause_cs) + '"></span></div>';
-    const sx = (b.start_cs + b.body_cs) / 100 * PX;
-    const sw = Math.max(6, b.pause_cs / 100 * PX);
     const atFloor = b.pause_cs <= b.pause_min_cs;
-    h += '<div class="tl-el tl-spring" data-beat="' + esc(b.id) + '" data-min="' + b.pause_min_cs + '" data-max="' + b.pause_max_cs + '" data-orig="' + b.pause_cs + '" data-start-cs="' + (b.start_cs + b.body_cs + b.pause_cs) + '" style="left:' + sx + 'px;width:' + sw + 'px" title="停顿 ' + fmt(b.pause_cs) + '（可拖 ' + fmt(b.pause_min_cs) + '–' + fmt(b.pause_max_cs) + '）">'
+    h += '<div class="tl-el tl-spring" data-beat="' + esc(b.id) + '" data-min="' + b.pause_min_cs + '" data-max="' + b.pause_max_cs + '" data-orig="' + b.pause_cs + '" data-start-cs="' + (b.start_cs + b.body_cs + b.pause_cs) + '" style="left:' + x(b.start_cs + b.body_cs) + 'px;width:' + Math.max(6, b.pause_cs / 100 * pxPerSec) + 'px" title="停顿 ' + fmt(b.pause_cs) + '（可拖 ' + fmt(b.pause_min_cs) + '–' + fmt(b.pause_max_cs) + '）">'
       + (atFloor ? '<span class="dot" title="已到下限"></span>' : '') + fmt(b.pause_cs) + '</div>';
   }
-  h += '</div>';
-  // 轨道行
+  h += '</div></div>';
+  // 轨道行：轨道头（轨道名、片段数、冻结锁定态）+ 片段（变速、裁剪与代价原因写第二行，冻结带钉子）
   const tracks = (p.timeline && p.timeline.tracks) || {};
   const lanes = [['V1', '画面主轨'], ['V2', '画面叠加轨'], ['A1', '旁白轨'], ['A2', '音乐轨']];
   for (const [name, label] of lanes) {
     const clips = tracks[name] || [];
-    h += '<div class="tl-lane-label">' + label + ' · ' + name + '</div><div class="tl-lane">';
+    const frozenClips = clips.filter((c) => frozenOf(c.origin)).length;
+    h += '<div class="tl-row"><div class="tl-head"><b>' + name + ' · ' + label + '</b><div class="th-sub">' + clips.length + ' 个片段' + (frozenClips ? ' · <span class="th-lock">📌 ' + frozenClips + ' 锁定</span>' : '') + '</div></div><div class="tl-lane" style="width:' + contentW + 'px">';
     for (const c of clips) {
-      const x = c.rec_in_cs / 100 * PX;
-      const w = Math.max(4, (c.rec_out_cs - c.rec_in_cs) / 100 * PX);
       let cls = 'tl-el tl-clip' + (name.startsWith('V') ? ' v' : '') + (name === 'A2' ? ' music' : '');
       let tag = '';
       if (c.speed_ppm !== 1000000) {
@@ -862,26 +1084,330 @@ function renderTimeline(p) {
         const pct = (1000000 / c.speed_ppm - 1) * 100;
         tag = pct > 0 ? ' · 慢放 ' + pct.toFixed(1) + '%' : ' · 快放 ' + (-pct).toFixed(1) + '%';
       }
-      if (c.patches && c.patches.length) tag += ' · 补丁 ' + c.patches.join('·');
+      const frozen = frozenOf(c.origin);
+      const pin = frozen ? '<span class="tl-pin" title="已冻结，人工锁定">📌</span> ' : '';
+      const sub = clipSub(c);
       const src = (c.src || '').split('/').pop();
-      h += '<div class="' + cls + (selected === c.origin ? ' sel' : '') + '" data-beat="' + esc(c.origin) + '" data-start-cs="' + c.rec_in_cs + '" style="left:' + x + 'px;width:' + w + 'px" title="' + esc(c.id + tag) + '">'
-        + esc(src) + esc(tag) + '</div>';
+      const title = c.id + tag + (sub ? '\n' + sub : '');
+      // A1 旁白片段：没真音频的标“未合成”（阶段 4 M3），不静默跳过
+      let noAudio = false;
+      if (name === 'A1') {
+        const origin = beatById[c.origin];
+        const nn = origin && origin.beat.narration;
+        noAudio = !!nn && !nn.audio_url;
+      }
+      const noAudioBadge = noAudio ? '<span class="tl-noaudio" title="这句尚未重合成，无音频可播，点脚本视图里的「重新合成」生成">未合成</span>' : '';
+      const noAudioTitle = noAudio ? '\n未合成：无音频可播，点「重新合成」生成' : '';
+      // 修整手柄（阶段 4 M2）：只在画面轨、未冻结的片段上；拖边改媒体窗口，不动节拍跨度
+      const trimHandles = (!frozen && name.startsWith('V'))
+        ? '<span class="tl-trim l" data-clip="' + esc(c.id) + '" data-edge="in" data-rec-in-cs="' + c.rec_in_cs + '" data-rec-out-cs="' + c.rec_out_cs + '" title="拖动修整入点"></span>'
+        + '<span class="tl-trim r" data-clip="' + esc(c.id) + '" data-edge="out" data-rec-in-cs="' + c.rec_in_cs + '" data-rec-out-cs="' + c.rec_out_cs + '" title="拖动修整出点"></span>'
+        : '';
+      h += '<div class="' + cls + (beatSelected(c.origin) ? ' sel' : '') + (frozen ? ' frozen' : '') + (noAudio ? ' no-audio' : '') + '" data-beat="' + esc(c.origin) + '" data-start-cs="' + c.rec_in_cs + '" style="left:' + x(c.rec_in_cs) + 'px;width:' + w(c.rec_out_cs - c.rec_in_cs) + 'px" title="' + esc(title + noAudioTitle) + '">'
+        + '<span class="tl-name">' + pin + esc(src) + esc(tag) + noAudioBadge + '</span>'
+        + (sub ? '<span class="tl-sub">' + esc(sub) + '</span>' : '')
+        + trimHandles
+        + '</div>';
     }
-    h += '</div>';
+    h += '</div></div>';
+  }
+  // 播放头（阶段 4 M3）：红线 + 时间码，随 renderTimeline 一起画（缩放后位置不变）
+  if (playheadCs != null) {
+    h += '<div class="tl-playhead" style="left:' + (TL_HEAD_W + playheadCs / 100 * pxPerSec) + 'px"><span class="tl-playhead-label">' + esc(tcLabel(playheadCs / 100)) + '</span></div>';
   }
   cv.innerHTML = h;
+  updateZoomLabel();
+  updatePlayhead();
+  // 点标尺放播放头（阶段 4 M3）：按点击处换算时间，播着的时候从新位置续播
+  const ruler = cv.querySelector('.tl-ruler-wrap');
+  if (ruler) ruler.addEventListener('click', (e) => {
+    const r = ruler.getBoundingClientRect();
+    setPlayhead(Math.round((e.clientX - r.left) / pxPerSec * 100));
+  });
   cv.querySelectorAll('.tl-beat, .tl-clip').forEach((el) => {
     el.addEventListener('click', () => selectBeat(el.dataset.beat, true));
   });
   cv.querySelectorAll('.tl-spring, .handle').forEach((el) => {
     el.addEventListener('pointerdown', startDrag);
   });
+  cv.querySelectorAll('.tl-trim').forEach((el) => {
+    el.addEventListener('pointerdown', startTrim);
+  });
+}
+
+// 播放头与旁白音频预览（阶段 4 M3）：点标尺放播放头，▶ 从播放头播 A1。
+// 播放头按墙钟走（Date.now），不依赖音频 currentTime——求解器可能把某句
+// 旁白变速 ±8%，那句里音频与播放头会差一点，属实；播完停在片尾。
+let playheadCs = null; // 厘秒；null = 还没放下播放头
+let playState = null; // {timer, t0, cs0, segId}，播放中才有
+let audioEl = null; // 复用一个 <audio>，按句子换 src
+
+// 旁白音频预热：工程数据一到，就把每句有 audio_url 的音频先 fetch 下来握在手里
+// （blob URL，播的时候直接用内存里的，不用等现取现载）。服务器不发任何缓存头，
+// 靠浏览器 HTTP 缓存不可靠；预热失败不报错，播放时按原 URL 再载。
+const audioBlobs = new Map(); // audio_url -> blob: URL
+const orphanBlobs = []; // 被新 blob 顶掉、但播放器还在用的旧 blob，等没人用再释放
+let lastWarmedProject = null; // 上次预热过的工程对象；同一对象不再重复预热
+function warmupAudio(p) {
+  if (!p || typeof fetch === 'undefined' || typeof URL === 'undefined' || !URL.createObjectURL) return;
+  if (p === lastWarmedProject) return;
+  lastWarmedProject = p;
+  for (let i = orphanBlobs.length - 1; i >= 0; i--) {
+    const b = orphanBlobs[i];
+    if (!audioEl || audioEl.currentSrc !== b) { URL.revokeObjectURL(b); orphanBlobs.splice(i, 1); }
+  }
+  const urls = [];
+  for (const s of p.sections) for (const b of s.beats) {
+    const n = b.narration;
+    if (n && n.audio_url && urls.indexOf(n.audio_url) === -1) urls.push(n.audio_url);
+  }
+  for (const url of urls) {
+    fetch(url).then((r) => {
+      if (!r.ok) return null;
+      return r.blob();
+    }).then((blob) => {
+      if (!blob) return;
+      const old = audioBlobs.get(url);
+      const blobUrl = URL.createObjectURL(blob);
+      audioBlobs.set(url, blobUrl);
+      if (old && old !== blobUrl) {
+        if (audioEl && audioEl.currentSrc === old) orphanBlobs.push(old);
+        else URL.revokeObjectURL(old);
+      }
+    }).catch(() => { /* 预热失败不报错，播放时按原 URL 再载 */ });
+  }
+}
+function audioSrcFor(seg) {
+  return audioBlobs.get(seg.url) || seg.url;
+}
+
+// 有真音频的旁白窗口（时间线位置 + 音频链接），按时间排序
+function audioSegments(p) {
+  const segs = [];
+  for (const s of p.sections) for (const b of s.beats) {
+    const n = b.narration;
+    if (!n || !n.audio_url) continue;
+    segs.push({ id: n.id, startCs: b.start_cs, endCs: b.start_cs + n.dur_cs, url: n.audio_url });
+  }
+  return segs;
+}
+
+function setPlayhead(cs) {
+  if (!current) return;
+  playheadCs = Math.max(0, Math.min(current.total_cs, Math.round(cs)));
+  if (playState) { // 播着的时候点标尺：从新位置续播
+    playState.t0 = Date.now();
+    playState.cs0 = playheadCs;
+    playState.segId = null;
+  }
+  updatePlayhead();
+}
+
+function updatePlayhead() {
+  const label = $('#playheadLabel');
+  const text = playheadCs == null
+    ? '播放头 —（点标尺放置）'
+    : '播放头 ' + tcLabel(playheadCs / 100) + (playState ? ' · 播放中' : '');
+  if (label) label.textContent = text;
+  let el = document.querySelector('.tl-playhead');
+  // 首次放播放头时时间线里还没有红线元素，重画一次把它画出来
+  if (!el && playheadCs != null && current) {
+    renderTimeline(current);
+    el = document.querySelector('.tl-playhead');
+  }
+  if (el && playheadCs != null) {
+    el.style.left = (TL_HEAD_W + playheadCs / 100 * pxPerSec) + 'px';
+    // 徽章文字与工具栏同步（以前只改红线位置，徽章一直停在旧值）；
+    // 贴近可见右缘时徽章改贴红线左侧，避免被滚动容器截断
+    const badge = el.querySelector('.tl-playhead-label');
+    if (badge) {
+      badge.textContent = tcLabel(playheadCs / 100);
+      const sc = document.querySelector('.tl-scroll');
+      const visibleRight = sc ? sc.scrollLeft + sc.clientWidth : Infinity;
+      const flip = (TL_HEAD_W + playheadCs / 100 * pxPerSec) + 60 > visibleRight;
+      badge.style.left = flip ? 'auto' : '3px';
+      badge.style.right = flip ? '3px' : 'auto';
+    }
+  }
+}
+
+function getAudioEl() {
+  if (audioEl) return audioEl;
+  if (typeof Audio === 'undefined') return null;
+  audioEl = new Audio();
+  audioEl.preload = 'auto';
+  audioEl.addEventListener('error', () => {
+    const which = playState && playState.segId ? '（' + playState.segId + '）' : '';
+    pausePlayback();
+    $('#status').innerHTML = '<span class="err">音频播不出来' + esc(which) + '：文件可能损坏或不存在，重新合成试试</span>';
+  });
+  return audioEl;
+}
+
+function audioPlayError(seg, e) {
+  pausePlayback();
+  $('#status').innerHTML = '<span class="err">音频播不出来（' + esc(seg.id) + '）：' + esc(e && e.message ? e.message : String(e)) + '，重新合成试试</span>';
+}
+
+function startPlayback() {
+  if (!current || playState) return;
+  let cs = playheadCs == null ? 0 : playheadCs;
+  if (cs >= current.total_cs) cs = 0;
+  const segs = audioSegments(current);
+  const totalNarration = current.sections.reduce((n, s) => n + s.beats.filter((b) => b.narration).length, 0);
+  if (!segs.some((s) => s.endCs > cs)) {
+    $('#status').innerHTML = '<span class="err">没有可播的旁白音频：' + totalNarration + ' 句里 ' + segs.length + ' 句有音频、从这里往后没有（先点「重新合成」生成音频）</span>';
+    return;
+  }
+  if (!getAudioEl()) {
+    $('#status').innerHTML = '<span class="err">播不了音频：这个环境没有 Audio（换桌面浏览器试试）</span>';
+    return;
+  }
+  setPlayhead(cs);
+  playState = { timer: null, t0: Date.now(), cs0: playheadCs, segId: null, waitSince: null, waitSeg: null, waitCs: null };
+  playState.timer = setInterval(() => playbackTick(), 50);
+  const b = $('#playBtn');
+  if (b) b.textContent = '⏸ 暂停';
+  updatePlayhead();
+  playbackTick();
+}
+
+function pausePlayback() {
+  if (!playState) return;
+  clearInterval(playState.timer);
+  if (audioEl) audioEl.pause();
+  playState = null;
+  const b = $('#playBtn');
+  if (b) b.textContent = '▶ 播放';
+  updatePlayhead();
+  const st = $('#status');
+  if (st && st.textContent.indexOf('正在加载音频') === 0) st.textContent = '';
+}
+
+function togglePlay() {
+  if (playState) pausePlayback();
+  else startPlayback();
+}
+
+// 播一句音频：play() 被我们自己的 pause()/换 src 打断时浏览器会报 AbortError，
+// 那是预期的竞态、不是播不出来，直接忽略；真正失败才报错；播成功后清掉旧的音频报错
+function playAudio(el, seg) {
+  const pr = el.play();
+  if (!pr || !pr.then) return;
+  // 同一条链上处理成功与失败：then 的派生 promise 也会带上拒绝，绝不能只挂 then 不挂 catch
+  pr.then(() => clearAudioError()).catch((e) => {
+    if (e && e.name === 'AbortError') return;
+    audioPlayError(seg, e);
+  });
+}
+
+function clearAudioError() {
+  const st = $('#status');
+  if (st && st.textContent.indexOf('音频播不出来') !== -1) st.textContent = '';
+}
+
+// nowMs 只给测试用（不传就取当前时间）：每 50ms 跑一次，按墙钟推进播放头；
+// 落在某句旁白窗口里就播那句的音频，落在间隙或未合成的句子里就静音（不跳过位置）。
+// 音频就绪再走：播放头落在有音频的句子里、但音频还没载好时，播放头停住等它，
+// 不自己往前跑；超过 AUDIO_WAIT_CAP_MS 仍未就绪，按音频失败报错停播（不悄悄跳句，
+// 旁白就是预览本身，跳过去等于瞒着用户；上限 5 秒也够冷加载走完一次正常请求）。
+const AUDIO_WAIT_CAP_MS = 5000;
+function audioNotReady(el) {
+  if (!el) return true;
+  if (el.readyState < 2) return true; // 数据还没到当前播放位置
+  if (el.paused && !el.ended) return true; // play() 还没生效
+  return false;
+}
+function audioTimeoutError(seg) {
+  pausePlayback();
+  $('#status').innerHTML = '<span class="err">音频加载超时（' + esc(seg.id) + '）：等了 5 秒仍未就绪，检查网络或点「重新合成」再试</span>';
+}
+function playbackTick(nowMs) {
+  if (!playState || !current) return;
+  const now = nowMs === undefined ? Date.now() : nowMs;
+  const cs = playState.cs0 + Math.round((now - playState.t0) / 10);
+  if (cs >= current.total_cs) {
+    playheadCs = current.total_cs;
+    pausePlayback();
+    updatePlayhead();
+    $('#status').textContent = '播完了 · 总长 ' + fmt(current.total_cs);
+    return;
+  }
+  playheadCs = cs;
+  updatePlayhead();
+  const el = audioEl;
+  if (!el) return;
+  const seg = audioSegments(current).find((s) => cs >= s.startCs && cs < s.endCs);
+  if (!seg) {
+    if (playState.segId !== null) { playState.segId = null; el.pause(); }
+    playState.waitSince = null;
+    playState.waitSeg = null;
+    playState.waitCs = null;
+    return;
+  }
+  if (playState.segId !== seg.id) {
+    playState.segId = seg.id;
+    playState.waitSince = null;
+    playState.waitSeg = null;
+    playState.waitCs = null;
+    el.src = audioSrcFor(seg);
+    el.currentTime = Math.max(0, (cs - seg.startCs) / 100);
+    playAudio(el, seg);
+  } else if (el.paused) {
+    playAudio(el, seg);
+  }
+  // 音频还没就绪：播放头冻在等它的位置（把计时锚点顺延到现在，下一拍仍算同一位置），
+  // 音频一出声就接着走；间隙与未合成句子不走这条分支，本来就静音推进。
+  if (audioNotReady(el)) {
+    if (playState.waitSince == null || playState.waitSeg !== seg.id) {
+      playState.waitSince = now;
+      playState.waitSeg = seg.id;
+      playState.waitCs = cs;
+    } else if (now - playState.waitSince > AUDIO_WAIT_CAP_MS) {
+      audioTimeoutError(seg);
+      return;
+    }
+    playheadCs = playState.waitCs;
+    playState.cs0 = playState.waitCs;
+    playState.t0 = now;
+    updatePlayhead();
+    const st = $('#status');
+    if (st) st.textContent = '正在加载音频（' + seg.id + '）…';
+    return;
+  }
+  playState.waitSince = null;
+  playState.waitSeg = null;
+  playState.waitCs = null;
+  const st = $('#status');
+  if (st && st.textContent.indexOf('正在加载音频') === 0) st.textContent = '';
 }
 
 let drag = null;
 
+// 吸附目标（阶段 4 M2）：段落起点、节拍起点、小节线——都是停顿终点能对齐的位置
+function snapTargets(p) {
+  const ts = [];
+  for (const s of p.sections) if (s.beats.length) ts.push({ t: s.beats[0].start_cs, label: s.id + ' 起点' });
+  for (const s of p.sections) for (const b of s.beats) ts.push({ t: b.start_cs, label: b.id + ' 起点' });
+  for (const m of p.bars || []) for (let k = 0; k <= m.count; k++) ts.push({ t: m.start_cs + k * m.bar_cs, label: '小节线' });
+  return ts;
+}
+
+// 在阈值内找最近的吸附目标；excludeCs 附近（1cs 内）的目标不算（拖动的起点本身不吸附回去）
+function snapTo(targets, t, thresholdCs, excludeCs) {
+  let best = null;
+  for (const tg of targets) {
+    if (excludeCs != null && Math.abs(tg.t - excludeCs) <= 1) continue;
+    const d = Math.abs(tg.t - t);
+    if (d <= thresholdCs && (!best || d < best.d)) best = { t: tg.t, label: tg.label, d };
+  }
+  return best;
+}
+
 function startDrag(e) {
+  if (ripple) cancelRippleDelete();
   const el = e.currentTarget;
+  const beat = current ? current.sections.flatMap((s) => s.beats).find((b) => b.id === el.dataset.beat) : null;
   drag = {
     beat: el.dataset.beat,
     min: +el.dataset.min,
@@ -890,6 +1416,11 @@ function startDrag(e) {
     startX: e.clientX,
     value: +el.dataset.orig,
     spring: document.querySelector('.tl-spring[data-beat="' + el.dataset.beat + '"]'),
+    targets: current ? snapTargets(current) : null,
+    beatStart: beat ? beat.start_cs : 0,
+    bodyCs: beat ? beat.body_cs : 0,
+    originT: beat ? beat.start_cs + beat.body_cs + (+el.dataset.orig) : null,
+    snap: null,
   };
   document.body.classList.add('dragging');
   el.setPointerCapture(e.pointerId);
@@ -900,14 +1431,28 @@ function startDrag(e) {
 
 function onDrag(e) {
   if (!drag) return;
-  const dcs = Math.round((e.clientX - drag.startX) / PX * 100);
-  const value = Math.max(drag.min, Math.min(drag.max, drag.orig + dcs));
+  const dcs = Math.round((e.clientX - drag.startX) / pxPerSec * 100);
+  let value = Math.max(drag.min, Math.min(drag.max, drag.orig + dcs));
+  // 吸附：停顿终点对齐段落起点/节拍起点/小节线；吸附值仍受 flex 夹制，超了不吸附
+  let snap = null;
+  if (drag.targets) {
+    const t = drag.beatStart + drag.bodyCs + value;
+    const th = Math.min(25, Math.round(8 / pxPerSec * 100));
+    snap = snapTo(drag.targets, t, th, drag.originT);
+    if (snap) {
+      const sv = snap.t - drag.beatStart - drag.bodyCs;
+      if (sv >= drag.min && sv <= drag.max) value = sv;
+      else snap = null;
+    }
+  }
   drag.value = value;
+  drag.snap = snap;
   // 预演：弹簧本身变宽、变标签；之后的元素半透明平移
   const delta = value - drag.orig;
-  const deltaPx = delta / 100 * PX;
-  drag.spring.style.width = Math.max(6, value / 100 * PX) + 'px';
+  const deltaPx = delta / 100 * pxPerSec;
+  drag.spring.style.width = Math.max(6, value / 100 * pxPerSec) + 'px';
   drag.spring.textContent = fmt(value);
+  drag.spring.classList.toggle('snapped', !!snap);
   const threshold = +drag.spring.dataset.startCs;
   document.querySelectorAll('#tlCanvas .tl-el').forEach((el) => {
     if (el === drag.spring) return;
@@ -916,7 +1461,7 @@ function onDrag(e) {
       el.classList.add('preview');
     }
   });
-  $('#total').textContent = '总长 ' + fmt(current.total_cs + delta) + '（预演）';
+  $('#total').textContent = '总长 ' + fmt(current.total_cs + delta) + '（预演）' + (snap ? ' · 吸附到 ' + snap.label : '');
 }
 
 async function endDrag(e) {
@@ -940,9 +1485,169 @@ async function endDrag(e) {
     render(current);
     return;
   }
-  st.textContent = '停顿已改 · ' + d.beat + ' ' + fmt(d.orig) + ' → ' + fmt(d.value) + ' · 变更集 ' + v.changeset + ' · 总长 ' + fmt(v.total_before_cs) + ' → ' + fmt(v.total_after_cs);
+  st.textContent = '停顿已改 · ' + d.beat + ' ' + fmt(d.orig) + ' → ' + fmt(d.value) + (d.snap ? ' · 吸附到 ' + d.snap.label : '') + ' · 变更集 ' + v.changeset + ' · 总长 ' + fmt(v.total_before_cs) + ' → ' + fmt(v.total_after_cs);
   current = v.project;
   render(v.project);
+}
+
+let trim = null;
+
+// 修整拖动（阶段 4 M2）：拖画面片段的左右边改媒体窗口，节拍跨度不动；
+// 预演只动边，松手把新边位置发给 /api/trim，落成补丁（或改已有同边修整补丁的锚点）
+function startTrim(e) {
+  if (ripple) cancelRippleDelete();
+  const el = e.currentTarget;
+  trim = {
+    clip: el.dataset.clip,
+    edge: el.dataset.edge,
+    recIn: +el.dataset.recInCs,
+    recOut: +el.dataset.recOutCs,
+    startX: e.clientX,
+    value: el.dataset.edge === 'in' ? +el.dataset.recInCs : +el.dataset.recOutCs,
+    el: el.parentElement || el,
+  };
+  document.body.classList.add('dragging');
+  el.setPointerCapture(e.pointerId);
+  el.addEventListener('pointermove', onTrim);
+  el.addEventListener('pointerup', endTrim, { once: true });
+  e.preventDefault();
+}
+
+function onTrim(e) {
+  if (!trim) return;
+  const dcs = Math.round((e.clientX - trim.startX) / pxPerSec * 100);
+  let v = trim.edge === 'in' ? trim.recIn + dcs : trim.recOut + dcs;
+  // 只能在片段内部：两边各留 1cs，拖到边上不提交
+  v = Math.max(trim.recIn + 1, Math.min(trim.recOut - 1, v));
+  trim.value = v;
+  const el = trim.el;
+  if (trim.edge === 'in') {
+    el.style.left = (v / 100 * pxPerSec) + 'px';
+    el.style.width = Math.max(4, (trim.recOut - v) / 100 * pxPerSec) + 'px';
+  } else {
+    el.style.width = Math.max(4, (v - trim.recIn) / 100 * pxPerSec) + 'px';
+  }
+  el.classList.add('preview');
+  $('#total').textContent = '修整预演 · ' + trim.clip + ' ' + (trim.edge === 'in' ? '入点' : '出点') + ' → ' + fmt(v) + '（松手提交）';
+}
+
+async function endTrim(e) {
+  const t = trim;
+  trim = null;
+  document.body.classList.remove('dragging');
+  const st = $('#status');
+  const orig = t ? (t.edge === 'in' ? t.recIn : t.recOut) : null;
+  if (!t || t.value === orig) {
+    if (t) render(current);
+    return;
+  }
+  const r = await fetch('/api/trim', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clip: t.clip, edge: t.edge, rec_cs: t.value }),
+  });
+  const v = await r.json();
+  if (!r.ok) {
+    st.innerHTML = '<span class="err">没改成：' + esc(v.message || '未知错误') + (v.fix ? '（' + esc(v.fix) + '）' : '') + '</span>';
+    render(current);
+    return;
+  }
+  // 从返回的工程里读修整后的窗口，写进状态栏
+  let win = '';
+  for (const list of Object.values(v.project.timeline.tracks || {})) {
+    const c = (list || []).find((x) => x.id === t.clip);
+    if (c) { win = ' · 窗口 ' + fmt(c.src_in_cs) + '–' + fmt(c.src_in_cs + c.src_len_cs); break; }
+  }
+  st.textContent = '修整已改 · ' + t.clip + ' ' + (t.edge === 'in' ? '入点' : '出点') + ' → ' + fmt(t.value) + win + ' · 变更集 ' + v.changeset + ' · 总长 ' + fmt(v.total_before_cs) + ' → ' + fmt(v.total_after_cs);
+  current = v.project;
+  render(v.project);
+}
+
+let ripple = null; // 波纹删除预演：{beat, deltaCs, threshold}
+
+// 波纹删除（阶段 4 M2）：选中节拍按 Delete，先预演下游前移，Enter 提交、Esc 取消。
+// 预演只改样式不改数据；提交走现成的 Op::Remove，后端仍会拦冻结/must/补丁。
+function findBeat(id) {
+  if (!current) return null;
+  for (const s of current.sections) {
+    const b = s.beats.find((x) => x.id === id);
+    if (b) return { beat: b, section: s };
+  }
+  return null;
+}
+
+function clearRippleVisuals() {
+  document.querySelectorAll('#tlCanvas .preview').forEach((el) => {
+    el.style.transform = '';
+    el.classList.remove('preview');
+  });
+  if (current) $('#total').textContent = '总长 ' + fmt(current.total_cs);
+}
+
+function startRippleDelete() {
+  if (!selected || ripple) return false;
+  const found = findBeat(selected);
+  if (!found) return false;
+  const { beat, section } = found;
+  const st = $('#status');
+  // 本地先行检查（后端仍会再拦）：冻结、must、补丁；规则看不到，交给后端
+  if (section.frozen) {
+    st.innerHTML = '<span class="err">删不掉：段落 ' + esc(section.id) + ' 已冻结，归 L1 所有（先解冻再删）</span>';
+    return false;
+  }
+  if (beat.narration && beat.narration.must) {
+    st.innerHTML = '<span class="err">删不掉：节拍 ' + esc(beat.id) + ' 的旁白含 must 词，不能删</span>';
+    return false;
+  }
+  const blockers = (current.patches || []).filter((pt) => pt.beat === beat.id).map((pt) => pt.id);
+  if (blockers.length) {
+    st.innerHTML = '<span class="err">删不掉：节拍 ' + esc(beat.id) + ' 上还有补丁 ' + esc(blockers.join('、')) + '（先处理这些补丁）</span>';
+    return false;
+  }
+  const threshold = beat.start_cs + beat.dur_cs;
+  ripple = { beat: beat.id, deltaCs: beat.dur_cs, threshold };
+  const dx = -beat.dur_cs / 100 * pxPerSec;
+  document.querySelectorAll('#tlCanvas .tl-el, #tlCanvas .tl-band, #tlCanvas .tl-secmark').forEach((el) => {
+    const s = +el.dataset.startCs;
+    if (el.dataset.beat === beat.id) { el.classList.add('preview'); return; } // 待删的节拍本身：半透明
+    if (s >= threshold) {
+      el.style.transform = 'translateX(' + dx + 'px)';
+      el.classList.add('preview');
+    }
+  });
+  $('#total').textContent = '总长约 ' + fmt(current.total_cs - beat.dur_cs) + '（预演）';
+  st.textContent = '将删除 ' + beat.id + ' · 总长 ' + fmt(current.total_cs) + ' → 约 ' + fmt(current.total_cs - beat.dur_cs) + '（预演，按 Enter 确认，Esc 取消）';
+  return true;
+}
+
+async function confirmRippleDelete() {
+  const rp = ripple;
+  ripple = null;
+  if (!rp) return;
+  const r = await fetch('/api/remove', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: rp.beat }),
+  });
+  const v = await r.json();
+  const st = $('#status');
+  if (!r.ok) {
+    st.innerHTML = '<span class="err">没删成：' + esc(v.message || '未知错误') + (v.fix ? '（' + esc(v.fix) + '）' : '') + '</span>';
+    render(current);
+    return;
+  }
+  st.textContent = '已删除 · ' + rp.beat + ' · 变更集 ' + v.changeset + ' · 总长 ' + fmt(v.total_before_cs) + ' → ' + fmt(v.total_after_cs);
+  selected = null;
+  selectedSection = null;
+  current = v.project;
+  render(v.project);
+}
+
+function cancelRippleDelete() {
+  if (!ripple) return;
+  ripple = null;
+  clearRippleVisuals();
+  $('#status').textContent = '';
 }
 
 async function setBudget(s, valueCs) {
@@ -1110,6 +1815,28 @@ $('#outlineList').addEventListener('drop', (e) => {
   document.querySelectorAll('.outline-card').forEach((el) => el.classList.remove('drop-before', 'drop-after'));
   submitCardDrop();
 });
+
+// 时间线缩放与布局切换（阶段 4 M1）
+$('#zoomIn').addEventListener('click', zoomIn);
+$('#zoomOut').addEventListener('click', zoomOut);
+$('#zoomFit').addEventListener('click', zoomFitAll);
+$('#zoomSel').addEventListener('click', zoomFitSelection);
+$('#playBtn').addEventListener('click', togglePlay);
+$('#layoutToggle').addEventListener('click', () => setLayout(layoutMode === 'timeline' ? 'script' : 'timeline'));
+document.addEventListener('keydown', (e) => {
+  const t = e.target;
+  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === '+' || e.key === '=') { zoomIn(); e.preventDefault(); }
+  else if (e.key === '-' || e.key === '_') { zoomOut(); e.preventDefault(); }
+  else if (e.key === '0') { zoomFitAll(); e.preventDefault(); }
+  else if (e.key === 'f' || e.key === 'F') { zoomFitSelection(); e.preventDefault(); }
+  else if (e.key === ' ' && !(t && t.tagName === 'BUTTON')) { togglePlay(); e.preventDefault(); }
+  else if (e.key === 'Delete' || e.key === 'Backspace') { if (startRippleDelete()) e.preventDefault(); }
+  else if (e.key === 'Enter' && ripple) { confirmRippleDelete(); e.preventDefault(); }
+  else if (e.key === 'Escape' && ripple) { cancelRippleDelete(); e.preventDefault(); }
+});
+initLayout();
 </script>
 </body>
 </html>
