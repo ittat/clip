@@ -781,10 +781,14 @@ fn fmt_cs(cs: i64) -> String {
 
 /// 重合成全部旁白（target 为空）或指定的一句。返回每句的结果；
 /// 工程本身读不进来时返回 Err（调用方按“工程无效”处理）。
+/// `make_tts` 是 provider 工厂，只在确实需要真实 TTS 时才调用：
+/// 先校验目标句子存在、再看声音包——未知句子报“不存在”、stub 包
+/// 直接失败，都不触发构造、不需要密钥；只有 provider 是 mimo 的
+/// 句子要合成时才构造，构造失败（缺密钥）直接返回 Err。
 pub fn run(
     dir: &Path,
     target: Option<&str>,
-    tts: &dyn TtsProvider,
+    make_tts: impl FnOnce() -> Result<Box<dyn TtsProvider>, String>,
     asr: &dyn AsrProvider,
 ) -> Result<Vec<Outcome>, String> {
     let src = SourceSet::read_dir(dir).map_err(|e| format!("读取工程失败：{e}"))?;
@@ -799,10 +803,32 @@ pub fn run(
         }
         None => p.narration.keys().map(|k| k.as_str().to_string()).collect(),
     };
+    // 预检：目标句子里有没有 provider 是 mimo 的；没有就不构造 provider，
+    // 这样未知句子与 stub 包在无密钥环境下也能得到应有的 400 / failed。
+    let needs_tts = ids.iter().any(|id| {
+        let Ok(nid) = core_model::NarrationId::parse(id) else {
+            return false;
+        };
+        let Some(narr) = p.narration.get(&nid) else {
+            return false;
+        };
+        packs
+            .get(&narr.voice)
+            .is_some_and(|pack| pack.provider == "mimo")
+    });
+    let tts: Option<Box<dyn TtsProvider>> = if needs_tts { Some(make_tts()?) } else { None };
     let mut lock = read_lock(dir)?;
     let mut outcomes = Vec::new();
     for id in &ids {
-        outcomes.push(resynth_one(dir, &p, &packs, &mut lock, id, tts, asr));
+        outcomes.push(resynth_one(
+            dir,
+            &p,
+            &packs,
+            &mut lock,
+            id,
+            tts.as_deref(),
+            asr,
+        ));
     }
     Ok(outcomes)
 }
@@ -831,7 +857,7 @@ fn resynth_one(
     packs: &BTreeMap<String, VoicePack>,
     lock: &mut LockFile,
     id: &str,
-    tts: &dyn TtsProvider,
+    tts: Option<&dyn TtsProvider>,
     asr: &dyn AsrProvider,
 ) -> Outcome {
     let failed = |detail: String| Outcome {
@@ -906,6 +932,11 @@ fn resynth_one(
             };
         }
     }
+    // 能走到这里的一定是 mimo 包：run() 的预检已保证 provider 构造好了；
+    // 万一没构造好也不 panic，报内部错误。
+    let Some(tts) = tts else {
+        return failed("内部错误：需要真实 TTS 但 provider 未构造".to_string());
+    };
     let wav = match tts.synth(&spoken, voice) {
         Ok(w) => w,
         Err(e) => return failed(format!("合成失败：{e}")),
@@ -1025,6 +1056,7 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
+    use std::rc::Rc;
 
     /// 造一个 PCM WAV（16 位单声道静音）：samples 个采样点。
     fn make_wav(samples: u32, sample_rate: u32) -> Vec<u8> {
@@ -1056,21 +1088,24 @@ mod tests {
 
     /// 替身：合成固定时长的静音 wav，记调用次数；ASR 按模式回。
     /// 同时实现 TtsProvider 与 AsrProvider（run() 两边都传它）。
+    /// 调用计数与上次文本放在 Rc 里：工厂闭包 clone 一份 Mock 传给 run()，
+    /// 测试这边仍能读到调用次数。
+    #[derive(Clone)]
     struct Mock {
-        calls: Cell<usize>,
+        calls: Rc<Cell<usize>>,
         samples: u32,
         sample_rate: u32,
-        last_text: RefCell<String>,
+        last_text: Rc<RefCell<String>>,
         asr: MockAsr,
     }
 
     impl Mock {
         fn new(samples: u32, asr: MockAsr) -> Self {
             Self {
-                calls: Cell::new(0),
+                calls: Rc::new(Cell::new(0)),
                 samples,
                 sample_rate: 24_000,
-                last_text: RefCell::new(String::new()),
+                last_text: Rc::new(RefCell::new(String::new())),
                 asr,
             }
         }
@@ -1207,7 +1242,13 @@ mod tests {
     fn resynth_one_sentence_then_cached() {
         let dir = copy_fixture("one");
         let mock = Mock::new(48_000, MockAsr::Echo);
-        let outcomes = run(&dir, Some("n:S2.2"), &mock, &mock).unwrap();
+        let outcomes = run(
+            &dir,
+            Some("n:S2.2"),
+            || Ok(Box::new(mock.clone()) as Box<dyn TtsProvider>),
+            &mock,
+        )
+        .unwrap();
         assert_eq!(outcomes.len(), 1);
         let o = &outcomes[0];
         assert_eq!(o.status, OutcomeStatus::Synthesized, "{}", o.detail);
@@ -1238,7 +1279,13 @@ mod tests {
         assert_eq!(lock["entries"]["n:S1.1"], before["entries"]["n:S1.1"]);
         assert_eq!(lock["entries"]["n:S2.1"], before["entries"]["n:S2.1"]);
         // 再跑一次：缓存命中，不调 API
-        let outcomes = run(&dir, Some("n:S2.2"), &mock, &mock).unwrap();
+        let outcomes = run(
+            &dir,
+            Some("n:S2.2"),
+            || Ok(Box::new(mock.clone()) as Box<dyn TtsProvider>),
+            &mock,
+        )
+        .unwrap();
         assert_eq!(outcomes[0].status, OutcomeStatus::Cached);
         assert_eq!(mock.calls.get(), 1);
         let _ = fs::remove_dir_all(&dir);
@@ -1271,7 +1318,13 @@ mod tests {
         assert_eq!(needed, vec!["n:S2.2"]);
         // 重合成
         let mock = Mock::new(48_000, MockAsr::Echo);
-        let outcomes = run(&dir, Some("n:S2.2"), &mock, &mock).unwrap();
+        let outcomes = run(
+            &dir,
+            Some("n:S2.2"),
+            || Ok(Box::new(mock.clone()) as Box<dyn TtsProvider>),
+            &mock,
+        )
+        .unwrap();
         assert_eq!(outcomes[0].status, OutcomeStatus::Synthesized);
         // 再编译：估算标签消失
         let src = SourceSet::read_dir(&dir).unwrap();
@@ -1299,13 +1352,64 @@ mod tests {
         let dir = copy_fixture("stub");
         fs::write(dir.join("voices.yaml"), "narrator: {provider: stub}\n").unwrap();
         let mock = Mock::new(48_000, MockAsr::Echo);
-        let outcomes = run(&dir, Some("n:S2.2"), &mock, &mock).unwrap();
+        let outcomes = run(
+            &dir,
+            Some("n:S2.2"),
+            || Ok(Box::new(mock.clone()) as Box<dyn TtsProvider>),
+            &mock,
+        )
+        .unwrap();
         assert_eq!(outcomes[0].status, OutcomeStatus::Failed);
         assert!(
             outcomes[0].detail.contains("替身"),
             "{}",
             outcomes[0].detail
         );
+        assert_eq!(mock.calls.get(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stub_pack_does_not_construct_provider() {
+        // 懒构造的钉子：stub 包不触发工厂闭包（无密钥环境下也不报错）。
+        let dir = copy_fixture("stub-lazy");
+        fs::write(dir.join("voices.yaml"), "narrator: {provider: stub}\n").unwrap();
+        let mock = Mock::new(48_000, MockAsr::Echo);
+        let called = Cell::new(false);
+        let outcomes = run(
+            &dir,
+            Some("n:S2.2"),
+            || {
+                called.set(true);
+                Ok(Box::new(mock.clone()) as Box<dyn TtsProvider>)
+            },
+            &mock,
+        )
+        .unwrap();
+        assert_eq!(outcomes[0].status, OutcomeStatus::Failed);
+        assert!(
+            outcomes[0].detail.contains("替身"),
+            "{}",
+            outcomes[0].detail
+        );
+        assert!(!called.get());
+        assert_eq!(mock.calls.get(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_key_factory_error_propagates() {
+        // 真要合成 mimo 句子但工厂失败（缺密钥）时，错误直接返回，不静默成 failed。
+        let dir = copy_fixture("nokey");
+        let mock = Mock::new(48_000, MockAsr::Echo);
+        let err = run(
+            &dir,
+            Some("n:S2.2"),
+            || Err::<Box<dyn TtsProvider>, String>("缺 MIMO_API_KEY（测试）".to_string()),
+            &mock,
+        )
+        .unwrap_err();
+        assert!(err.contains("MIMO_API_KEY"), "{err}");
         assert_eq!(mock.calls.get(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1319,7 +1423,13 @@ mod tests {
         )
         .unwrap();
         let mock = Mock::new(48_000, MockAsr::Echo);
-        let outcomes = run(&dir, Some("n:S2.2"), &mock, &mock).unwrap();
+        let outcomes = run(
+            &dir,
+            Some("n:S2.2"),
+            || Ok(Box::new(mock.clone()) as Box<dyn TtsProvider>),
+            &mock,
+        )
+        .unwrap();
         assert_eq!(outcomes[0].status, OutcomeStatus::Failed);
         assert!(
             outcomes[0].detail.contains("不支持的 provider"),
@@ -1334,7 +1444,13 @@ mod tests {
     fn unknown_sentence_is_an_error() {
         let dir = copy_fixture("unknown");
         let mock = Mock::new(48_000, MockAsr::Echo);
-        let err = run(&dir, Some("n:S9.9"), &mock, &mock).unwrap_err();
+        let err = run(
+            &dir,
+            Some("n:S9.9"),
+            || Ok(Box::new(mock.clone()) as Box<dyn TtsProvider>),
+            &mock,
+        )
+        .unwrap_err();
         assert!(err.contains("不存在"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1346,7 +1462,13 @@ mod tests {
         let (name, bytes) = core_compile::freeze(&src, "S2").unwrap();
         core_store::write_source(&dir, &name, &bytes).unwrap();
         let mock = Mock::new(48_000, MockAsr::Echo);
-        let outcomes = run(&dir, Some("n:S2.2"), &mock, &mock).unwrap();
+        let outcomes = run(
+            &dir,
+            Some("n:S2.2"),
+            || Ok(Box::new(mock.clone()) as Box<dyn TtsProvider>),
+            &mock,
+        )
+        .unwrap();
         assert_eq!(outcomes[0].status, OutcomeStatus::Failed);
         assert!(
             outcomes[0].detail.contains("已冻结"),
@@ -1361,7 +1483,13 @@ mod tests {
     fn asr_mismatch_warns_but_still_locks() {
         let dir = copy_fixture("mismatch");
         let mock = Mock::new(48_000, MockAsr::Wrong);
-        let outcomes = run(&dir, Some("n:S2.2"), &mock, &mock).unwrap();
+        let outcomes = run(
+            &dir,
+            Some("n:S2.2"),
+            || Ok(Box::new(mock.clone()) as Box<dyn TtsProvider>),
+            &mock,
+        )
+        .unwrap();
         assert_eq!(outcomes[0].status, OutcomeStatus::Synthesized);
         let pm = outcomes[0].asr_permille.unwrap();
         assert!(pm < ASR_WARN_PERMILLE, "{pm}");
@@ -1387,7 +1515,13 @@ mod tests {
     fn asr_failure_does_not_block_locking() {
         let dir = copy_fixture("asrfail");
         let mock = Mock::new(48_000, MockAsr::Fail);
-        let outcomes = run(&dir, Some("n:S2.2"), &mock, &mock).unwrap();
+        let outcomes = run(
+            &dir,
+            Some("n:S2.2"),
+            || Ok(Box::new(mock.clone()) as Box<dyn TtsProvider>),
+            &mock,
+        )
+        .unwrap();
         assert_eq!(outcomes[0].status, OutcomeStatus::Synthesized);
         assert_eq!(outcomes[0].asr_permille, None);
         assert!(outcomes[0].words_estimated);
@@ -1492,7 +1626,13 @@ mod tests {
             python: "/nonexistent/python".to_string(),
             model: "small".to_string(),
         };
-        let outcomes = run(&dir, Some("n:S2.2"), &mock, &asr).unwrap();
+        let outcomes = run(
+            &dir,
+            Some("n:S2.2"),
+            || Ok(Box::new(mock.clone()) as Box<dyn TtsProvider>),
+            &asr,
+        )
+        .unwrap();
         assert_eq!(outcomes[0].status, OutcomeStatus::Synthesized);
         assert!(outcomes[0].words_estimated);
         assert_eq!(outcomes[0].asr_permille, None);

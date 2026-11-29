@@ -749,15 +749,13 @@ fn export_cmd(dir: &Path, out: Option<&Path>, json: bool) -> ExitCode {
 }
 
 fn resynth_cmd(dir: &Path, sentence: Option<&str>, json_out: bool) -> ExitCode {
-    let provider = match resynth::MimoProvider::from_env() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(EXIT_INTERNAL);
-        }
-    };
     let asr = resynth::WhisperAsr::resolve();
-    let outcomes = match resynth::run(dir, sentence, &provider, &asr) {
+    let outcomes = match resynth::run(
+        dir,
+        sentence,
+        || resynth::MimoProvider::from_env().map(|p| Box::new(p) as Box<dyn resynth::TtsProvider>),
+        &asr,
+    ) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("{e}");

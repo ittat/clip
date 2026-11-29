@@ -400,18 +400,17 @@ fn resynth_route(dir: &Path, body: &[u8]) -> (u16, String, &'static str) {
         Ok(v) => v.filter(|s| !s.is_empty()),
         Err(r) => return (400, err_json(&r).to_string(), JSON),
     };
-    let provider = match crate::resynth::MimoProvider::from_env() {
-        Ok(p) => p,
-        Err(e) => {
-            return (
-                500,
-                err_json(&io_err(format!("找不到 MiMo 密钥：{e}"))).to_string(),
-                JSON,
-            );
-        }
-    };
     let asr = crate::resynth::WhisperAsr::resolve();
-    match crate::resynth::run(dir, id.as_deref(), &provider, &asr) {
+    match crate::resynth::run(
+        dir,
+        id.as_deref(),
+        || {
+            crate::resynth::MimoProvider::from_env()
+                .map(|p| Box::new(p) as Box<dyn crate::resynth::TtsProvider>)
+                .map_err(|e| format!("找不到 MiMo 密钥：{e}"))
+        },
+        &asr,
+    ) {
         Ok(outcomes) => {
             // 重新编译回显总长与状态（project_json 重新读锁文件，估算标签已消）
             match project_json(dir) {
