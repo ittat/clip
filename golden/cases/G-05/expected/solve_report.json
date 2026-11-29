@@ -330,9 +330,10 @@
       "budget_kind": "derived",
       "dur": 1709120000,
       "frozen": false,
-      "hash": "ad8ee3d77a76c222",
+      "hash": "043ded10e23ee38a",
       "l4_absorbed": true,
       "lent": [],
+      "min": 1709120000,
       "natural": 1975680000,
       "over": null,
       "start": 0
@@ -347,9 +348,10 @@
       "budget_kind": "declared",
       "dur": 6867840000,
       "frozen": false,
-      "hash": "5122184cf8dd0356",
+      "hash": "6e4a08b6bda8ff75",
       "l4_absorbed": false,
       "lent": [],
+      "min": 6867840000,
       "natural": 7479360000,
       "over": 1223040000,
       "start": 1709120000

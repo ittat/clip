@@ -47,11 +47,13 @@ pub enum Op {
         #[serde(default)]
         examples: Vec<String>,
     },
-    /// 以下动词需要生成管线或待决队列，这一轮只能识别，不能执行
+    /// 改旁白文本（M1 脚本视图）：改 narration.yaml 的 text，must 词必须保留，丢了就拒绝。
+    /// 锁文件不动；编译时按旧语速估算新时长，报告里标为待重合成。
     Retext {
         target: String,
         text: String,
     },
+    /// 以下动词需要生成管线或待决队列，这一轮只能识别，不能执行
     Brief {
         target: String,
         brief: BTreeMap<String, String>,

@@ -378,7 +378,7 @@ const VERBS: &str = r#"
   anchor   {"op":"anchor","target":"ov2","at":"ev:B.2.1","offset":"+2f"}
   add_rule {"op":"add_rule","id":"r:2","scope":{"section":"S2"},"do":{"cut_on":"beat.strong"}}
   answer   {"op":"answer","target":"q:intent_over","option":"A"}
-  暂不支持：retext、brief、generate
+  retext   {\"op\":\"retext\",\"target\":\"n:S2.2\",\"text\":\"新句子\"}  改旁白文本（must 词必须保留；时长按旧语速估算，标为估算值）\n  暂不支持：brief、generate
 停顿：编译器只在 flex 区间内自动压缩或拉长停顿。区间太窄导致超时或偏短时，改 <节拍>.pause.flex（下限不低于 0.15s）
 拿不准、或者要人来决定的事：用 queue 工具提问 {"ask":"问题","options":["方案 1","方案 2"],"about":["S2.b1"]}，
 不改工程，留给人回答；不要替人决定

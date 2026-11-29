@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>脚本视图 · clip</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; background: #f6f7f9; color: #1a1d21; }
+  header { position: sticky; top: 0; background: #fff; border-bottom: 1px solid #e3e6ea; padding: 12px 20px; display: flex; gap: 16px; align-items: baseline; flex-wrap: wrap; z-index: 10; }
+  header h1 { font-size: 17px; margin: 0; }
+  header .total { font-size: 15px; font-weight: 600; }
+  header .target { font-size: 13px; color: #666; }
+  header nav { margin-left: auto; font-size: 13px; }
+  header nav a { color: #2563eb; text-decoration: none; margin-left: 12px; }
+  header .dl { color: #fff; background: #2563eb; text-decoration: none; border-radius: 6px; padding: 5px 12px; font-size: 13px; }
+  header .dl:hover { background: #1d4ed8; }
+  .badge { font-size: 12px; padding: 2px 8px; border-radius: 20px; background: #e6f4ea; color: #137333; }
+  .badge.bad { background: #fce8e6; color: #a50e0e; }
+  main { max-width: 760px; margin: 0 auto; padding: 20px; }
+  .conflicts { background: #fff7e6; border: 1px solid #f5c66b; border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; font-size: 14px; }
+  .conflicts:empty { display: none; }
+  section { background: #fff; border: 1px solid #e3e6ea; border-radius: 10px; margin-bottom: 16px; padding: 14px 16px; }
+  section.frozen { background: #fafafa; }
+  .sec-head { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; margin-bottom: 10px; }
+  .sec-head h2 { font-size: 15px; margin: 0; }
+  .sec-head .dur { font-size: 13px; color: #444; }
+  .sec-head .role { font-size: 12px; color: #888; }
+  .tag { font-size: 11px; padding: 1px 7px; border-radius: 20px; background: #eef2f5; color: #555; }
+  .tag.must { background: #fce8e6; color: #a50e0e; }
+  .tag.est { background: #fef7e0; color: #7a5c00; }
+  .beat { border-top: 1px solid #eef0f2; padding: 12px 0 4px; }
+  .beat:first-of-type { border-top: none; }
+  .beat.sel textarea { outline: 2px solid #2563eb; border-color: #2563eb; }
+  .beat textarea { width: 100%; border: 1px solid #dfe3e8; border-radius: 8px; padding: 10px 12px; font: inherit; font-size: 15px; line-height: 1.7; resize: none; background: #fff; }
+  .beat textarea:focus { outline: 2px solid #8ab4f8; border-color: #8ab4f8; }
+  .beat textarea.saving { background: #f8f9fa; }
+  .meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12px; color: #777; margin: 6px 0 4px; }
+  .meta button { margin-left: auto; border: 1px solid #dfe3e8; background: #fff; border-radius: 6px; padding: 3px 10px; font: inherit; font-size: 12px; cursor: pointer; }
+  .meta button:hover { background: #fce8e6; border-color: #f5a9a2; }
+  .meta button:disabled { cursor: not-allowed; opacity: 0.5; }
+  #status { font-size: 13px; color: #555; padding: 4px 0 16px; min-height: 20px; }
+  #status .err { color: #a50e0e; }
+  footer { max-width: 760px; margin: 0 auto; padding: 0 20px 30px; font-size: 12px; color: #888; line-height: 1.7; }
+  /* 时间线 */
+  .tl-card { background: #fff; border: 1px solid #e3e6ea; border-radius: 10px; padding: 14px 16px; margin-bottom: 16px; }
+  .tl-card h2 { font-size: 15px; margin: 0 0 4px; }
+  .tl-hint { font-size: 12px; color: #888; margin-bottom: 10px; }
+  .tl-scroll { overflow-x: auto; }
+  .tl-canvas { position: relative; }
+  .tl-ruler { position: relative; height: 18px; border-bottom: 1px solid #e3e6ea; font-size: 11px; color: #999; }
+  .tl-tick { position: absolute; top: 0; border-left: 1px solid #e3e6ea; padding-left: 3px; }
+  .tl-lane { position: relative; height: 40px; border-bottom: 1px solid #f0f2f4; }
+  .tl-lane-label { font-size: 11px; color: #888; padding: 2px 0 0; }
+  .tl-el { position: absolute; top: 5px; height: 30px; border-radius: 5px; font-size: 11px; line-height: 30px; padding: 0 6px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .tl-beat { background: #dbeafe; border: 1px solid #2563eb; color: #1e40af; cursor: pointer; }
+  .tl-beat.sel { outline: 2px solid #2563eb; outline-offset: 1px; }
+  .tl-beat .handle { position: absolute; right: 0; top: 0; width: 8px; height: 100%; cursor: ew-resize; }
+  .tl-spring { background: repeating-linear-gradient(45deg, #fef3c7 0 6px, #fde68a 6px 12px); border: 1px dashed #d97706; color: #92400e; cursor: ew-resize; text-align: center; }
+  .tl-clip { background: #e6f4ea; border: 1px solid #137333; color: #137333; cursor: pointer; }
+  .tl-clip.v { background: #ede9fe; border-color: #6d28d9; color: #5b21b6; }
+  .tl-clip.retime { background: repeating-linear-gradient(45deg, #ede9fe 0 6px, #ddd6fe 6px 12px); }
+  .tl-clip.music { background: #fce7f3; border-color: #be185d; color: #9d174d; }
+  .tl-clip.sel { outline: 2px solid #2563eb; outline-offset: 1px; }
+  .tl-el.preview { opacity: 0.55; }
+  .tl-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #f59e0b; margin-right: 3px; vertical-align: 1px; }
+  .tl-band { position: absolute; top: 0; bottom: 0; background: rgba(37, 99, 235, 0.04); border-left: 1px solid #dbeafe; pointer-events: none; }
+  .tl-band-label { position: absolute; top: 2px; font-size: 11px; color: #2563eb; }
+  body.dragging, body.dragging * { user-select: none; cursor: ew-resize !important; }
+  /* 预算与冻结 */
+  .budget-row { display: flex; gap: 10px; align-items: center; font-size: 12px; color: #555; margin: 2px 0 10px; flex-wrap: wrap; }
+  .budget-row input[type=range] { flex: 1; min-width: 160px; accent-color: #2563eb; }
+  .budget-row button, .freeze-btn, .patch-row button { border: 1px solid #dfe3e8; background: #fff; border-radius: 6px; padding: 3px 10px; font: inherit; font-size: 12px; cursor: pointer; }
+  .budget-row button:hover, .freeze-btn:hover, .patch-row button:hover { background: #eef2f5; }
+  .budget-row button:disabled, .freeze-btn:disabled, .patch-row button:disabled { cursor: not-allowed; opacity: 0.5; }
+  .freeze-btn { margin-left: auto; }
+  .sec-head .freeze-btn { margin-left: auto; }
+  /* 补丁 */
+  .patch-row { border-top: 1px solid #eef0f2; padding: 10px 0 4px; font-size: 13px; }
+  .patch-row:first-of-type { border-top: none; }
+  .patch-row .pmeta { color: #555; margin-bottom: 6px; }
+  .patch-row input { border: 1px solid #dfe3e8; border-radius: 6px; padding: 5px 8px; font: inherit; font-size: 13px; }
+  .patch-row input.at { width: 220px; }
+  .patch-row input.off { width: 80px; }
+  .patch-row .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<header>
+  <h1>脚本视图</h1>
+  <span class="total" id="total">—</span>
+  <span class="target" id="target"></span>
+  <span class="badge" id="statusBadge">—</span>
+  <nav><a href="#sections">脚本</a><a href="#timeline">时间线</a><a href="#patches">补丁</a></nav>
+  <a class="dl" href="/api/export" download="export.otio" title="按当前编译结果导出通用 OTIO 文件，达芬奇等剪辑软件可读回">导出 OTIO</a>
+</header>
+<main>
+  <div class="conflicts" id="conflicts"></div>
+  <div id="sections"></div>
+  <div class="tl-card" id="timeline">
+    <h2>时间线</h2>
+    <div class="tl-hint">拖弹簧或节拍右缘改停顿（只能在 flex 区间里，拖动时半透明预演，松手提交）；点任意一块选中节拍，和脚本视图联动。节拍时长由内容决定，不能直接拖。</div>
+    <div class="tl-scroll"><div class="tl-canvas" id="tlCanvas"></div></div>
+  </div>
+  <div class="tl-card" id="patches">
+    <h2>补丁</h2>
+    <div class="tl-hint">人打的补丁挂在语义锚点上（词、小节、事件、素材偏移），求解之后才应用。改主锚点就把补丁挪到新的锚点上；锚点没了不会静默丢弃。冻结段里的补丁不能改。</div>
+    <datalist id="anchors"></datalist>
+    <div id="patchList"></div>
+  </div>
+  <div id="status"></div>
+</main>
+<footer>
+  标「估算」的旁白是文本改过、时长按旧语速估算的，待真实重合成；没标的是锁文件里的实测时长。
+  每次改动都记成一条变更集（作者是人），删含 must 词的句子会被拒绝，改 must 句时 must 词必须保留。
+  时间线里能拖的只有停顿：节拍时长由旁白和画面决定，段落预算的拖动在 M3。
+  冻结直接写 frozen/ 文件（和 CLI 相同），不走变更集；预算、补丁锚点的改动走变更集。
+  预算是段落的时间上限：往小拖立刻压缩，往大拖只预留空间，求解器不会为了填满预算去拉长。
+  右上角“导出 OTIO”按当前编译结果生成通用 .otio 文件（轨道、片段、空隙、变速都在里面），达芬奇等剪辑软件可读回。
+</footer>
+<script>
+const $ = (s) => document.querySelector(s);
+const PX = 80; // 每秒多少像素
+
+function fmt(cs) {
+  return (cs / 100).toFixed(2) + 's';
+}
+
+function esc(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+let current = null;
+let selected = null;
+
+async function load() {
+  const r = await fetch('/api/project');
+  const p = await r.json();
+  current = p;
+  render(p);
+}
+
+function selectBeat(id, scroll) {
+  selected = id;
+  document.querySelectorAll('.tl-beat, .tl-clip').forEach((el) => {
+    el.classList.toggle('sel', el.dataset.beat === id);
+  });
+  document.querySelectorAll('.beat').forEach((el) => {
+    el.classList.toggle('sel', el.dataset.beat === id);
+  });
+  if (scroll) {
+    const el = document.querySelector('.beat[data-beat="' + id + '"]');
+    if (el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+}
+
+function render(p) {
+  $('#total').textContent = '总长 ' + fmt(p.total_cs);
+  $('#target').textContent = '目标 ' + fmt(p.target_cs) + '（' + fmt(p.min_cs) + '–' + fmt(p.max_cs) + '）';
+  const badge = $('#statusBadge');
+  badge.textContent = p.status === 'ok' ? '状态 ok' : '状态 ' + p.status;
+  badge.classList.toggle('bad', p.status !== 'ok');
+  const conf = $('#conflicts');
+  const items = (p.conflicts || []).concat(p.warnings || []);
+  conf.innerHTML = items.map((c) => '<div>' + esc(c.code || '') + '：' + esc(c.message || c.detail || '') + '</div>').join('');
+  const host = $('#sections');
+  host.innerHTML = '';
+  for (const s of p.sections) {
+    const sec = document.createElement('section');
+    if (s.frozen) sec.classList.add('frozen');
+    let head = '<div class="sec-head"><h2>' + esc(s.id) + '</h2>'
+      + '<span class="dur">' + fmt(s.dur_cs) + '</span>'
+      + '<span class="role">' + esc(s.role) + '</span>';
+    if (s.budget_cs != null) head += '<span class="tag">预算 ' + fmt(s.budget_cs) + '（声明）</span>';
+    else head += '<span class="tag">预算推导</span>';
+    if (s.frozen) head += '<span class="tag">已冻结</span>';
+    head += '</div>';
+    sec.innerHTML = head;
+    const fbtn = document.createElement('button');
+    fbtn.className = 'freeze-btn';
+    fbtn.textContent = s.frozen ? '解冻' : '冻结';
+    fbtn.title = s.frozen ? '解冻后恢复求解' : '冻结后该段不再参与求解，内容锁定';
+    fbtn.addEventListener('click', () => freezeSection(s));
+    sec.querySelector('.sec-head').appendChild(fbtn);
+    // 预算条：拖动改声明预算，下限是最短时长，上限是推导值的 1.5 倍
+    const brow = document.createElement('div');
+    brow.className = 'budget-row';
+    const declared = s.budget_cs != null;
+    const max = Math.round(s.natural_cs * 1.5 / 5) * 5;
+    const blabel = document.createElement('span');
+    const setBLabel = (v, drag) => {
+      // 预算是上限：往小拖立刻压缩，往大拖只留空间（求解器不会为了填满预算去拉长）
+      let t = '预算 ' + fmt(v) + (drag ? '（拖动中）' : declared ? '（声明）' : '（推导）');
+      if (declared && s.dur_cs < s.budget_cs) t += ' · 已用 ' + fmt(s.dur_cs) + '，留空 ' + fmt(s.budget_cs - s.dur_cs);
+      blabel.textContent = t;
+    };
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.min = s.min_cs;
+    slider.max = max;
+    slider.step = 5;
+    slider.value = declared ? s.budget_cs : s.natural_cs;
+    slider.disabled = s.frozen;
+    slider.title = '拖动改声明预算（上限；往小拖立刻压缩，往大拖只留空间。最短 ' + fmt(s.min_cs) + '，推导 ' + fmt(s.natural_cs) + '）';
+    setBLabel(+slider.value, false);
+    slider.addEventListener('input', () => setBLabel(+slider.value, true));
+    slider.addEventListener('change', () => setBudget(s, +slider.value));
+    brow.appendChild(blabel);
+    brow.appendChild(slider);
+    if (declared) {
+      const clear = document.createElement('button');
+      clear.textContent = '恢复自动';
+      clear.disabled = s.frozen;
+      clear.addEventListener('click', () => clearBudget(s));
+      brow.appendChild(clear);
+    }
+    sec.appendChild(brow);
+    for (const b of s.beats) {
+      const div = document.createElement('div');
+      div.className = 'beat';
+      div.dataset.beat = b.id;
+      if (selected === b.id) div.classList.add('sel');
+      const n = b.narration;
+      if (!n) {
+        div.innerHTML = '<div class="meta"><span>' + esc(b.id) + '</span><span>无旁白</span><span>停顿 ' + fmt(b.pause_cs) + '</span></div>';
+      } else {
+        const ta = document.createElement('textarea');
+        ta.rows = 2;
+        ta.value = n.text;
+        ta.dataset.nid = n.id;
+        if (s.frozen) ta.disabled = true;
+        ta.addEventListener('change', () => save(ta, n));
+        ta.addEventListener('focus', () => selectBeat(b.id, false));
+        const meta = document.createElement('div');
+        meta.className = 'meta';
+        let m = '<span>' + esc(b.id) + '</span><span>' + esc(n.id) + '</span>'
+          + '<span>旁白 ' + fmt(n.dur_cs) + '</span>' + (n.estimated ? '<span class="tag est">估算</span>' : '')
+          + '<span>停顿 ' + fmt(b.pause_cs) + '</span>';
+        if (n.must) m += '<span class="tag must">must</span>';
+        meta.innerHTML = m;
+        const del = document.createElement('button');
+        del.textContent = '删除这句';
+        if (n.must) { del.disabled = true; del.title = '含 must 词，不能删'; }
+        if (s.frozen) { del.disabled = true; del.title = '段落已冻结'; }
+        del.addEventListener('click', () => removeSentence(n, div));
+        meta.appendChild(del);
+        div.appendChild(ta);
+        div.appendChild(meta);
+      }
+      sec.appendChild(div);
+    }
+    host.appendChild(sec);
+  }
+  for (const ta of document.querySelectorAll('textarea')) {
+    ta.style.height = 'auto';
+    ta.style.height = ta.scrollHeight + 'px';
+  }
+  renderTimeline(p);
+  renderPatches(p);
+}
+
+function renderPatches(p) {
+  const host = $('#patchList');
+  host.innerHTML = '';
+  const dl = $('#anchors');
+  const opts = new Set(p.word_anchors || []);
+  for (const pt of p.patches || []) {
+    opts.add(pt.anchor);
+    for (const a of pt.alt || []) opts.add(a);
+  }
+  dl.innerHTML = [...opts].map((a) => '<option value="' + esc(a) + '">').join('');
+  for (const pt of p.patches || []) {
+    const row = document.createElement('div');
+    row.className = 'patch-row';
+    const frozen = (p.sections.find((s) => s.id === pt.section) || {}).frozen;
+    const meta = document.createElement('div');
+    meta.className = 'pmeta';
+    meta.innerHTML = '<b>' + esc(pt.id) + '</b> · ' + esc(pt.target) + ' · ' + esc(pt.patch)
+      + ' · 主锚点 <code>' + esc(pt.anchor) + '</code>'
+      + (pt.offset_cs ? ' +' + fmt(pt.offset_cs) : '')
+      + (pt.alt && pt.alt.length ? ' · 备选 ' + pt.alt.map(esc).join('、') : '')
+      + ' · ' + esc(pt.by);
+    row.appendChild(meta);
+    const line = document.createElement('div');
+    line.className = 'row';
+    const at = document.createElement('input');
+    at.className = 'at';
+    at.setAttribute('list', 'anchors');
+    at.value = pt.anchor;
+    at.disabled = frozen;
+    at.placeholder = '新锚点，如 n:S2.1.w5';
+    const off = document.createElement('input');
+    off.className = 'off';
+    off.value = pt.offset_cs ? '+' + fmt(pt.offset_cs) : '';
+    off.disabled = frozen;
+    off.placeholder = '+2f';
+    off.title = '偏移，可空（如 +2f、+0.3s）';
+    const btn = document.createElement('button');
+    btn.textContent = '改锚点';
+    btn.disabled = frozen;
+    btn.addEventListener('click', () => anchorPatch(pt, at.value.trim(), off.value.trim()));
+    line.appendChild(at);
+    line.appendChild(off);
+    line.appendChild(btn);
+    if (frozen) {
+      const tag = document.createElement('span');
+      tag.className = 'tag';
+      tag.textContent = '段落已冻结';
+      line.appendChild(tag);
+    }
+    row.appendChild(line);
+    host.appendChild(row);
+  }
+  if (!(p.patches || []).length) host.innerHTML = '<div class="tl-hint">没有补丁。</div>';
+}
+
+function renderTimeline(p) {
+  const cv = $('#tlCanvas');
+  const width = Math.ceil(p.total_cs / 100 * PX) + 30;
+  cv.style.width = width + 'px';
+  let h = '';
+  // 标尺
+  h += '<div class="tl-ruler">';
+  for (let s = 0; s * 100 <= p.total_cs; s++) {
+    h += '<span class="tl-tick" style="left:' + (s * PX) + 'px">' + s + 's</span>';
+  }
+  h += '</div>';
+  const beats = p.sections.flatMap((s) => s.beats.map((b) => ({ ...b, section: s.id, frozen: s.frozen })));
+  // 段落底色
+  let bandTop = '';
+  for (const s of p.sections) {
+    if (!s.beats.length) continue;
+    const start = s.beats[0].start_cs;
+    const end = s.beats[s.beats.length - 1].start_cs + s.beats[s.beats.length - 1].dur_cs;
+    bandTop += '<div class="tl-band" style="left:' + (start / 100 * PX) + 'px;width:' + ((end - start) / 100 * PX) + 'px">'
+      + '<span class="tl-band-label">' + esc(s.id) + (s.frozen ? ' · 已冻结' : '') + '</span></div>';
+  }
+  // 节拍行：实心块（内容）+ 弹簧（停顿）
+  h += '<div class="tl-lane-label">节拍 · 实心是内容，弹簧是停顿</div><div class="tl-lane" id="lane-beats">' + bandTop;
+  for (const b of beats) {
+    const x = b.start_cs / 100 * PX;
+    const w = Math.max(4, b.body_cs / 100 * PX);
+    const title = (b.reasons || []).join('\n') || b.id;
+    h += '<div class="tl-el tl-beat' + (selected === b.id ? ' sel' : '') + '" data-beat="' + esc(b.id) + '" data-start-cs="' + b.start_cs + '" style="left:' + x + 'px;width:' + w + 'px" title="' + esc(title) + '">'
+      + esc(b.id) + ' ' + fmt(b.body_cs)
+      + '<span class="handle" data-beat="' + esc(b.id) + '" data-min="' + b.pause_min_cs + '" data-max="' + b.pause_max_cs + '" data-orig="' + b.pause_cs + '" data-start-cs="' + (b.start_cs + b.body_cs + b.pause_cs) + '"></span></div>';
+    const sx = (b.start_cs + b.body_cs) / 100 * PX;
+    const sw = Math.max(6, b.pause_cs / 100 * PX);
+    const atFloor = b.pause_cs <= b.pause_min_cs;
+    h += '<div class="tl-el tl-spring" data-beat="' + esc(b.id) + '" data-min="' + b.pause_min_cs + '" data-max="' + b.pause_max_cs + '" data-orig="' + b.pause_cs + '" data-start-cs="' + (b.start_cs + b.body_cs + b.pause_cs) + '" style="left:' + sx + 'px;width:' + sw + 'px" title="停顿 ' + fmt(b.pause_cs) + '（可拖 ' + fmt(b.pause_min_cs) + '–' + fmt(b.pause_max_cs) + '）">'
+      + (atFloor ? '<span class="dot" title="已到下限"></span>' : '') + fmt(b.pause_cs) + '</div>';
+  }
+  h += '</div>';
+  // 轨道行
+  const tracks = (p.timeline && p.timeline.tracks) || {};
+  const lanes = [['V1', '画面主轨'], ['V2', '画面叠加轨'], ['A1', '旁白轨'], ['A2', '音乐轨']];
+  for (const [name, label] of lanes) {
+    const clips = tracks[name] || [];
+    h += '<div class="tl-lane-label">' + label + ' · ' + name + '</div><div class="tl-lane">';
+    for (const c of clips) {
+      const x = c.rec_in_cs / 100 * PX;
+      const w = Math.max(4, (c.rec_out_cs - c.rec_in_cs) / 100 * PX);
+      let cls = 'tl-el tl-clip' + (name.startsWith('V') ? ' v' : '') + (name === 'A2' ? ' music' : '');
+      let tag = '';
+      if (c.speed_ppm !== 1000000) {
+        cls += ' retime';
+        const pct = (1000000 / c.speed_ppm - 1) * 100;
+        tag = pct > 0 ? ' · 慢放 ' + pct.toFixed(1) + '%' : ' · 快放 ' + (-pct).toFixed(1) + '%';
+      }
+      if (c.patches && c.patches.length) tag += ' · 补丁 ' + c.patches.join('·');
+      const src = (c.src || '').split('/').pop();
+      h += '<div class="' + cls + (selected === c.origin ? ' sel' : '') + '" data-beat="' + esc(c.origin) + '" data-start-cs="' + c.rec_in_cs + '" style="left:' + x + 'px;width:' + w + 'px" title="' + esc(c.id + tag) + '">'
+        + esc(src) + esc(tag) + '</div>';
+    }
+    h += '</div>';
+  }
+  cv.innerHTML = h;
+  cv.querySelectorAll('.tl-beat, .tl-clip').forEach((el) => {
+    el.addEventListener('click', () => selectBeat(el.dataset.beat, true));
+  });
+  cv.querySelectorAll('.tl-spring, .handle').forEach((el) => {
+    el.addEventListener('pointerdown', startDrag);
+  });
+}
+
+let drag = null;
+
+function startDrag(e) {
+  const el = e.currentTarget;
+  drag = {
+    beat: el.dataset.beat,
+    min: +el.dataset.min,
+    max: +el.dataset.max,
+    orig: +el.dataset.orig,
+    startX: e.clientX,
+    value: +el.dataset.orig,
+    spring: document.querySelector('.tl-spring[data-beat="' + el.dataset.beat + '"]'),
+  };
+  document.body.classList.add('dragging');
+  el.setPointerCapture(e.pointerId);
+  el.addEventListener('pointermove', onDrag);
+  el.addEventListener('pointerup', endDrag, { once: true });
+  e.preventDefault();
+}
+
+function onDrag(e) {
+  if (!drag) return;
+  const dcs = Math.round((e.clientX - drag.startX) / PX * 100);
+  const value = Math.max(drag.min, Math.min(drag.max, drag.orig + dcs));
+  drag.value = value;
+  // 预演：弹簧本身变宽、变标签；之后的元素半透明平移
+  const delta = value - drag.orig;
+  const deltaPx = delta / 100 * PX;
+  drag.spring.style.width = Math.max(6, value / 100 * PX) + 'px';
+  drag.spring.textContent = fmt(value);
+  const threshold = +drag.spring.dataset.startCs;
+  document.querySelectorAll('#tlCanvas .tl-el').forEach((el) => {
+    if (el === drag.spring) return;
+    if (+el.dataset.startCs >= threshold) {
+      el.style.transform = 'translateX(' + deltaPx + 'px)';
+      el.classList.add('preview');
+    }
+  });
+  $('#total').textContent = '总长 ' + fmt(current.total_cs + delta) + '（预演）';
+}
+
+async function endDrag(e) {
+  const d = drag;
+  drag = null;
+  document.body.classList.remove('dragging');
+  const st = $('#status');
+  if (!d || d.value === d.orig) {
+    if (d) selectBeat(d.beat, true);
+    render(current);
+    return;
+  }
+  const r = await fetch('/api/set-pause', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ beat: d.beat, value_cs: d.value }),
+  });
+  const v = await r.json();
+  if (!r.ok) {
+    st.innerHTML = '<span class="err">没改成：' + esc(v.message || '未知错误') + (v.fix ? '（' + esc(v.fix) + '）' : '') + '</span>';
+    render(current);
+    return;
+  }
+  st.textContent = '停顿已改 · ' + d.beat + ' ' + fmt(d.orig) + ' → ' + fmt(d.value) + ' · 变更集 ' + v.changeset + ' · 总长 ' + fmt(v.total_before_cs) + ' → ' + fmt(v.total_after_cs);
+  current = v.project;
+  render(v.project);
+}
+
+async function setBudget(s, valueCs) {
+  const cur = s.budget_cs != null ? s.budget_cs : s.natural_cs;
+  if (valueCs === cur) { render(current); return; }
+  const r = await fetch('/api/set-budget', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ section: s.id, value_cs: valueCs }),
+  });
+  const v = await r.json();
+  const st = $('#status');
+  if (!r.ok) {
+    st.innerHTML = '<span class="err">没改成：' + esc(v.message || '未知错误') + (v.fix ? '（' + esc(v.fix) + '）' : '') + '</span>';
+    render(current);
+    return;
+  }
+  st.textContent = '预算已改 · ' + s.id + ' ' + fmt(cur) + ' → ' + fmt(valueCs) + ' · 变更集 ' + v.changeset + ' · 总长 ' + fmt(v.total_before_cs) + ' → ' + fmt(v.total_after_cs);
+  current = v.project;
+  render(v.project);
+}
+
+async function clearBudget(s) {
+  const r = await fetch('/api/set-budget', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ section: s.id, value_cs: null }),
+  });
+  const v = await r.json();
+  const st = $('#status');
+  if (!r.ok) {
+    st.innerHTML = '<span class="err">没改成：' + esc(v.message || '未知错误') + (v.fix ? '（' + esc(v.fix) + '）' : '') + '</span>';
+    return;
+  }
+  st.textContent = '预算恢复自动 · ' + s.id + ' · 总长 ' + fmt(v.total_before_cs) + ' → ' + fmt(v.total_after_cs);
+  current = v.project;
+  render(v.project);
+}
+
+async function freezeSection(s) {
+  const path = s.frozen ? '/api/unfreeze' : '/api/freeze';
+  const r = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ section: s.id }),
+  });
+  const v = await r.json();
+  const st = $('#status');
+  if (!r.ok) {
+    st.innerHTML = '<span class="err">没改成：' + esc(v.message || '未知错误') + (v.fix ? '（' + esc(v.fix) + '）' : '') + '</span>';
+    return;
+  }
+  st.textContent = (s.frozen ? '已解冻 · ' : '已冻结 · ') + s.id + (v.file ? ' · 写入 ' + v.file : '');
+  current = v.project;
+  render(v.project);
+}
+
+async function anchorPatch(pt, at, offset) {
+  if (!at || at === pt.anchor) return;
+  const r = await fetch('/api/anchor', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ patch: pt.id, at, offset: offset || null }),
+  });
+  const v = await r.json();
+  const st = $('#status');
+  if (!r.ok) {
+    st.innerHTML = '<span class="err">没改成：' + esc(v.message || '未知错误') + (v.fix ? '（' + esc(v.fix) + '）' : '') + '</span>';
+    render(current);
+    return;
+  }
+  st.textContent = '锚点已改 · ' + pt.id + ' ' + pt.anchor + ' → ' + at + ' · 变更集 ' + v.changeset;
+  current = v.project;
+  render(v.project);
+}
+
+async function save(ta, n) {
+  const text = ta.value.trim();
+  if (text === n.text) return;
+  ta.classList.add('saving');
+  ta.disabled = true;
+  const r = await fetch('/api/retext', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: n.id, text }),
+  });
+  const v = await r.json();
+  ta.classList.remove('saving');
+  ta.disabled = false;
+  const st = $('#status');
+  if (!r.ok) {
+    st.innerHTML = '<span class="err">没改成：' + esc(v.message || '未知错误') + (v.fix ? '（' + esc(v.fix) + '）' : '') + '</span>';
+    ta.value = n.text;
+    return;
+  }
+  st.textContent = '已保存 · 变更集 ' + v.changeset + ' · 总长 ' + fmt(v.total_before_cs) + ' → ' + fmt(v.total_after_cs) + ' · 状态 ' + v.status_before + ' → ' + v.status_after;
+  render(v.project);
+}
+
+async function removeSentence(n, div) {
+  if (!confirm('删掉这句旁白（' + n.id + '）和用它的节拍？')) return;
+  const r = await fetch('/api/remove', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: n.id }),
+  });
+  const v = await r.json();
+  const st = $('#status');
+  if (!r.ok) {
+    st.innerHTML = '<span class="err">没删成：' + esc(v.message || '未知错误') + (v.fix ? '（' + esc(v.fix) + '）' : '') + '</span>';
+    return;
+  }
+  st.textContent = '已删除 · 变更集 ' + v.changeset + ' · 总长 ' + fmt(v.total_before_cs) + ' → ' + fmt(v.total_after_cs);
+  render(v.project);
+}
+
+load().catch((e) => {
+  $('#status').innerHTML = '<span class="err">加载失败：' + esc(String(e)) + '</span>';
+});
+</script>
+</body>
+</html>

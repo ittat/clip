@@ -346,6 +346,25 @@ fn apply_set(
         let bid = beat_of(p, k, beat)?;
         beat_not_frozen(p, k, &bid)?;
         let v = need_value(k, value, "停顿")?;
+        if field == "after" {
+            // 停顿只能在 flex 区间里：超出就拒绝，不让求解器悄悄夹回去
+            // （夹回去会让“你设的值”和“实际用的值”不一样）。
+            let t = parse_duration(v, None).map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+            let range = p.beats[&bid].pause;
+            if t < range.min || t > range.max {
+                return Err(rej(
+                    k,
+                    "invalid",
+                    format!(
+                        "停顿 {} 超出 flex 区间（{}–{}）",
+                        format_duration(t),
+                        format_duration(range.min),
+                        format_duration(range.max)
+                    ),
+                    Some("拖到区间里，或改 flex 区间"),
+                ));
+            }
+        }
         edit_field(
             files,
             k,
@@ -577,6 +596,9 @@ pub fn touched(p: &Project, ops: &[Op]) -> Option<std::collections::BTreeSet<Sec
                     section_of_beat_str(p, target)
                 }
             }
+            Op::Retext { target, .. } => {
+                beat_of_narration(p, target).and_then(|b| section_of(p, &b).cloned())
+            }
             Op::Mark { .. } => continue,
             Op::Anchor { target, .. } => OverrideId::parse(target)
                 .ok()
@@ -802,7 +824,60 @@ fn apply_one(p: &Project, files: &mut Files, op: &Op, by: &str, k: usize) -> Res
             put(files, "rules.yaml", &d);
             Ok(Risk::Medium)
         }
-        Op::Retext { .. } | Op::Brief { .. } | Op::Generate { .. } => Err(rej(
+        Op::Retext { target, text } => {
+            let nid =
+                NarrationId::parse(target).map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+            let old = p.narration.get(&nid).ok_or_else(|| {
+                rej(
+                    k,
+                    "invalid",
+                    format!("旁白 {nid} 不存在"),
+                    Some("先用 view 看现有的旁白"),
+                )
+            })?;
+            // 用到这句旁白的节拍都不能在冻结段里
+            for (bid, beat) in &p.beats {
+                if beat.voice.as_ref().is_some_and(|v| v.narration == nid) {
+                    beat_not_frozen(p, k, bid)?;
+                }
+            }
+            let new_text = text.trim();
+            if new_text.is_empty() {
+                return Err(rej(k, "invalid", "旁白改后是空的", None));
+            }
+            if new_text == old.text {
+                return Err(rej(k, "invalid", "和原来一样，没改动", None));
+            }
+            // must 词必须留着。考试的 must_kept 要求整句文本不变，这里按产品语义放宽为
+            // must 词本身还在（词的位置可以变）；丢了 must 词就拒绝。
+            let lock = p
+                .tts
+                .get(&nid)
+                .ok_or_else(|| rej(k, "invalid", format!("旁白 {nid} 没有 TTS 锁记录"), None))?;
+            let spoken_new = spoken_text(new_text);
+            for r in p.intent.must.iter().filter(|r| r.narration == nid) {
+                for w in &lock.words {
+                    if w.index >= r.first && w.index <= r.last && !spoken_new.contains(&w.text) {
+                        return Err(rej(
+                            k,
+                            "forbidden",
+                            format!("must 词「{}」不能删", w.text),
+                            Some("改写时保留 must 词，或请人在 intent.yaml 里解除 must"),
+                        ));
+                    }
+                }
+            }
+            edit_field(files, k, "narration.yaml", &[target], "text", &q(new_text))?;
+            // 锁文件不动：它只记录真实合成过的结果，变更集也不写锁文件
+            // （见 write_edited 的守卫）。新时长由编译时按旧语速估算，
+            // 报告里标为待重合成。
+            let words = split_words(&spoken_new);
+            if words.is_empty() {
+                return Err(rej(k, "invalid", "改后没有能说的词", None));
+            }
+            Ok(Risk::Low)
+        }
+        Op::Brief { .. } | Op::Generate { .. } => Err(rej(
             k,
             "unsupported",
             "这个动词需要生成管线（TTS、生成素材），这一轮还不支持",
@@ -1146,6 +1221,25 @@ mod tests {
     }
 
     #[test]
+    fn set_pause_outside_flex_is_rejected() {
+        let src = fixture();
+        // S2.b1 的 flex 是 0.2s..0.8s
+        let err = propose(&src, vec![set("S2.b1.pause", "1.5s")], "ai", "").unwrap_err();
+        assert_eq!(err.code, "invalid");
+        assert!(err.message.contains("超出 flex 区间"), "{}", err.message);
+        let err = propose(&src, vec![set("S2.b1.pause", "0.1s")], "ai", "").unwrap_err();
+        assert_eq!(err.code, "invalid");
+        assert!(err.message.contains("超出 flex 区间"), "{}", err.message);
+    }
+
+    #[test]
+    fn set_pause_at_flex_edge_is_ok() {
+        let src = fixture();
+        let prop = propose(&src, vec![set("S2.b1.pause", "0.8s")], "ai", "").unwrap();
+        assert_eq!(prop.risk, Risk::Low);
+    }
+
+    #[test]
     fn same_proposal_same_id_and_review_flow() {
         let src = fixture();
         let swap = vec![Op::Swap {
@@ -1355,18 +1449,123 @@ mod tests {
         let src = fixture();
         let out_of_flex = propose(&src, vec![set("S2.b2.pause", "5s")], "ai", "");
         assert_eq!(out_of_flex.unwrap_err().code, "invalid");
-        let retext = propose(
+        let brief = propose(
             &src,
-            vec![Op::Retext {
-                target: "n:S2.1".into(),
-                text: "x".into(),
+            vec![Op::Brief {
+                target: "S2.b2".into(),
+                brief: BTreeMap::new(),
             }],
             "ai",
             "",
         );
-        assert_eq!(retext.unwrap_err().code, "unsupported");
+        assert_eq!(brief.unwrap_err().code, "unsupported");
         let noop = propose(&src, vec![set("S2.b2.pause", "0.6s")], "ai", "");
         assert_eq!(noop.unwrap_err().code, "invalid");
+    }
+
+    #[test]
+    fn retext_changes_text_and_estimates_duration() {
+        let src = fixture();
+        let prop = propose(
+            &src,
+            vec![Op::Retext {
+                target: "n:S2.2".into(),
+                text: "数据出来了，没有一项指标达标。".into(),
+            }],
+            "human",
+            "改句子",
+        )
+        .unwrap();
+        // 只改 narration.yaml，锁文件不动（锁文件只记真实合成结果）
+        assert_eq!(prop.files, vec!["narration.yaml".to_string()]);
+        let p = load(&src).unwrap();
+        let a = apply_ops(&p, &src, &prop.ops, "human").unwrap();
+        assert_eq!(
+            a.src.get("locks/tts.lock.json"),
+            src.get("locks/tts.lock.json")
+        );
+        let narr = a.src.get("narration.yaml").unwrap();
+        assert!(narr.contains("数据出来了，没有一项指标达标。"));
+        // 旧句 3.2s / 15 字，新句 13 字 → 编译时按旧语速估算，总长变短
+        assert!(
+            prop.impact["total"][1].as_i64().unwrap() < prop.impact["total"][0].as_i64().unwrap()
+        );
+        // 总长 10.8s 减约 0.43s，仍在 9.9–12.1s 内
+        assert_eq!(prop.impact["status"], json!(["ok", "ok"]));
+        // 报告把这句标为待重合成（估算值）
+        let rep = report_of(&a.src).unwrap();
+        assert!(
+            rep["tts_resynth_needed"]
+                .as_array()
+                .is_some_and(|v| v.iter().any(|x| {
+                    x["narration"] == "n:S2.2" && x["estimated"].as_bool().unwrap_or(false)
+                })),
+            "{}",
+            rep["tts_resynth_needed"]
+        );
+    }
+
+    #[test]
+    fn retext_keeps_must_words() {
+        let src = fixture();
+        // 删了 must 词：拒绝（w1..w4 = 其实 / 这个 / 计划 / 从）
+        let dropped = propose(
+            &src,
+            vec![Op::Retext {
+                target: "n:S2.1".into(),
+                text: "这个计划一开始就失败了。".into(),
+            }],
+            "human",
+            "",
+        );
+        assert_eq!(dropped.unwrap_err().code, "forbidden");
+        // must 词都在：放行
+        let kept = propose(
+            &src,
+            vec![Op::Retext {
+                target: "n:S2.1".into(),
+                text: "其实，这个计划从一开始就注定失败了，真的。".into(),
+            }],
+            "human",
+            "",
+        )
+        .unwrap();
+        assert!(kept.files.contains(&"narration.yaml".to_string()));
+    }
+
+    #[test]
+    fn retext_rejects_empty_same_and_missing() {
+        let src = fixture();
+        let empty = propose(
+            &src,
+            vec![Op::Retext {
+                target: "n:S2.2".into(),
+                text: "  ".into(),
+            }],
+            "human",
+            "",
+        );
+        assert_eq!(empty.unwrap_err().code, "invalid");
+        let same = propose(
+            &src,
+            vec![Op::Retext {
+                target: "n:S2.2".into(),
+                text: "数据显示，三年里没有一项指标达标。".into(),
+            }],
+            "human",
+            "",
+        );
+        assert_eq!(same.unwrap_err().code, "invalid");
+        let missing = propose(
+            &src,
+            vec![Op::Retext {
+                target: "n:S9.9".into(),
+                text: "x".into(),
+            }],
+            "human",
+            "",
+        );
+        assert_eq!(missing.unwrap_err().code, "invalid");
     }
 
     #[test]
