@@ -146,6 +146,16 @@ pub fn write_edited(root: &Path, name: &str, text: &str) -> io::Result<()> {
     fs::write(path, text)
 }
 
+/// 写 `locks/tts.lock.json`：只有 TTS 重合成管线（`clip resynth`）可以调用。
+/// 变更集仍然不能写锁文件（见 `write_edited` 的守卫），重合成也不走变更集。
+pub fn write_tts_lock(root: &Path, bytes: &[u8]) -> io::Result<()> {
+    let path = root.join("locks/tts.lock.json");
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(path, bytes)
+}
+
 /// `history/` 下的文件（变更集记录、待审阅的提案）。不属于源文件，不影响编译。
 fn history_path(root: &Path, name: &str) -> io::Result<std::path::PathBuf> {
     let ok = name.starts_with("history/")

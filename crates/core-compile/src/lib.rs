@@ -481,6 +481,9 @@ struct Resolver<'a> {
     out: &'a SolveOutput,
     clips: &'a [Clip],
     music: &'a BTreeMap<MusicId, MusicPlacement>,
+    /// 冻结快照里的旁白几何：旁白 →（该句旁白在冻结快照里的起点，时长）。
+    /// 求解器不输出冻结区的节拍排布，词锚点指到冻结段时靠这张表回落。
+    frozen_voice: &'a BTreeMap<NarrationId, (Tick, Tick)>,
 }
 
 impl Resolver<'_> {
@@ -502,19 +505,31 @@ impl Resolver<'_> {
     fn resolve(&self, spec: &AnchorSpec, prefer: &str) -> Option<Tick> {
         let at = match &spec.at {
             Anchor::Word(w) => {
-                let pl = all_beats(self.out).find(|pl| {
+                if let Some(pl) = all_beats(self.out).find(|pl| {
                     self.p.beats[&pl.id]
                         .voice
                         .as_ref()
                         .is_some_and(|v| v.narration == w.narration)
-                })?;
-                let vp = pl.voice?;
-                let t0 = voice_timing(self.p, &w.narration)
-                    .words
-                    .into_iter()
-                    .find(|x| x.index == w.index)
-                    .map(|x| x.t0)?;
-                pl.start + mul_div(t0, vp.len, vp.natural)
+                }) {
+                    let vp = pl.voice?;
+                    let t0 = voice_timing(self.p, &w.narration)
+                        .words
+                        .into_iter()
+                        .find(|x| x.index == w.index)
+                        .map(|x| x.t0)?;
+                    pl.start + mul_div(t0, vp.len, vp.natural)
+                } else {
+                    // 冻结段：求解器不输出冻结区的节拍排布，词锚点改查冻结快照的 A1 片段。
+                    // 公式与活节拍同构（起点 + 词偏移 × 实际时长 / 原速时长），快照就是冻结时的求解结果。
+                    let (start, len) = self.frozen_voice.get(&w.narration)?;
+                    let vt = voice_timing(self.p, &w.narration);
+                    let t0 = vt
+                        .words
+                        .into_iter()
+                        .find(|x| x.index == w.index)
+                        .map(|x| x.t0)?;
+                    *start + mul_div(t0, *len, vt.dur)
+                }
             }
             Anchor::Event(e) => {
                 let ev = self.p.media.events.get(e)?;
@@ -864,6 +879,18 @@ fn assemble(p: &Project, out: &SolveOutput, warnings: &mut Vec<Value>) -> Assemb
         }
     }
     // 冻结段：原样放回，只按段落起点整体平移
+    // 画面槽位 → 镜头：冻结快照里不存镜头，冻结片段重建时靠这张表恢复 shot，
+    // 否则指到冻结段的镜头/事件/标记锚点在 shot_pos 里找不到片段，会误报 unanchored。
+    let shot_of_clip: BTreeMap<String, ShotId> = p
+        .beats
+        .iter()
+        .flat_map(|(bid, b)| {
+            b.visual
+                .iter()
+                .enumerate()
+                .map(move |(i, vis)| (clip_key(bid, Slot::Visual(i)), vis.shot.clone()))
+        })
+        .collect();
     for z in out.zones.iter().filter(|z| z.frozen) {
         let Some(f) = p.frozen.get(&z.id) else {
             continue;
@@ -874,7 +901,7 @@ fn assemble(p: &Project, out: &SolveOutput, warnings: &mut Vec<Value>) -> Assemb
                 origin: fc.origin.clone(),
                 track: static_track(&fc.track),
                 src: fc.src.clone(),
-                shot: None,
+                shot: shot_of_clip.get(&fc.id).cloned(),
                 src_in: fc.src_in,
                 src_len: fc.src_out - fc.src_in,
                 rec_in: z.start + fc.rec_in,
@@ -893,6 +920,27 @@ fn assemble(p: &Project, out: &SolveOutput, warnings: &mut Vec<Value>) -> Assemb
     let music = place_music(p, out, &frozen_beats, warnings);
 
     // 3. 解析锚点（补丁前的几何）
+    // 冻结段的旁白几何（旁白 → 快照里该句旁白的起点、时长）：求解器不输出
+    // 冻结区的节拍排布，词锚点指到冻结段时靠这张表解析；快照里的 A1 片段
+    // 就是冻结时的求解结果，起止即旁白的实际起止。
+    let mut frozen_voice: BTreeMap<NarrationId, (Tick, Tick)> = BTreeMap::new();
+    for z in out.zones.iter().filter(|z| z.frozen) {
+        let Some(f) = p.frozen.get(&z.id) else {
+            continue;
+        };
+        for fc in &f.clips {
+            if fc.track != "A1" {
+                continue;
+            }
+            let Some(v) = p.beats.get(&fc.origin).and_then(|b| b.voice.as_ref()) else {
+                continue;
+            };
+            frozen_voice.insert(
+                v.narration.clone(),
+                (z.start + fc.rec_in, fc.rec_out - fc.rec_in),
+            );
+        }
+    }
     type Resolved = (OverrideId, Option<Tick>, Vec<Option<Tick>>);
     let resolved: Vec<Resolved> = {
         let r = Resolver {
@@ -900,6 +948,7 @@ fn assemble(p: &Project, out: &SolveOutput, warnings: &mut Vec<Value>) -> Assemb
             out,
             clips: &clips,
             music: &music,
+            frozen_voice: &frozen_voice,
         };
         p.overrides
             .iter()
@@ -1783,7 +1832,7 @@ fn patch_status_text(v: &Value, tk: &dyn Fn(&Value) -> String) -> String {
         "applied" => format!("已应用于 {}", tk(&v["applied_at"])),
         "unanchored" => "锚点找不到，没有应用".to_string(),
         "out_of_range" => "剪切点不在片段内，没有应用".to_string(),
-        "frozen" => "目标在冻结段里，没有应用".to_string(),
+        "frozen" => "目标已冻结，效果在冻结快照里，解冻后恢复".to_string(),
         other => other.to_string(),
     };
     match v["resolved_by"].as_str() {
@@ -2178,6 +2227,121 @@ mod tests {
         let after = compile(&SourceSet::read_dir(&dir).unwrap()).unwrap();
         let timeline_after: Value = serde_json::from_slice(&after.files[TIMELINE]).unwrap();
         assert_eq!(timeline_after["tracks"]["A2"], music_before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fixture_copy(tag: &str) -> std::path::PathBuf {
+        let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../golden/fixtures/min_explainer");
+        let dir = std::env::temp_dir().join(format!("clip-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        copy_fixture_dir(&from, &dir);
+        dir
+    }
+
+    fn freeze_s2(dir: &std::path::Path) {
+        let src = SourceSet::read_dir(dir).unwrap();
+        let (name, bytes) = freeze(&src, "S2").unwrap();
+        let path = dir.join(&name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+    }
+
+    fn report_of(build: &BuildOutput) -> Value {
+        serde_json::from_slice(&build.files[REPORT]).unwrap()
+    }
+
+    fn patch_status<'a>(r: &'a Value, id: &str) -> &'a str {
+        r["patches"][id]["status"].as_str().unwrap_or("?")
+    }
+
+    fn has_unanchored(r: &Value) -> bool {
+        r["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["code"] == "unanchored")
+    }
+
+    #[test]
+    fn frozen_patches_are_not_unanchored() {
+        // 冻结 S2 后，挂在它上面的三条补丁（词锚点 ov1、拍子锚点 ov2、镜头偏移 ov3）
+        // 不再误报 unanchored：锚点在冻结几何里能解析，状态应为 frozen，效果在快照里。
+        let dir = fixture_copy("frozen-patches");
+        let before = report_of(&compile(&SourceSet::read_dir(&dir).unwrap()).unwrap());
+        assert!(
+            !has_unanchored(&before),
+            "冻结前就不应有 unanchored：{}",
+            before["conflicts"]
+        );
+        for id in ["ov1", "ov2", "ov3"] {
+            assert_eq!(patch_status(&before, id), "applied", "{id} 冻结前应已应用");
+        }
+
+        freeze_s2(&dir);
+        let after = report_of(&compile(&SourceSet::read_dir(&dir).unwrap()).unwrap());
+        assert!(
+            !has_unanchored(&after),
+            "冻结后三条补丁不应报 unanchored：{}",
+            after["conflicts"]
+        );
+        for id in ["ov1", "ov2", "ov3"] {
+            assert_eq!(patch_status(&after, id), "frozen", "{id} 冻结后应为 frozen");
+            // 锚点是真解析出来的，不是靠状态硬编码：at 必须有值。
+            assert!(
+                after["patches"][id]["at"].is_i64(),
+                "{id} 冻结后 at 应已解析：{}",
+                after["patches"][id]
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unfreeze_restores_patches() {
+        // 解冻（删 frozen/S2.json）后，三条补丁恢复正常解析与应用，不留残留状态。
+        let dir = fixture_copy("frozen-unfreeze");
+        freeze_s2(&dir);
+        let frozen = report_of(&compile(&SourceSet::read_dir(&dir).unwrap()).unwrap());
+        assert_eq!(patch_status(&frozen, "ov1"), "frozen");
+
+        std::fs::remove_file(dir.join("frozen/S2.json")).unwrap();
+        let after = report_of(&compile(&SourceSet::read_dir(&dir).unwrap()).unwrap());
+        assert!(
+            !has_unanchored(&after),
+            "解冻后不应有 unanchored：{}",
+            after["conflicts"]
+        );
+        for id in ["ov1", "ov2", "ov3"] {
+            assert_eq!(
+                patch_status(&after, id),
+                "applied",
+                "{id} 解冻后应恢复 applied"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truly_unanchored_patch_still_reported() {
+        // 锚点确实找不到且目标没冻结时，仍报 unanchored（G-10 的同款语义，修法不是掩盖）。
+        // 加载层会校验锚点本身在索引里存在，所以用 G-10 的办法造真找不到：
+        // 把 S2 两节拍的音乐去掉，拍子锚点 bar:M1.2.b3 就没有可落的音乐排布。
+        let dir = fixture_copy("frozen-true-unanchored");
+        let path = dir.join("content.yaml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let text = text.replace("    music: {cue: M1, fit: bars}\n", "");
+        std::fs::write(&path, text).unwrap();
+        let r = report_of(&compile(&SourceSet::read_dir(&dir).unwrap()).unwrap());
+        let found = r["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["code"] == "unanchored" && c["override"] == "ov2");
+        assert!(found, "音乐去掉后 ov2 应报 unanchored：{}", r["conflicts"]);
+        assert_eq!(patch_status(&r, "ov2"), "unanchored");
+        assert_eq!(patch_status(&r, "ov1"), "applied");
+        assert_eq!(patch_status(&r, "ov3"), "applied");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

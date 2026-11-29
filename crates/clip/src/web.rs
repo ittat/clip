@@ -1,11 +1,11 @@
-//! 脚本视图 + 简化时间线（阶段 2 M1/M2）：Web 服务，挂 localhost。
+//! 脚本视图 + 简化时间线（阶段 2 M1/M2）+ 大纲视图（阶段 3 M1）：Web 服务，挂 localhost。
 //!
 //! 只有标准库：`TcpListener` + 每连接一个线程；请求用一把锁串行化，
 //! 避免两个改动同时写工程。改动全部走变更集（`change::store_propose` /
 //! `store_commit`，作者 `human`），和 CLI / MCP 同一套逻辑。
 //!
 //! 路由：
-//! - `GET /`：脚本视图 + 时间线页面
+//! - `GET /`：大纲 + 脚本视图 + 时间线页面
 //! - `GET /api/project`：段落、节拍、旁白、时长、状态、冲突、时间线轨道、补丁
 //! - `POST /api/retext`：`{"id": "n:S2.2", "text": "新句子"}` 改旁白文本
 //! - `POST /api/remove`：`{"id": "n:S2.2"}` 删句子（删掉用它的节拍；含 must 词的不能删）
@@ -14,12 +14,23 @@
 //! - `POST /api/set-budget`：`{"section": "S2", "value_cs": 900}` 声明段落预算；
 //!   `value_cs` 为 `null` 时清除声明、恢复推导值
 //! - `POST /api/anchor`：`{"patch": "ov2", "at": "n:S2.1.w5", "offset": "+2f"}` 改补丁主锚点
+//! - `POST /api/move`：`{"section": "S2", "after": "S1"}` 把段落移到 S1 后面；
+//!   `after` 为 `null` 或缺失时移到最前（改 `structure.yaml` 的 `sequence`）
+//! - `POST /api/media`：`{"q": "主持人"}` 按镜头 ID 与 desc 字段子串检索镜头
+//!   （`q` 为空或缺失时列出全部；没有语义向量，不做语义匹配）
+//! - `POST /api/candidates`：`{"slot": "S2.b1.visual[1]"}` 列可替换候选（top 5，
+//!   复用 core-collab 的 `query`：长度 → 角色 → 重复 → 描述相同项数 → ID）
+//! - `POST /api/swap`：`{"target": "S2.b2.visual[0]", "shot": "shot:B.2"}` 换镜头
+//!   （走 `Op::Swap` 变更集；冻结段、不存在的镜头都会被拒）
 //! - `POST /api/freeze` / `POST /api/unfreeze`：`{"section": "S2"}` 冻结 / 解冻段落
+//! - `POST /api/resynth`：`{"id": "n:S2.2"}` 只重合成这句，`id` 缺失时全部重合成
+//!   （调 MiMo 真合成、写锁文件、去“估算”标签；不走变更集，和 CLI `clip resynth` 一样）
 //! - `GET /api/export`：下载通用 OTIO（`.otio`，附件 `export.otio`）
 //!   （直接写 `frozen/<段落>.json`，和 CLI `clip freeze` 一样，不走变更集）
 //!
 //! 时长一律用整数厘秒（`cs`），不出现浮点数。旁白时长取自 TTS 锁文件，
-//! 是估算值（未重合成），界面上标出来。
+//! 是估算值（未重合成），界面上标出来；`words_estimated` 表示词时间是估算
+//! （总长是真实合成的，只有词边界是按字数等比估算）。
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -27,9 +38,10 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
+use core_collab::read::{media_list, query};
 use core_collab::Reject;
 use core_compile::{compile, freeze, REPORT, TIMELINE};
-use core_model::{format_duration, Anchor, Tick, FLICKS_PER_SECOND};
+use core_model::{format_duration, Anchor, Fit, Role, Tick, FLICKS_PER_SECOND};
 use core_store::{load, remove_source, write_source};
 use serde_json::{json, Value};
 
@@ -116,19 +128,40 @@ fn project_json(dir: &Path) -> Result<Value, Reject> {
                     "dur_cs": cs(rb["voice"]["len"].as_i64().unwrap_or(0)),
                     "natural_cs": cs(rb["voice"]["natural"].as_i64().unwrap_or(0)),
                     "estimated": estimated.contains(v.narration.as_str()),
+                    // 词时间是否估算：直接读锁文件条目，不走报告
+                    "words_estimated": p
+                        .tts
+                        .get(&v.narration)
+                        .map(|t| t.words_estimated)
+                        .unwrap_or(false),
                 })
             });
-            let visuals: Vec<Value> = rb["visuals"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|v| {
+            // 画面槽位：报告里的时长 + 模型里的当前镜头、角色、fit。
+            let visuals: Vec<Value> = beat
+                .visual
+                .iter()
+                .enumerate()
+                .map(|(i, vis)| {
+                    let rv = rb["visuals"].get(i);
+                    let num = |k: &str| rv.and_then(|v| v[k].as_i64()).unwrap_or(0);
+                    let txt = |k: &str| rv.and_then(|v| v[k].as_str()).unwrap_or("");
                     json!({
-                        "index": v["index"].as_u64().unwrap_or(0),
-                        "fill": v["fill"].as_str().unwrap_or(""),
-                        "rec_cs": cs(v["rec_len"].as_i64().unwrap_or(0)),
-                        "src_cs": cs(v["src_len"].as_i64().unwrap_or(0)),
-                        "offset_cs": cs(v["offset"].as_i64().unwrap_or(0)),
+                        "index": i,
+                        "shot": vis.shot.as_str(),
+                        "role": match vis.role {
+                            Role::ARoll => "a-roll",
+                            Role::BRoll => "b-roll",
+                        },
+                        "fit": match vis.fit {
+                            Fit::Rigid => "rigid",
+                            Fit::Fill => "fill",
+                            Fit::Bars => "bars",
+                            Fit::Fixed => "fixed",
+                        },
+                        "fill": txt("fill"),
+                        "rec_cs": cs(num("rec_len")),
+                        "src_cs": cs(num("src_len")),
+                        "offset_cs": cs(num("offset")),
                     })
                 })
                 .collect();
@@ -151,6 +184,7 @@ fn project_json(dir: &Path) -> Result<Value, Reject> {
         sections.push(json!({
             "id": sid.as_str(),
             "role": sec.role,
+            "mood": sec.mood,
             "dur_cs": cs(rs["dur"].as_i64().unwrap_or(0)),
             "natural_cs": cs(rs["natural"].as_i64().unwrap_or(0)),
             "min_cs": cs(rs["min"].as_i64().unwrap_or(0)),
@@ -279,6 +313,16 @@ fn body_id(body: &[u8], field: &str) -> Result<String, Reject> {
         .ok_or_else(|| rj("invalid", format!("缺少字段 `{field}`"), None))
 }
 
+/// 给候选/镜头列表里的每项补一个 `dur_cs`（厘秒）：前端只用 cs，不出现 flicks。
+fn add_dur_cs(v: &mut Value, key: &str) {
+    if let Some(items) = v.get_mut(key).and_then(|x| x.as_array_mut()) {
+        for it in items {
+            let dur = it["dur"].as_i64().unwrap_or(0);
+            it["dur_cs"] = json!(cs(dur));
+        }
+    }
+}
+
 /// 改一句旁白或删一个句子：走变更集，作者是人，直接生效。返回新状态 + 影响摘要。
 fn edit(dir: &Path, op: core_collab::Op, intent: &str) -> (u16, Value) {
     let run = || -> Result<Value, Reject> {
@@ -349,6 +393,50 @@ fn freeze_route(dir: &Path, body: &[u8], do_freeze: bool) -> (u16, String, &'sta
 }
 
 /// 纯函数：方法 + 路径 + 请求体 →（状态码，响应体，Content-Type）。便于单元测试。
+/// `POST /api/resynth`：`{"id": "n:S2.2"}` 只重合成这句，`id` 缺失或为空时全部重合成。
+/// 不走变更集（锁文件不进变更集，和 CLI `clip resynth` 同一条管线）。
+fn resynth_route(dir: &Path, body: &[u8]) -> (u16, String, &'static str) {
+    let id = match body_opt_str(body, "id") {
+        Ok(v) => v.filter(|s| !s.is_empty()),
+        Err(r) => return (400, err_json(&r).to_string(), JSON),
+    };
+    let provider = match crate::resynth::MimoProvider::from_env() {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                500,
+                err_json(&io_err(format!("找不到 MiMo 密钥：{e}"))).to_string(),
+                JSON,
+            );
+        }
+    };
+    let asr = crate::resynth::WhisperAsr::resolve();
+    match crate::resynth::run(dir, id.as_deref(), &provider, &asr) {
+        Ok(outcomes) => {
+            // 重新编译回显总长与状态（project_json 重新读锁文件，估算标签已消）
+            match project_json(dir) {
+                Ok(project) => (
+                    200,
+                    json!({
+                        "status": "ok",
+                        "outcomes": outcomes.iter().map(|o| o.to_json()).collect::<Vec<_>>(),
+                        "total_cs": project["total_cs"],
+                        "solve_status": project["status"],
+                        "project": project,
+                    })
+                    .to_string(),
+                    JSON,
+                ),
+                Err(r) => (500, err_json(&r).to_string(), JSON),
+            }
+        }
+        Err(e) => {
+            let code = if e.starts_with("旁白 ") { 400 } else { 500 };
+            (code, err_json(&io_err(e)).to_string(), JSON)
+        }
+    }
+}
+
 /// `GET /api/export`：按当前编译结果生成 `.otio` 字节流（附件下载用）。
 fn export_route(dir: &Path) -> (u16, Vec<u8>) {
     let src = match read_src_r(dir) {
@@ -471,6 +559,57 @@ fn handle(dir: &Path, method: &str, path: &str, body: &[u8]) -> (u16, String, &'
         }
         ("POST", "/api/freeze") => freeze_route(dir, body, true),
         ("POST", "/api/unfreeze") => freeze_route(dir, body, false),
+        ("POST", "/api/move") => {
+            let op = match (body_id(body, "section"), body_opt_str(body, "after")) {
+                (Ok(sec), Ok(after)) => core_collab::Op::Move { target: sec, after },
+                (Err(r), _) | (_, Err(r)) => return (400, err_json(&r).to_string(), JSON),
+            };
+            let (code, v) = edit(dir, op, "网页大纲拖段落");
+            (code, v.to_string(), JSON)
+        }
+        ("POST", "/api/media") => {
+            let q = match body_opt_str(body, "q") {
+                Ok(q) => q.unwrap_or_default(),
+                Err(r) => return (400, err_json(&r).to_string(), JSON),
+            };
+            let src = match read_src_r(dir) {
+                Ok(s) => s,
+                Err(r) => return (500, err_json(&r).to_string(), JSON),
+            };
+            match media_list(&src, &q) {
+                Ok(mut v) => {
+                    add_dur_cs(&mut v, "shots");
+                    (200, v.to_string(), JSON)
+                }
+                Err(r) => (500, err_json(&r).to_string(), JSON),
+            }
+        }
+        ("POST", "/api/candidates") => {
+            let slot = match body_id(body, "slot") {
+                Ok(s) => s,
+                Err(r) => return (400, err_json(&r).to_string(), JSON),
+            };
+            let src = match read_src_r(dir) {
+                Ok(s) => s,
+                Err(r) => return (500, err_json(&r).to_string(), JSON),
+            };
+            match query(&src, &slot, 5) {
+                Ok(mut v) => {
+                    add_dur_cs(&mut v, "candidates");
+                    (200, v.to_string(), JSON)
+                }
+                Err(r) => (400, err_json(&r).to_string(), JSON),
+            }
+        }
+        ("POST", "/api/swap") => {
+            let op = match (body_id(body, "target"), body_id(body, "shot")) {
+                (Ok(target), Ok(shot)) => core_collab::Op::Swap { target, shot },
+                (Err(r), _) | (_, Err(r)) => return (400, err_json(&r).to_string(), JSON),
+            };
+            let (code, v) = edit(dir, op, "网页素材库换镜头");
+            (code, v.to_string(), JSON)
+        }
+        ("POST", "/api/resynth") => resynth_route(dir, body),
         _ => (
             404,
             json!({"status": "not_found", "message": format!("没有 {method} {path}")}).to_string(),
@@ -811,6 +950,268 @@ mod tests {
     }
 
     #[test]
+    fn move_section_via_api_to_front() {
+        let dir = copy_fixture("movefront");
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/move",
+            "{\"section\":\"S2\",\"after\":null}".as_bytes(),
+        );
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "applied");
+        // 重排不改总长，只改顺序
+        assert_eq!(v["total_before_cs"], 1080);
+        assert_eq!(v["total_after_cs"], 1080);
+        assert_eq!(v["project"]["sections"][0]["id"], "S2");
+        assert_eq!(v["project"]["sections"][1]["id"], "S1");
+        let structure = fs::read_to_string(dir.join("structure.yaml")).unwrap();
+        assert!(structure.contains("sequence: [S2, S1]"), "{structure}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_section_via_api_after() {
+        let dir = copy_fixture("moveafter");
+        // 先把 S2 移到最前，再把它移回 S1 后面：两步都走 after 的语义
+        let (code, _, _) = handle(
+            &dir,
+            "POST",
+            "/api/move",
+            "{\"section\":\"S2\",\"after\":null}".as_bytes(),
+        );
+        assert_eq!(code, 200);
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/move",
+            "{\"section\":\"S2\",\"after\":\"S1\"}".as_bytes(),
+        );
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "applied");
+        assert_eq!(v["project"]["sections"][0]["id"], "S1");
+        assert_eq!(v["project"]["sections"][1]["id"], "S2");
+        let structure = fs::read_to_string(dir.join("structure.yaml")).unwrap();
+        assert!(structure.contains("sequence: [S1, S2]"), "{structure}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_unknown_section_rejected() {
+        let dir = copy_fixture("movebad");
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/move",
+            "{\"section\":\"S9\",\"after\":null}".as_bytes(),
+        );
+        assert_eq!(code, 400);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["code"], "invalid");
+        assert!(v["message"].as_str().unwrap().contains("不存在"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_self_after_rejected() {
+        let dir = copy_fixture("moveself");
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/move",
+            "{\"section\":\"S2\",\"after\":\"S2\"}".as_bytes(),
+        );
+        assert_eq!(code, 400);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["code"], "invalid");
+        assert!(v["message"].as_str().unwrap().contains("不能移到自己后面"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_frozen_section_rejected() {
+        let dir = copy_fixture("movefrozen");
+        let (code, _, _) = handle(
+            &dir,
+            "POST",
+            "/api/freeze",
+            "{\"section\":\"S2\"}".as_bytes(),
+        );
+        assert_eq!(code, 200);
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/move",
+            "{\"section\":\"S2\",\"after\":null}".as_bytes(),
+        );
+        assert_eq!(code, 400);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["code"], "forbidden");
+        assert!(v["message"].as_str().unwrap().contains("已冻结"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_search_via_api() {
+        let dir = copy_fixture("media");
+        // 空查询列出全部 4 个镜头
+        let (code, body, _) = handle(&dir, "POST", "/api/media", b"{}");
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["shots"].as_array().unwrap().len(), 4);
+        assert_eq!(v["shots"][0]["shot"], "shot:A.1");
+        assert_eq!(v["shots"][0]["dur_cs"], 2000);
+        // 按 desc 值搜：主持人只在 A.1、A.2
+        let (code, body, _) = handle(&dir, "POST", "/api/media", "{\"q\":\"主持人\"}".as_bytes());
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let ids: Vec<&str> = v["shots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x["shot"].as_str())
+            .collect();
+        assert_eq!(ids, ["shot:A.1", "shot:A.2"]);
+        // 按镜头 ID 搜
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/media",
+            "{\"q\":\"shot:B.3\"}".as_bytes(),
+        );
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["shots"].as_array().unwrap().len(), 1);
+        assert_eq!(v["shots"][0]["used_by"], json!(["S2.b2.visual[0]"]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn candidates_via_api() {
+        let dir = copy_fixture("cands");
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/candidates",
+            "{\"slot\":\"S2.b1.visual[1]\"}".as_bytes(),
+        );
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["current"], "shot:B.2");
+        let c = v["candidates"].as_array().unwrap();
+        assert_eq!(c.len(), 3);
+        let order: Vec<&str> = c.iter().filter_map(|x| x["shot"].as_str()).collect();
+        assert_eq!(order, ["shot:B.3", "shot:A.1", "shot:A.2"]);
+        assert_eq!(c[0]["fit"], "够长");
+        assert_eq!(c[0]["dur_cs"], 600);
+        assert_eq!(c[0]["op"]["target"], "S2.b1.visual[1]");
+        // 不存在的槽位被拒
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/candidates",
+            "{\"slot\":\"S2.b1.visual[9]\"}".as_bytes(),
+        );
+        assert_eq!(code, 400);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["code"], "invalid");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_visuals_include_shot() {
+        let dir = copy_fixture("visShot");
+        let (code, body, _) = handle(&dir, "GET", "/api/project", b"");
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let vis = &v["sections"][1]["beats"][1]["visuals"][0];
+        assert_eq!(vis["shot"], "shot:B.3");
+        assert_eq!(vis["role"], "b-roll");
+        assert_eq!(vis["fit"], "fill");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swap_via_api_updates_content() {
+        let dir = copy_fixture("swap");
+        // S2.b1.visual[1] 从 B.2 换成 B.3（B.3 够长，状态保持 ok）
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/swap",
+            "{\"target\":\"S2.b1.visual[1]\",\"shot\":\"shot:B.3\"}".as_bytes(),
+        );
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "applied");
+        assert!(!v["changeset"].as_str().unwrap().is_empty());
+        assert_eq!(
+            v["project"]["sections"][1]["beats"][0]["visuals"][1]["shot"],
+            "shot:B.3"
+        );
+        let content = fs::read_to_string(dir.join("content.yaml")).unwrap();
+        assert!(
+            content.contains("shot:B.3"),
+            "content.yaml 应写进新镜头：{content}"
+        );
+        // 再换回来，恢复原状
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/swap",
+            "{\"target\":\"S2.b1.visual[1]\",\"shot\":\"shot:B.2\"}".as_bytes(),
+        );
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["project"]["sections"][1]["beats"][0]["visuals"][1]["shot"],
+            "shot:B.2"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swap_unknown_shot_rejected() {
+        let dir = copy_fixture("swapbad");
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/swap",
+            "{\"target\":\"S2.b2.visual[0]\",\"shot\":\"shot:Z.9\"}".as_bytes(),
+        );
+        assert_eq!(code, 400);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["code"], "invalid");
+        assert!(v["message"].as_str().unwrap().contains("不在素材索引中"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swap_frozen_beat_rejected() {
+        let dir = copy_fixture("swapfrozen");
+        let (code, _, _) = handle(
+            &dir,
+            "POST",
+            "/api/freeze",
+            "{\"section\":\"S2\"}".as_bytes(),
+        );
+        assert_eq!(code, 200);
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/swap",
+            "{\"target\":\"S2.b2.visual[0]\",\"shot\":\"shot:B.2\"}".as_bytes(),
+        );
+        assert_eq!(code, 400);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["code"], "forbidden");
+        assert!(v["message"].as_str().unwrap().contains("已冻结"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn export_returns_otio_timeline() {
         let dir = copy_fixture("export");
         let (code, bytes) = export_route(&dir);
@@ -924,6 +1325,65 @@ mod tests {
         assert_eq!(code, 200);
         assert!(ctype.starts_with("text/html"));
         assert!(body.contains("脚本视图"));
+        assert!(body.contains("大纲"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_json_carries_mood_and_words_estimated() {
+        let dir = copy_fixture("mood");
+        let (code, body, _) = handle(&dir, "GET", "/api/project", b"");
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["sections"][0]["mood"], "平静");
+        assert_eq!(v["sections"][1]["mood"], "上扬");
+        // 夹具锁文件是 stub 时代的：词时间都是估算标记的缺省值 false
+        let n = &v["sections"][0]["beats"][0]["narration"];
+        assert_eq!(n["words_estimated"], false);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resynth_stub_pack_fails_without_api_call() {
+        let dir = copy_fixture("resynth-stub");
+        fs::write(dir.join("voices.yaml"), "narrator: {provider: stub}\n").unwrap();
+        let lock_before = fs::read_to_string(dir.join("locks/tts.lock.json")).unwrap();
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/resynth",
+            "{\"id\":\"n:S2.2\"}".as_bytes(),
+        );
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["outcomes"][0]["status"], "failed");
+        assert!(
+            v["outcomes"][0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("替身"),
+            "{body}"
+        );
+        // 失败不写锁文件
+        assert_eq!(
+            fs::read_to_string(dir.join("locks/tts.lock.json")).unwrap(),
+            lock_before
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resynth_unknown_sentence_rejected() {
+        let dir = copy_fixture("resynth-bad");
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/resynth",
+            "{\"id\":\"n:S9.9\"}".as_bytes(),
+        );
+        assert_eq!(code, 400, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert!(v["message"].as_str().unwrap().contains("不存在"), "{body}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

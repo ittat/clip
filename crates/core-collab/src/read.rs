@@ -513,6 +513,60 @@ pub fn onboard(src: &SourceSet, pending_reviews: usize) -> Result<String, Reject
 
 /// 给一个画面槽位列候选镜头。排序（确定）：长度够不够 → 角色是否一致（同是 a-roll /
 /// b-roll 用过的镜头）→ 是否和别处重复用素材 → 描述和当前镜头有几项相同（越多越前）→ ID。
+/// 素材索引里一个镜头的 desc（景别/主体/动作/环境等字段对）。
+fn shot_desc(index: &serde_yaml_ng::Value, id: &ShotId) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    if let Some(map) = index["shots"][id.as_str()]["desc"].as_mapping() {
+        for (k, v) in map {
+            if let (Some(k), Some(v)) = (k.as_str(), v.as_str()) {
+                m.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+    m
+}
+
+/// 列出素材库里的全部镜头，附 desc 与“被谁用着”。`q` 非空时按镜头 ID、desc
+/// 字段名/值做子串检索（不区分大小写）。没有语义向量，不做语义匹配。
+/// 纯读，不走变更集。
+pub fn media_list(src: &SourceSet, q: &str) -> Result<Value, Reject> {
+    let p = load_ok(src)?;
+    let index = yaml(src, "media/index.yaml");
+    // 镜头被哪些画面槽位用着（“S2.b1.visual[1]”）。
+    let mut used_by: BTreeMap<&ShotId, Vec<String>> = BTreeMap::new();
+    for (b, bt) in &p.beats {
+        for (i, v) in bt.visual.iter().enumerate() {
+            used_by
+                .entry(&v.shot)
+                .or_default()
+                .push(format!("{b}.visual[{i}]"));
+        }
+    }
+    let needle = q.trim().to_lowercase();
+    let mut shots = Vec::new();
+    for (sid, shot) in &p.media.shots {
+        let d = shot_desc(&index, sid);
+        if !needle.is_empty() {
+            let hay = std::iter::once(sid.as_str().to_string())
+                .chain(d.iter().flat_map(|(k, v)| [k.clone(), v.clone()]))
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            if !hay.contains(&needle) {
+                continue;
+            }
+        }
+        shots.push(json!({
+            "shot": sid.as_str(),
+            "src": shot.src,
+            "dur": shot.duration().0,
+            "desc": d,
+            "used_by": used_by.get(sid).cloned().unwrap_or_default(),
+        }));
+    }
+    Ok(json!({"shots": shots}))
+}
+
 pub fn query(src: &SourceSet, slot: &str, n: usize) -> Result<Value, Reject> {
     let p = load_ok(src)?;
     let r = report_of(src)?;
@@ -533,17 +587,7 @@ pub fn query(src: &SourceSet, slot: &str, n: usize) -> Result<Value, Reject> {
         })?;
     let need = num(&r["beats"][beat]["visuals"][idx]["rec_len"]);
     let index = yaml(src, "media/index.yaml");
-    let desc = |id: &ShotId| -> BTreeMap<String, String> {
-        let mut m = BTreeMap::new();
-        if let Some(map) = index["shots"][id.as_str()]["desc"].as_mapping() {
-            for (k, v) in map {
-                if let (Some(k), Some(v)) = (k.as_str(), v.as_str()) {
-                    m.insert(k.to_string(), v.to_string());
-                }
-            }
-        }
-        m
-    };
+    let desc = |id: &ShotId| shot_desc(&index, id);
     let cur_desc = desc(&cur.shot);
     let mut uses: Vec<(&ShotId, &BeatId)> = Vec::new();
     // 镜头在工程里被当作什么角色用过（没用过的不算不一致）
@@ -1002,5 +1046,35 @@ mod tests {
             query(&src, "S2.b1.visual[9]", 5).unwrap_err().code,
             "invalid"
         );
+    }
+
+    #[test]
+    fn media_list_searches_by_id_and_desc() {
+        let src = test_fixture();
+        let all = media_list(&src, "").unwrap();
+        let shots = all["shots"].as_array().unwrap();
+        assert_eq!(shots.len(), 4);
+        assert_eq!(shots[0]["shot"], "shot:A.1");
+        assert_eq!(shots[0]["desc"]["主体"], "主持人");
+        assert_eq!(shots[0]["used_by"], json!(["S1.b1.visual[0]"]));
+        // 按 desc 值搜：主持人只在 A.1、A.2
+        let host = media_list(&src, "主持人").unwrap();
+        let ids: Vec<&str> = host["shots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x["shot"].as_str())
+            .collect();
+        assert_eq!(ids, ["shot:A.1", "shot:A.2"]);
+        // 按镜头 ID 搜
+        let one = media_list(&src, "shot:B.3").unwrap();
+        assert_eq!(one["shots"].as_array().unwrap().len(), 1);
+        assert_eq!(one["shots"][0]["desc"]["景别"], "近");
+        assert_eq!(one["shots"][0]["used_by"], json!(["S2.b2.visual[0]"]));
+        // 按 desc 值搜单个：报表只在 B.3
+        let report = media_list(&src, "报表").unwrap();
+        assert_eq!(report["shots"][0]["shot"], "shot:B.3");
+        // 搜不到返回空列表，不是报错
+        assert_eq!(media_list(&src, "不存在的词").unwrap()["shots"], json!([]));
     }
 }

@@ -4,7 +4,7 @@
 //!
 //! 命令：compile · validate · explain · diff · determinism · golden run/bless ·
 //! freeze · unfreeze · lock accept/check · propose · commit · review · history ·
-//! onboard · view · query · inspect · queue · answer · mcp · exam · web
+//! onboard · view · query · inspect · queue · answer · mcp · exam · web · resynth
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -20,6 +20,7 @@ mod diff;
 mod exam;
 mod golden;
 mod mcp;
+mod resynth;
 mod tools;
 mod web;
 
@@ -167,6 +168,15 @@ enum Cmd {
         /// 输出路径，默认 <工程>/build/export.otio
         #[arg(long)]
         out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 真实重合成 TTS（阶段 3 M3）：调 MiMo 合成旁白、写锁文件、去“估算”标签。
+    /// 不带句子 ID 则合成全部旁白（缓存命中的复用，不重复调 API）
+    Resynth {
+        dir: PathBuf,
+        /// 只合成这句旁白，例如 n:S2.2
+        sentence: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -358,6 +368,11 @@ fn main() -> ExitCode {
         Cmd::Mcp { dir } => mcp::run(&dir),
         Cmd::Web { dir, port } => web::run(&dir, port),
         Cmd::Export { dir, out, json } => export_cmd(&dir, out.as_deref(), json),
+        Cmd::Resynth {
+            dir,
+            sentence,
+            json,
+        } => resynth_cmd(&dir, sentence.as_deref(), json),
         Cmd::Answer {
             dir,
             item,
@@ -730,6 +745,91 @@ fn export_cmd(dir: &Path, out: Option<&Path>, json: bool) -> ExitCode {
             eprintln!("{e}");
             ExitCode::from(EXIT_INTERNAL)
         }
+    }
+}
+
+fn resynth_cmd(dir: &Path, sentence: Option<&str>, json_out: bool) -> ExitCode {
+    let provider = match resynth::MimoProvider::from_env() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(EXIT_INTERNAL);
+        }
+    };
+    let asr = resynth::WhisperAsr::resolve();
+    let outcomes = match resynth::run(dir, sentence, &provider, &asr) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("{e}");
+            // 工程读不进来是格式错误，其他是内部错误（与 compile_cmd 同一套映射）
+            return if e.starts_with("工程无效") || e.starts_with("voices.yaml 解析失败") {
+                ExitCode::from(EXIT_FORMAT)
+            } else {
+                ExitCode::from(EXIT_INTERNAL)
+            };
+        }
+    };
+    let failed = outcomes
+        .iter()
+        .filter(|o| o.status == resynth::OutcomeStatus::Failed)
+        .count();
+    // 重新求解，回显真实总长与状态（写回 build/，和 compile 一致）
+    let src = match SourceSet::read_dir(dir) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("读取工程失败：{e}");
+            return ExitCode::from(EXIT_INTERNAL);
+        }
+    };
+    let (total_cs, status) = match compile(&src) {
+        Ok(out) => {
+            let total: serde_json::Value = out
+                .files
+                .get(core_compile::REPORT)
+                .and_then(|b| serde_json::from_slice(b).ok())
+                .unwrap_or(serde_json::Value::Null);
+            let secs = total["total"].as_i64().unwrap_or(0);
+            let status = match out.status {
+                Status::Ok => "ok",
+                Status::Conflict => "conflict",
+            };
+            let total_cs =
+                (secs * 100 + core_model::FLICKS_PER_SECOND / 2) / core_model::FLICKS_PER_SECOND;
+            if let Err(e) = write_build(dir, &out.files) {
+                eprintln!("写入 build/ 失败：{e}");
+                return ExitCode::from(EXIT_INTERNAL);
+            }
+            (total_cs, status)
+        }
+        Err(e) => {
+            eprintln!("重合成后重新求解失败：{e}");
+            return ExitCode::from(EXIT_INTERNAL);
+        }
+    };
+    if json_out {
+        println!(
+            "{}",
+            json!({
+                "status": if failed == 0 { "ok" } else { "partial" },
+                "outcomes": outcomes.iter().map(|o| o.to_json()).collect::<Vec<_>>(),
+                "total_cs": total_cs,
+                "solve_status": status,
+            })
+        );
+    } else {
+        for o in &outcomes {
+            println!("{} · {}", o.id, o.detail);
+        }
+        println!(
+            "重新求解：总长 {}.{:02}s · 状态 {status}",
+            total_cs / 100,
+            total_cs % 100
+        );
+    }
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(EXIT_INTERNAL)
     }
 }
 

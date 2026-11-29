@@ -145,6 +145,9 @@ mod raw {
         #[serde(default)]
         pub budget: Option<String>,
         pub beats: Vec<String>,
+        /// 情绪标注（设计 §3.4），如 上扬/平静；缺省 = 未标注
+        #[serde(default)]
+        pub mood: Option<String>,
     }
 
     #[derive(Deserialize)]
@@ -276,6 +279,12 @@ mod raw {
         pub dur: i64,
         pub hash: String,
         pub words: Vec<Word>,
+        /// 词时间是否估算（无 whisper 对齐时按真实总长等比估算）；缺省 = 否
+        #[serde(default)]
+        pub words_estimated: bool,
+        /// 反向检查（ASR 回读）相似度，千分比（900 = 0.9）；缺省 = 未检查
+        #[serde(default)]
+        pub asr_permille: Option<i64>,
     }
 
     #[derive(Deserialize)]
@@ -605,6 +614,7 @@ fn build_tts(
                     audio: e.audio,
                     dur: Tick(e.dur),
                     words,
+                    words_estimated: e.words_estimated,
                 },
             );
         }
@@ -876,6 +886,7 @@ fn build_structure(
                 role: s.role,
                 budget,
                 beats,
+                mood: s.mood,
             },
         );
     }
