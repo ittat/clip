@@ -83,6 +83,52 @@
   .patch-row input.at { width: 220px; }
   .patch-row input.off { width: 80px; }
   .patch-row .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  /* 大纲（阶段 3 M1） */
+  .outline-list { display: flex; flex-direction: column; gap: 10px; }
+  .outline-card { border: 1px solid #e3e6ea; border-radius: 8px; padding: 10px 12px; background: #fff; cursor: grab; }
+  .outline-card:active { cursor: grabbing; }
+  .outline-card.dragging { opacity: 0.55; }
+  .outline-card.drop-before { border-top: 2px solid #2563eb; }
+  .outline-card.drop-after { border-bottom: 2px solid #2563eb; }
+  .outline-card.sel { outline: 2px solid #2563eb; outline-offset: 1px; }
+  .outline-card.frozen { background: #fafafa; }
+  .outline-card .oc-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .outline-card .oc-head b { font-size: 14px; }
+  .outline-card .oc-grip { color: #aaa; font-size: 12px; }
+  .outline-card .oc-meta { font-size: 12px; color: #777; margin-top: 4px; }
+  section.sel { outline: 2px solid #2563eb; outline-offset: 1px; }
+  .tl-band.sel { background: rgba(37, 99, 235, 0.10); }
+  /* 预算条：空心是推导值、实心是声明值（设计 §10） */
+  .bb { position: relative; height: 14px; background: #f0f2f4; border-radius: 4px; margin-top: 8px; }
+  .bb .bb-budget { position: absolute; top: 0; bottom: 0; left: 0; border-radius: 4px; }
+  .bb .bb-budget.derived { background: transparent; border: 2px solid #8ab4f8; }
+  .bb .bb-budget.declared { background: #2563eb; }
+  .bb .bb-dur { position: absolute; top: -2px; bottom: -2px; width: 2px; background: #1a1d21; }
+  .bb .bb-min { position: absolute; top: 0; bottom: 0; width: 1px; background: #999; }
+  .mood-curve { border: 1px solid #e3e6ea; border-radius: 8px; padding: 10px 12px; margin-top: 10px; }
+  .mood-curve svg { display: block; width: 100%; height: 90px; }
+  .mood-empty { border: 1px dashed #d0d5db; border-radius: 8px; padding: 10px 12px; margin-top: 10px; font-size: 12px; color: #888; line-height: 1.7; }
+  .mood-note { font-size: 12px; color: #888; margin-top: 4px; }
+  /* 素材库（阶段 3 M2） */
+  .media-search { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
+  .media-search input { flex: 1; border: 1px solid #dfe3e8; border-radius: 6px; padding: 6px 10px; font: inherit; font-size: 13px; }
+  .media-search span { font-size: 12px; color: #888; white-space: nowrap; }
+  .shot-card, .cand-card { border: 1px solid #e3e6ea; border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; font-size: 13px; }
+  .shot-card .shead, .cand-card .chead { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .shot-card .shead b, .cand-card .chead b { font-size: 14px; }
+  .desc-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; font-size: 12px; color: #555; }
+  .desc-chips span { background: #eef2f5; border-radius: 20px; padding: 1px 8px; }
+  .cand-reason { font-size: 12px; color: #555; margin-top: 6px; line-height: 1.7; }
+  .cand-card button, .shot-card button { border: 1px solid #dfe3e8; background: #fff; border-radius: 6px; padding: 3px 10px; font: inherit; font-size: 12px; cursor: pointer; margin-top: 8px; }
+  .cand-card button:hover, .shot-card button:hover { background: #eef2f5; }
+  .cand-card button:disabled, .shot-card button:disabled { cursor: not-allowed; opacity: 0.5; }
+  .slot-block { border-top: 1px solid #eef0f2; padding: 10px 0 4px; }
+  .slot-block:first-of-type { border-top: none; }
+  .slot-block.sel { outline: 2px solid #2563eb; outline-offset: 1px; border-radius: 8px; padding: 10px; }
+  .slot-head { font-size: 13px; font-weight: 600; cursor: pointer; }
+  .fit { font-size: 11px; padding: 1px 7px; border-radius: 20px; background: #e6f4ea; color: #137333; }
+  .fit.short { background: #fef7e0; color: #7a5c00; }
+  .fit.too-short { background: #fce8e6; color: #a50e0e; }
 </style>
 </head>
 <body>
@@ -91,16 +137,32 @@
   <span class="total" id="total">—</span>
   <span class="target" id="target"></span>
   <span class="badge" id="statusBadge">—</span>
-  <nav><a href="#sections">脚本</a><a href="#timeline">时间线</a><a href="#patches">补丁</a></nav>
+  <nav><a href="#outline">大纲</a><a href="#sections">脚本</a><a href="#timeline">时间线</a><a href="#media">素材库</a><a href="#patches">补丁</a></nav>
   <a class="dl" href="/api/export" download="export.otio" title="按当前编译结果导出通用 OTIO 文件，达芬奇等剪辑软件可读回">导出 OTIO</a>
 </header>
 <main>
   <div class="conflicts" id="conflicts"></div>
+  <div class="tl-card" id="outline">
+    <h2>大纲</h2>
+    <div class="tl-hint">拖段落卡片重排顺序（拖动时半透明预演，松手提交，走变更集）；点卡片选中段落，和脚本视图、时间线联动。预算条：空心是推导值、实心是声明值；黑竖线是当前时长，灰竖线是最短时长。</div>
+    <div class="outline-list" id="outlineList"></div>
+    <div id="moodCurve"></div>
+  </div>
   <div id="sections"></div>
   <div class="tl-card" id="timeline">
     <h2>时间线</h2>
     <div class="tl-hint">拖弹簧或节拍右缘改停顿（只能在 flex 区间里，拖动时半透明预演，松手提交）；点任意一块选中节拍，和脚本视图联动。节拍时长由内容决定，不能直接拖。</div>
     <div class="tl-scroll"><div class="tl-canvas" id="tlCanvas"></div></div>
+  </div>
+  <div class="tl-card" id="media">
+    <h2>素材库</h2>
+    <div class="tl-hint">搜镜头 ID、景别、主体、动作、环境；点任意节拍看它每个画面槽位的可替换候选（top 5，按长度、角色、重复、描述排序，附理由），点候选换镜头，走变更集。冻结段里的槽位不能换。</div>
+    <div class="media-search">
+      <input id="mediaSearch" placeholder="搜镜头，如 主持人 / 远景 / shot:B.2" title="按镜头 ID 与 desc 字段（景别/主体/动作/环境）子串检索；没有语义向量">
+      <span id="mediaCount"></span>
+    </div>
+    <div id="mediaResults"><div class="tl-hint">正在加载镜头…</div></div>
+    <div id="candidates"><div class="tl-hint">点一个节拍（脚本、时间线或大纲里都行），这里列出它每个画面槽位的可替换候选。</div></div>
   </div>
   <div class="tl-card" id="patches">
     <h2>补丁</h2>
@@ -112,10 +174,13 @@
 </main>
 <footer>
   标「估算」的旁白是文本改过、时长按旧语速估算的，待真实重合成；没标的是锁文件里的实测时长。
+  每句旁白旁有「重新合成」按钮（冻结段禁用）：调 MiMo 真合成，写锁文件，去「估算」标签；词时间由本地 faster-whisper 对齐出真实值，对不齐时回落到等比估算，标「词时间估算」。
   每次改动都记成一条变更集（作者是人），删含 must 词的句子会被拒绝，改 must 句时 must 词必须保留。
-  时间线里能拖的只有停顿：节拍时长由旁白和画面决定，段落预算的拖动在 M3。
-  冻结直接写 frozen/ 文件（和 CLI 相同），不走变更集；预算、补丁锚点的改动走变更集。
+  时间线里能拖的只有停顿：节拍时长由旁白和画面决定；段落预算在脚本视图里拖滑杆改（往小拖立刻压缩，往大拖只留空间）。
+  冻结直接写 frozen/ 文件（和 CLI 相同），不走变更集；预算、补丁锚点的改动走变更集；重合成写锁文件和音频，也不走变更集。
   预算是段落的时间上限：往小拖立刻压缩，往大拖只预留空间，求解器不会为了填满预算去拉长。
+  大纲在最上方：拖段落卡片重排顺序，预算条空心是推导值、实心是声明值；情绪曲线按每段的 mood 字段画（低落→平静→上扬→高潮）。
+  素材库：搜镜头 ID 与描述字段；点节拍看每个画面槽位的可替换候选（top 5，附理由），点候选换镜头，走变更集；冻结段不能换。
   右上角“导出 OTIO”按当前编译结果生成通用 .otio 文件（轨道、片段、空隙、变速都在里面），达芬奇等剪辑软件可读回。
 </footer>
 <script>
@@ -131,25 +196,71 @@ function esc(s) {
 }
 
 let current = null;
-let selected = null;
+let selected = null; // 选中的节拍
+let selectedSection = null; // 选中的段落（点大纲卡片，或选节拍时自动带出它所属的段落）
+let selectedSlot = null; // 选中的画面槽位，如 "S2.b1.visual[1]"（素材库换镜头用）
+let mediaQuery = ''; // 素材库上一次检索词（重渲染后重搜，保持 used_by 新鲜）
+let mediaCache = null; // 上一次 /api/media 的返回（重渲染按钮状态用）
+let candToken = 0; // 候选请求的令牌：选中的节拍变了，旧的返回直接丢弃
+let searchTimer = null;
 
 async function load() {
   const r = await fetch('/api/project');
   const p = await r.json();
   current = p;
   render(p);
+  runSearch(); // 进页面就列出全部镜头
+}
+
+function sectionOfBeat(id) {
+  if (!current) return null;
+  const s = current.sections.find((s) => s.beats.some((b) => b.id === id));
+  return s ? s.id : null;
+}
+
+function applySelection() {
+  document.querySelectorAll('.outline-card').forEach((el) => {
+    el.classList.toggle('sel', el.dataset.section === selectedSection);
+  });
+  document.querySelectorAll('#sections section').forEach((el) => {
+    el.classList.toggle('sel', el.dataset.section === selectedSection);
+  });
+  document.querySelectorAll('.tl-band').forEach((el) => {
+    el.classList.toggle('sel', el.dataset.section === selectedSection);
+  });
+  document.querySelectorAll('.tl-beat, .tl-clip').forEach((el) => {
+    el.classList.toggle('sel', el.dataset.beat === selected);
+  });
+  document.querySelectorAll('.beat').forEach((el) => {
+    el.classList.toggle('sel', el.dataset.beat === selected);
+  });
+  document.querySelectorAll('.slot-block').forEach((el) => {
+    el.classList.toggle('sel', el.dataset.slot === currentSlot());
+  });
+  // 换到当前槽位的按钮随选中槽位变：重画一次搜索结果（只动按钮状态）
+  if (mediaCache) renderShotCards(mediaCache);
 }
 
 function selectBeat(id, scroll) {
   selected = id;
-  document.querySelectorAll('.tl-beat, .tl-clip').forEach((el) => {
-    el.classList.toggle('sel', el.dataset.beat === id);
-  });
-  document.querySelectorAll('.beat').forEach((el) => {
-    el.classList.toggle('sel', el.dataset.beat === id);
-  });
+  selectedSection = sectionOfBeat(id);
+  selectedSlot = null; // 换节拍后默认它的第一个画面槽位
+  applySelection();
+  loadCandidates();
   if (scroll) {
     const el = document.querySelector('.beat[data-beat="' + id + '"]');
+    if (el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+}
+
+function selectSection(id, scroll) {
+  selectedSection = id;
+  selected = null;
+  selectedSlot = null;
+  applySelection();
+  loadCandidates();
+  if (scroll) {
+    const el = document.querySelector('#sections section[data-section="' + id + '"]');
     if (el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   }
 }
@@ -163,11 +274,15 @@ function render(p) {
   const conf = $('#conflicts');
   const items = (p.conflicts || []).concat(p.warnings || []);
   conf.innerHTML = items.map((c) => '<div>' + esc(c.code || '') + '：' + esc(c.message || c.detail || '') + '</div>').join('');
+  renderOutline(p);
+  renderMood(p);
   const host = $('#sections');
   host.innerHTML = '';
   for (const s of p.sections) {
     const sec = document.createElement('section');
+    sec.dataset.section = s.id;
     if (s.frozen) sec.classList.add('frozen');
+    if (selectedSection === s.id) sec.classList.add('sel');
     let head = '<div class="sec-head"><h2>' + esc(s.id) + '</h2>'
       + '<span class="dur">' + fmt(s.dur_cs) + '</span>'
       + '<span class="role">' + esc(s.role) + '</span>';
@@ -235,9 +350,16 @@ function render(p) {
         meta.className = 'meta';
         let m = '<span>' + esc(b.id) + '</span><span>' + esc(n.id) + '</span>'
           + '<span>旁白 ' + fmt(n.dur_cs) + '</span>' + (n.estimated ? '<span class="tag est">估算</span>' : '')
+          + (n.words_estimated ? '<span class="tag est">词时间估算</span>' : '')
           + '<span>停顿 ' + fmt(b.pause_cs) + '</span>';
         if (n.must) m += '<span class="tag must">must</span>';
         meta.innerHTML = m;
+        const rs = document.createElement('button');
+        rs.textContent = '重新合成';
+        if (s.frozen) { rs.disabled = true; rs.title = '段落已冻结，先解冻再重合成'; }
+        else rs.title = '调 MiMo 真合成这句，写锁文件，去“估算”标签';
+        rs.addEventListener('click', () => resynthSentence(n));
+        meta.appendChild(rs);
         const del = document.createElement('button');
         del.textContent = '删除这句';
         if (n.must) { del.disabled = true; del.title = '含 must 词，不能删'; }
@@ -257,6 +379,182 @@ function render(p) {
   }
   renderTimeline(p);
   renderPatches(p);
+  renderMedia(p);
+}
+
+function renderOutline(p) {
+  const host = $('#outlineList');
+  host.innerHTML = '';
+  for (const s of p.sections) {
+    const card = document.createElement('div');
+    card.className = 'outline-card' + (s.frozen ? ' frozen' : '') + (selectedSection === s.id ? ' sel' : '');
+    card.dataset.section = s.id;
+    card.draggable = !s.frozen;
+    card.title = s.frozen ? '段落已冻结，不能重排' : '拖动重排段落顺序；点击选中段落';
+    const head = document.createElement('div');
+    head.className = 'oc-head';
+    head.innerHTML = '<span class="oc-grip">⋮⋮</span><b>' + esc(s.id) + '</b>'
+      + '<span class="role">' + esc(s.role) + '</span>'
+      + (s.frozen ? '<span class="tag">已冻结</span>' : '');
+    card.appendChild(head);
+    const meta = document.createElement('div');
+    meta.className = 'oc-meta';
+    const declared = s.budget_cs != null;
+    meta.textContent = s.beats.length + ' 个节拍 · 时长 ' + fmt(s.dur_cs)
+      + ' · 预算 ' + fmt(declared ? s.budget_cs : s.natural_cs) + (declared ? '（声明）' : '（推导）')
+      + ' · 最短 ' + fmt(s.min_cs);
+    card.appendChild(meta);
+    // 预算条：空心是推导值、实心是声明值（设计 §10）；黑竖线是当前时长，灰竖线是最短时长
+    const max = Math.max(Math.round(s.natural_cs * 1.5 / 5) * 5, s.budget_cs || 0, s.dur_cs, 1);
+    const pct = (v) => Math.min(100, v / max * 100) + '%';
+    const bar = document.createElement('div');
+    bar.className = 'bb';
+    bar.title = '预算 ' + fmt(declared ? s.budget_cs : s.natural_cs) + (declared ? '（声明）' : '（推导）')
+      + ' · 已用 ' + fmt(s.dur_cs) + ' · 最短 ' + fmt(s.min_cs) + ' · 推导 ' + fmt(s.natural_cs);
+    const hollow = document.createElement('div');
+    hollow.className = 'bb-budget derived';
+    hollow.style.width = pct(s.natural_cs);
+    bar.appendChild(hollow);
+    if (declared) {
+      const solid = document.createElement('div');
+      solid.className = 'bb-budget declared';
+      solid.style.width = pct(s.budget_cs);
+      bar.appendChild(solid);
+    }
+    const dur = document.createElement('div');
+    dur.className = 'bb-dur';
+    dur.style.left = pct(s.dur_cs);
+    bar.appendChild(dur);
+    const mn = document.createElement('div');
+    mn.className = 'bb-min';
+    mn.style.left = pct(s.min_cs);
+    bar.appendChild(mn);
+    card.appendChild(bar);
+    card.addEventListener('click', () => {
+      if (suppressClick) return;
+      selectSection(s.id, true);
+    });
+    card.addEventListener('dragstart', (e) => onCardDragStart(e, s.id));
+    card.addEventListener('dragover', (e) => onCardDragOver(e, card));
+    card.addEventListener('dragleave', () => card.classList.remove('drop-before', 'drop-after'));
+    card.addEventListener('drop', (e) => onCardDrop(e));
+    card.addEventListener('dragend', onCardDragEnd);
+    host.appendChild(card);
+  }
+}
+
+// 情绪曲线（阶段 3 M3）：按每段的 mood 字段画。纵轴是情绪词的展示顺序，
+// 低落→平静→上扬→高潮；没标 mood 的段落不画点，只留占位文案。
+const MOOD_LEVELS = { '低落': 0, '平静': 1, '上扬': 2, '高潮': 3 };
+const MOOD_WORDS = ['低落', '平静', '上扬', '高潮'];
+
+function renderMood(p) {
+  const host = $('#moodCurve');
+  const pts = p.sections.map((s) => ({
+    id: s.id,
+    mood: s.mood || null,
+    level: s.mood != null && MOOD_LEVELS[s.mood] != null ? MOOD_LEVELS[s.mood] : null,
+  }));
+  const known = pts.filter((x) => x.level != null);
+  if (known.length === 0) {
+    host.innerHTML = '<div class="mood-empty">情绪曲线：暂无情绪数据。在 structure.yaml 里给段落标 mood（如 mood: 上扬），纵轴按 低落→平静→上扬→高潮 画。</div>';
+    return;
+  }
+  const W = 640, H = 96, PL = 40, PR = 8, PT = 10, PB = 22;
+  const n = pts.length;
+  const x = (i) => PL + (i + 0.5) / n * (W - PL - PR);
+  const y = (lv) => PT + (3 - lv + 0.5) / 4 * (H - PT - PB);
+  let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="情绪曲线">';
+  for (let lv = 0; lv < 4; lv++) {
+    svg += '<line x1="' + PL + '" y1="' + y(lv) + '" x2="' + (W - PR) + '" y2="' + y(lv) + '" stroke="#eef0f2" stroke-width="1"/>';
+    svg += '<text x="' + (PL - 6) + '" y="' + (y(lv) + 4) + '" font-size="11" fill="#888" text-anchor="end">' + MOOD_WORDS[lv] + '</text>';
+  }
+  const line = known.map((k) => x(pts.indexOf(k)) + ',' + y(k.level)).join(' ');
+  if (known.length > 1) svg += '<polyline points="' + line + '" fill="none" stroke="#2563eb" stroke-width="2"/>';
+  for (const k of known) {
+    const cx = x(pts.indexOf(k));
+    svg += '<circle cx="' + cx + '" cy="' + y(k.level) + '" r="4" fill="#2563eb"/>';
+    svg += '<text x="' + cx + '" y="' + (y(k.level) - 8) + '" font-size="11" fill="#1a1d21" text-anchor="middle">' + esc(k.mood) + '</text>';
+  }
+  pts.forEach((k, i) => {
+    svg += '<text x="' + x(i) + '" y="' + (H - 6) + '" font-size="11" fill="#555" text-anchor="middle">' + esc(k.id) + '</text>';
+  });
+  svg += '</svg>';
+  host.innerHTML = '<div class="mood-curve">' + svg
+    + '<div class="mood-note">情绪按每段的 mood 字段画（低落→平静→上扬→高潮）；没标 mood 的段落不画点。</div></div>';
+}
+
+// 大纲拖拽：HTML5 拖放。拖动时半透明预演（卡片变淡 + 插入线），松手提交。
+let dragCard = null; // 正在拖的段落 id
+let dropAfter = null; // 放置点：null = 最前，否则为某段 id 之后
+let suppressClick = false; // 拖完那一下 click 要吞掉，别当成选中
+
+function onCardDragStart(e, id) {
+  dragCard = id;
+  dropAfter = null;
+  suppressClick = true;
+  e.dataTransfer.effectAllowed = 'move';
+  e.dataTransfer.setData('text/plain', id);
+  e.currentTarget.classList.add('dragging');
+}
+
+function onCardDragOver(e, card) {
+  if (!dragCard || card.dataset.section === dragCard) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  const rect = card.getBoundingClientRect();
+  const before = (e.clientY - rect.top) < rect.height / 2;
+  document.querySelectorAll('.outline-card').forEach((el) => el.classList.remove('drop-before', 'drop-after'));
+  card.classList.add(before ? 'drop-before' : 'drop-after');
+  // 插到 card 前 = card 的上一张之后；插到 card 后 = card 之后；插到第一张前 = 最前
+  const ids = current.sections.map((s) => s.id);
+  const idx = ids.indexOf(card.dataset.section);
+  dropAfter = before ? (idx > 0 ? ids[idx - 1] : null) : card.dataset.section;
+}
+
+function submitCardDrop() {
+  const id = dragCard;
+  const after = dropAfter;
+  if (!id) return;
+  // 原地不动：不提交
+  const ids = current.sections.map((s) => s.id).filter((x) => x !== id);
+  const at = after == null ? 0 : ids.indexOf(after) + 1;
+  const next = [...ids];
+  next.splice(at, 0, id);
+  if (next.join() === current.sections.map((s) => s.id).join()) return;
+  moveSection(id, after);
+}
+
+function onCardDrop(e) {
+  e.preventDefault();
+  document.querySelectorAll('.outline-card').forEach((el) => el.classList.remove('drop-before', 'drop-after'));
+  submitCardDrop();
+}
+
+function onCardDragEnd() {
+  dragCard = null;
+  dropAfter = null;
+  document.querySelectorAll('.outline-card').forEach((el) => el.classList.remove('dragging', 'drop-before', 'drop-after'));
+  setTimeout(() => { suppressClick = false; }, 0);
+}
+
+async function moveSection(id, after) {
+  const r = await fetch('/api/move', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ section: id, after: after == null ? null : after }),
+  });
+  const v = await r.json();
+  const st = $('#status');
+  if (!r.ok) {
+    st.innerHTML = '<span class="err">没移成：' + esc(v.message || '未知错误') + (v.fix ? '（' + esc(v.fix) + '）' : '') + '</span>';
+    render(current);
+    return;
+  }
+  const order = v.project.sections.map((s) => s.id).join(' → ');
+  st.textContent = '段落已移 · ' + id + (after == null ? ' → 最前' : ' → ' + after + ' 之后') + ' · 顺序 ' + order + ' · 变更集 ' + v.changeset + ' · 总长 ' + fmt(v.total_before_cs) + ' → ' + fmt(v.total_after_cs);
+  current = v.project;
+  render(v.project);
 }
 
 function renderPatches(p) {
@@ -314,6 +612,203 @@ function renderPatches(p) {
   if (!(p.patches || []).length) host.innerHTML = '<div class="tl-hint">没有补丁。</div>';
 }
 
+// 素材库（阶段 3 M2）：检索 + 每个画面槽位的可替换候选 + 换镜头。
+// 候选复用 core-collab 的 query（和 MCP query 同一套排序），理由由档位现拼。
+
+function slotBeat(slot) {
+  return slot ? slot.split('.visual')[0] : null;
+}
+
+function slotFrozen(slot) {
+  const sec = sectionOfBeat(slotBeat(slot));
+  const s = (current.sections || []).find((x) => x.id === sec);
+  return !!(s && s.frozen);
+}
+
+// 当前要换镜头的槽位：用户点的槽位优先，否则是选中节拍的第一个画面槽位。
+function currentSlot() {
+  if (selectedSlot) return selectedSlot;
+  if (!selected || !current) return null;
+  const beat = current.sections.flatMap((s) => s.beats).find((b) => b.id === selected);
+  if (!beat || !beat.visuals || !beat.visuals.length) return null;
+  return selected + '.visual[0]';
+}
+
+function renderMedia(p) {
+  // 每次重渲染都重搜一次（used_by 可能变了）并重列候选；都是本地请求，不贵。
+  if (mediaQuery !== '' || mediaCache) runSearch();
+  loadCandidates();
+}
+
+async function runSearch() {
+  const q = ($('#mediaSearch').value || '').trim();
+  mediaQuery = q;
+  const host = $('#mediaResults');
+  const r = await fetch('/api/media', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ q }),
+  });
+  const v = await r.json();
+  if (!r.ok) {
+    host.innerHTML = '<div class="tl-hint">没搜到：' + esc(v.message || '未知错误') + '</div>';
+    return;
+  }
+  mediaCache = v;
+  renderShotCards(v);
+}
+
+function renderShotCards(v) {
+  const host = $('#mediaResults');
+  $('#mediaCount').textContent = (v.shots || []).length + ' 个镜头';
+  host.innerHTML = '';
+  for (const s of v.shots || []) {
+    const card = document.createElement('div');
+    card.className = 'shot-card';
+    const head = document.createElement('div');
+    head.className = 'shead';
+    head.innerHTML = '<b>' + esc(s.shot) + '</b><span>' + fmt(s.dur_cs) + '</span><span>' + esc(s.src) + '</span>';
+    card.appendChild(head);
+    const chips = document.createElement('div');
+    chips.className = 'desc-chips';
+    chips.innerHTML = Object.entries(s.desc || {}).map(([k, val]) => '<span>' + esc(k) + '：' + esc(val) + '</span>').join('');
+    card.appendChild(chips);
+    const used = document.createElement('div');
+    used.className = 'cand-reason';
+    used.textContent = s.used_by && s.used_by.length ? '用在 ' + s.used_by.join('、') : '没在用';
+    card.appendChild(used);
+    const btn = document.createElement('button');
+    const slot = currentSlot();
+    btn.textContent = '换到当前槽位';
+    btn.disabled = !slot || slotFrozen(slot);
+    btn.title = !slot ? '先点一个节拍，再选它要换的画面槽位' : (slotFrozen(slot) ? '段落已冻结' : '把 ' + slot + ' 换成 ' + s.shot);
+    btn.addEventListener('click', () => swapShot(slot, s.shot));
+    card.appendChild(btn);
+    host.appendChild(card);
+  }
+  if (!(v.shots || []).length) host.innerHTML = '<div class="tl-hint">没有匹配的镜头。</div>';
+}
+
+async function loadCandidates() {
+  const host = $('#candidates');
+  const beat = selected && current
+    ? current.sections.flatMap((s) => s.beats).find((b) => b.id === selected)
+    : null;
+  if (!beat) {
+    host.innerHTML = '<div class="tl-hint">点一个节拍（脚本、时间线或大纲里都行），这里列出它每个画面槽位的可替换候选。</div>';
+    return;
+  }
+  const slots = (beat.visuals || []).map((vis, i) => ({ target: beat.id + '.visual[' + i + ']', visual: vis }));
+  if (!slots.length) {
+    host.innerHTML = '<div class="tl-hint">' + esc(beat.id) + ' 没有画面槽位。</div>';
+    return;
+  }
+  const tok = ++candToken;
+  host.innerHTML = '<div class="tl-hint">正在找候选…</div>';
+  const results = await Promise.all(slots.map(async (s) => {
+    const r = await fetch('/api/candidates', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slot: s.target }),
+    });
+    return { slot: s, v: await r.json(), ok: r.ok };
+  }));
+  if (tok !== candToken) return; // 选中变了，旧的返回直接丢弃
+  host.innerHTML = '';
+  const head = document.createElement('div');
+  head.className = 'tl-hint';
+  head.textContent = '候选 · ' + beat.id + '（点槽位选中，再点候选换镜头）';
+  host.appendChild(head);
+  for (const { slot, v, ok } of results) {
+    const block = document.createElement('div');
+    block.className = 'slot-block' + (currentSlot() === slot.target ? ' sel' : '');
+    block.dataset.slot = slot.target;
+    const frozen = slotFrozen(slot.target);
+    const sh = document.createElement('div');
+    sh.className = 'slot-head';
+    sh.textContent = slot.target + ' · 当前 ' + slot.visual.shot + '（' + slot.visual.role + '）· 需 ' + fmt(slot.visual.rec_cs) + (frozen ? ' · 已冻结' : '');
+    sh.title = '点击选中这个槽位';
+    sh.addEventListener('click', () => {
+      selectedSlot = slot.target;
+      applySelection();
+    });
+    block.appendChild(sh);
+    if (!ok) {
+      const e = document.createElement('div');
+      e.className = 'cand-reason';
+      e.textContent = '没列出：' + (v.message || '未知错误');
+      block.appendChild(e);
+    } else {
+      for (const c of v.candidates || []) {
+        block.appendChild(candCard(c, slot));
+      }
+      if (!(v.candidates || []).length) {
+        const e = document.createElement('div');
+        e.className = 'cand-reason';
+        e.textContent = '没有可替换候选。';
+        block.appendChild(e);
+      }
+    }
+    host.appendChild(block);
+  }
+}
+
+// 候选的理由由档位现拼（和 MCP query 返回的字段一一对应）：
+// 描述相同项数 · 长度档 · 角色是否一致 · 别处是否已用。
+function candReason(c, role) {
+  const parts = [];
+  if (c.similar > 0) parts.push('描述 ' + c.similar + ' 项相同');
+  else parts.push('描述无相同项');
+  parts.push(c.fit);
+  if (c.role && c.role !== role) parts.push('别处作 ' + c.role + '，角色不一致');
+  if (c.reuse && c.reuse.length) parts.push('别处已用：' + c.reuse.join('、'));
+  return parts.join(' · ');
+}
+
+function candCard(c, slot) {
+  const card = document.createElement('div');
+  card.className = 'cand-card';
+  const frozen = slotFrozen(slot.target);
+  const head = document.createElement('div');
+  head.className = 'chead';
+  const fitCls = c.fit === '够长' ? '' : (c.fit.indexOf('不够长') === 0 ? ' too-short' : ' short');
+  head.innerHTML = '<b>' + esc(c.shot) + '</b><span>' + fmt(c.dur_cs) + '</span><span class="fit' + fitCls + '">' + esc(c.fit) + '</span>';
+  card.appendChild(head);
+  const chips = document.createElement('div');
+  chips.className = 'desc-chips';
+  chips.innerHTML = Object.entries(c.desc || {}).map(([k, val]) => '<span>' + esc(k) + '：' + esc(val) + '</span>').join('');
+  card.appendChild(chips);
+  const reason = document.createElement('div');
+  reason.className = 'cand-reason';
+  reason.textContent = candReason(c, slot.visual.role);
+  card.appendChild(reason);
+  const btn = document.createElement('button');
+  btn.textContent = '换成这个';
+  btn.disabled = frozen;
+  btn.title = frozen ? '段落已冻结' : '把 ' + slot.target + ' 换成 ' + c.shot;
+  btn.addEventListener('click', () => swapShot(slot.target, c.shot));
+  card.appendChild(btn);
+  return card;
+}
+
+async function swapShot(target, shot) {
+  const r = await fetch('/api/swap', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target, shot }),
+  });
+  const v = await r.json();
+  const st = $('#status');
+  if (!r.ok) {
+    st.innerHTML = '<span class="err">没换成：' + esc(v.message || '未知错误') + (v.fix ? '（' + esc(v.fix) + '）' : '') + '</span>';
+    render(current);
+    return;
+  }
+  st.textContent = '已换镜头 · ' + target + ' → ' + shot + ' · 变更集 ' + v.changeset + ' · 总长 ' + fmt(v.total_before_cs) + ' → ' + fmt(v.total_after_cs);
+  current = v.project;
+  render(v.project);
+}
+
 function renderTimeline(p) {
   const cv = $('#tlCanvas');
   const width = Math.ceil(p.total_cs / 100 * PX) + 30;
@@ -332,7 +827,7 @@ function renderTimeline(p) {
     if (!s.beats.length) continue;
     const start = s.beats[0].start_cs;
     const end = s.beats[s.beats.length - 1].start_cs + s.beats[s.beats.length - 1].dur_cs;
-    bandTop += '<div class="tl-band" style="left:' + (start / 100 * PX) + 'px;width:' + ((end - start) / 100 * PX) + 'px">'
+    bandTop += '<div class="tl-band' + (selectedSection === s.id ? ' sel' : '') + '" data-section="' + esc(s.id) + '" style="left:' + (start / 100 * PX) + 'px;width:' + ((end - start) / 100 * PX) + 'px">'
       + '<span class="tl-band-label">' + esc(s.id) + (s.frozen ? ' · 已冻结' : '') + '</span></div>';
   }
   // 节拍行：实心块（内容）+ 弹簧（停顿）
@@ -564,8 +1059,56 @@ async function removeSentence(n, div) {
   render(v.project);
 }
 
+async function resynthSentence(n) {
+  const st = $('#status');
+  st.textContent = '正在重合成 ' + n.id + '（调 MiMo，稍等）…';
+  const r = await fetch('/api/resynth', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: n.id }),
+  });
+  const v = await r.json();
+  if (!r.ok) {
+    st.innerHTML = '<span class="err">重合成失败：' + esc(v.message || '未知错误') + '</span>';
+    return;
+  }
+  const o = (v.outcomes || [])[0];
+  st.textContent = '重合成 ' + (o ? o.id + '：' + o.detail : '完成') + ' · 总长 ' + fmt(v.total_cs) + ' · 状态 ' + v.solve_status;
+  render(v.project);
+}
+
 load().catch((e) => {
   $('#status').innerHTML = '<span class="err">加载失败：' + esc(String(e)) + '</span>';
+});
+
+// 素材库检索：输完 200ms 后搜一次（本地请求，不贵；也防抖）
+$('#mediaSearch').addEventListener('input', () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(runSearch, 200);
+});
+$('#mediaSearch').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    clearTimeout(searchTimer);
+    runSearch();
+  }
+});
+
+// 拖到列表空白处（最后一张卡片下方）= 移到最后
+$('#outlineList').addEventListener('dragover', (e) => {
+  if (!dragCard) return;
+  if (e.target !== e.currentTarget) return; // 卡片上有自己的 dragover
+  e.preventDefault();
+  const ids = current.sections.map((s) => s.id);
+  dropAfter = ids[ids.length - 1];
+  document.querySelectorAll('.outline-card').forEach((el) => el.classList.remove('drop-before', 'drop-after'));
+  const last = document.querySelector('.outline-card:last-child');
+  if (last) last.classList.add('drop-after');
+});
+$('#outlineList').addEventListener('drop', (e) => {
+  e.preventDefault();
+  if (e.target !== e.currentTarget) return;
+  document.querySelectorAll('.outline-card').forEach((el) => el.classList.remove('drop-before', 'drop-after'));
+  submitCardDrop();
 });
 </script>
 </body>

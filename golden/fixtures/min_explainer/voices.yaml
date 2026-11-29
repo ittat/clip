@@ -1,2 +1,3 @@
-# 阶段 0 不调用真实 TTS，时长来自 locks/tts.lock.json 里的替身数据
-narrator: {provider: stub}
+# 阶段 3 M3 起接 MiMo 预设音色「茉莉」（voiceclone 音色「小吴」需个人参考音频，
+# 不宜进仓库夹具）；rate 必须为 1.0，MiMo 预设调用不支持调速
+narrator: {provider: mimo, voice: 茉莉, rate: 1.0}

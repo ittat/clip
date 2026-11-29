@@ -3,8 +3,10 @@ sequence: [S1, S2]
 sections:
   S1:
     role: opening              # 预算不写：由求解得出
+    mood: 平静                 # 阶段 3 M3：大纲情绪曲线用
     beats: [S1.b1]
   S2:
     role: argument
     budget: 8s                 # 声明的预算
+    mood: 上扬                 # 阶段 3 M3：大纲情绪曲线用
     beats: [S2.b1, S2.b2]

@@ -60,6 +60,9 @@ pub struct Section {
     /// `Some` = 声明的预算；`None` = 由求解得出
     pub budget: Option<Tick>,
     pub beats: Vec<BeatId>,
+    /// 情绪标注（structure.yaml 的 `mood`，如 上扬/平静）：大纲情绪曲线的数据源。
+    /// 不参与求解，只做展示；`None` = 未标注。
+    pub mood: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -178,6 +181,9 @@ pub struct TtsEntry {
     pub audio: String,
     pub dur: Tick,
     pub words: Vec<WordTiming>,
+    /// 词时间是否估算：本机无 whisper 对齐时，逐词时间按真实总长等比估算，
+    /// 总长是实的、词边界是估算的。`false` = 词时间来自真实对齐（或阶段 0 替身）。
+    pub words_estimated: bool,
 }
 
 impl TtsEntry {
