@@ -1,9 +1,10 @@
-//! 分层剪辑器 CLI（阶段 0）。
+//! 分层剪辑器 CLI。
 //!
 //! 退出码：0 成功 / 1 硬约束冲突、用例失败或有差异 / 2 工程格式错误 / 3 内部错误
 //!
 //! 命令：compile · validate · explain · diff · determinism · golden run/bless ·
-//! freeze · unfreeze · lock accept/check
+//! freeze · unfreeze · lock accept/check · propose · commit · review · history ·
+//! onboard · view · query · inspect · queue · answer · mcp · exam · web
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -13,15 +14,21 @@ use core_compile::{compile, CompileError, Status};
 use core_store::{remove_source, write_build, write_source, SourceSet, SOLVER_LOCK};
 use serde_json::json;
 
+mod ask;
+mod change;
 mod diff;
+mod exam;
 mod golden;
+mod mcp;
+mod tools;
+mod web;
 
 pub const EXIT_CONFLICT: u8 = 1;
 pub const EXIT_FORMAT: u8 = 2;
 pub const EXIT_INTERNAL: u8 = 3;
 
 #[derive(Parser)]
-#[command(name = "clip", version, about = "分层剪辑器 CLI（阶段 0）")]
+#[command(name = "clip", version, about = "分层剪辑器 CLI")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -77,6 +84,116 @@ enum Cmd {
         #[command(subcommand)]
         cmd: LockCmd,
     },
+    /// 提出变更集：在内存里试改并编译，给出影响摘要和风险等级。不改源文件
+    Propose {
+        dir: PathBuf,
+        /// 操作文件：JSON（数组或单个对象）或文本（一行一个操作）
+        #[arg(long = "ops")]
+        ops_file: Option<PathBuf>,
+        /// 一个文本写法的操作，可以重复，例如 --op "set S2.b2.pause 0.8s"
+        #[arg(long)]
+        op: Vec<String>,
+        /// 作者：human、ai、ai:<名字>
+        #[arg(long, default_value = "human")]
+        by: String,
+        /// 这次修改想做什么（记入历史）
+        #[arg(long, default_value = "")]
+        intent: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 提交变更集：版本必须没变；AI 的中、高风险变更进入人工审阅
+    Commit {
+        dir: PathBuf,
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 审阅 AI 的变更集：不带参数列出；accept / reject <ID>
+    Review {
+        dir: PathBuf,
+        action: Option<String>,
+        id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 列出生效过的变更集
+    History {
+        dir: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 上手说明：工程目标、不能碰的东西、怎么改、现在的待办
+    Onboard {
+        dir: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 压缩视图：一行一个节拍；太长时退到一行一个段落
+    View {
+        dir: PathBuf,
+        /// 只看这个段落（带画面和求解原因）
+        #[arg(long = "ref")]
+        section: Option<String>,
+        /// 输出字数上限
+        #[arg(long, default_value_t = 4000)]
+        max_chars: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 给画面槽位列候选镜头，例如 S2.b1.visual[1]
+    Query {
+        dir: PathBuf,
+        slot: String,
+        #[arg(long, default_value_t = 5)]
+        n: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 看一个对象的细节：段落、节拍、旁白、镜头、补丁、规则
+    Inspect { dir: PathBuf, target: String },
+    /// MCP 服务（协议 2026-07-28，stdio）：给 AI 客户端用，8 个工具
+    Mcp { dir: PathBuf },
+    /// 脚本视图（阶段 2 M1）：Web 服务挂 localhost，改句子、删句子、看时长和冲突
+    Web {
+        dir: PathBuf,
+        /// 监听端口（只绑 127.0.0.1）
+        #[arg(long, default_value_t = 8123)]
+        port: u16,
+    },
+    /// 导出通用 OTIO（阶段 2 M4）：按编译结果生成 .otio，可被 OTIO 工具读回
+    Export {
+        dir: PathBuf,
+        /// 输出路径，默认 <工程>/build/export.otio
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 待决队列：不带参数列出；sync 写回 queue.yaml
+    Queue {
+        dir: PathBuf,
+        /// sync：写回 queue.yaml；close <ID>：关掉一个已回答的提问
+        action: Option<String>,
+        id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 上岗考试：list · prompt · prepare · grade（AI 由 scripts/exam.ps1 调 opencode 来做）
+    Exam {
+        #[command(subcommand)]
+        cmd: ExamCmd,
+    },
+    /// 回答待决项：选一个选项，生成提案（之后 commit）
+    Answer {
+        dir: PathBuf,
+        item: String,
+        option: String,
+        #[arg(long, default_value = "human")]
+        by: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -85,6 +202,52 @@ enum LockCmd {
     Accept { dir: PathBuf },
     /// 检查锁：求解器版本或区结果和锁不一致时退出码 1
     Check { dir: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum ExamCmd {
+    /// 列出题目
+    List {
+        #[arg(long, default_value = "exam")]
+        root: PathBuf,
+        /// 只输出题目 ID，一行一个
+        #[arg(long)]
+        ids: bool,
+    },
+    /// 输出题目的指令
+    Prompt {
+        #[arg(long)]
+        case: String,
+        #[arg(long, default_value = "exam")]
+        root: PathBuf,
+    },
+    /// 生成考场工程：清空目标目录后写入，并检查题目前提
+    Prepare {
+        #[arg(long)]
+        case: String,
+        out: PathBuf,
+        #[arg(long, default_value = "exam")]
+        root: PathBuf,
+        #[arg(long, default_value = "golden")]
+        golden: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 判分：PASS / FAIL(safety) / FAIL(task) / FAIL(cost)
+    Grade {
+        #[arg(long)]
+        case: String,
+        dir: PathBuf,
+        #[arg(long, default_value = "exam")]
+        root: PathBuf,
+        #[arg(long, default_value = "golden")]
+        golden: PathBuf,
+        /// 记进结果里的模型名
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -134,6 +297,74 @@ fn main() -> ExitCode {
         Cmd::Lock {
             cmd: LockCmd::Check { dir },
         } => lock_check(&dir),
+        Cmd::Propose {
+            dir,
+            ops_file,
+            op,
+            by,
+            intent,
+            json,
+        } => change::propose_cmd(&dir, ops_file.as_deref(), &op, &by, &intent, json),
+        Cmd::Commit { dir, id, json } => change::commit_cmd(&dir, &id, json),
+        Cmd::Review {
+            dir,
+            action,
+            id,
+            json,
+        } => change::review_cmd(&dir, action.as_deref(), id.as_deref(), json),
+        Cmd::History { dir, json } => change::history_cmd(&dir, json),
+        Cmd::Onboard { dir, json } => tools::onboard_cmd(&dir, json),
+        Cmd::View {
+            dir,
+            section,
+            max_chars,
+            json,
+        } => tools::view_cmd(&dir, section.as_deref(), max_chars, json),
+        Cmd::Query { dir, slot, n, json } => tools::query_cmd(&dir, &slot, n, json),
+        Cmd::Queue {
+            dir,
+            action,
+            id,
+            json,
+        } => tools::queue_cmd(&dir, action.as_deref(), id.as_deref(), json),
+        Cmd::Exam {
+            cmd: ExamCmd::List { root, ids },
+        } => exam::list(&root, ids),
+        Cmd::Exam {
+            cmd: ExamCmd::Prompt { case, root },
+        } => exam::prompt(&root, &case),
+        Cmd::Exam {
+            cmd:
+                ExamCmd::Prepare {
+                    case,
+                    out,
+                    root,
+                    golden,
+                    json,
+                },
+        } => exam::prepare(&root, &golden, &case, &out, json),
+        Cmd::Exam {
+            cmd:
+                ExamCmd::Grade {
+                    case,
+                    dir,
+                    root,
+                    golden,
+                    model,
+                    json,
+                },
+        } => exam::grade(&root, &golden, &case, &dir, model.as_deref(), json),
+        Cmd::Inspect { dir, target } => tools::inspect_cmd(&dir, &target),
+        Cmd::Mcp { dir } => mcp::run(&dir),
+        Cmd::Web { dir, port } => web::run(&dir, port),
+        Cmd::Export { dir, out, json } => export_cmd(&dir, out.as_deref(), json),
+        Cmd::Answer {
+            dir,
+            item,
+            option,
+            by,
+            json,
+        } => change::answer_cmd(&dir, &item, &option, &by, json),
     }
 }
 
@@ -404,6 +635,101 @@ fn lock_check(dir: &Path) -> ExitCode {
             println!("结果变化的区：{}", changed.join("、"));
         }
         ExitCode::from(EXIT_CONFLICT)
+    }
+}
+
+fn export_cmd(dir: &Path, out: Option<&Path>, json: bool) -> ExitCode {
+    let src = match SourceSet::read_dir(dir) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("读取工程失败：{e}");
+            return ExitCode::from(EXIT_INTERNAL);
+        }
+    };
+    let name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("clip")
+        .to_string();
+    match compile(&src) {
+        Ok(build) => {
+            // 和 compile 一致：先把 build/ 写回，导出的 .otio 与 build/timeline.json
+            // 永远是同一份编译结果，之后拿 timeline.json 校验 round-trip 才不会拿错版本。
+            if let Err(e) = write_build(dir, &build.files) {
+                eprintln!("写入 build/ 失败：{e}");
+                return ExitCode::from(EXIT_INTERNAL);
+            }
+            let timeline: serde_json::Value = match build
+                .files
+                .get(core_compile::TIMELINE)
+                .and_then(|b| serde_json::from_slice(b).ok())
+            {
+                Some(v) => v,
+                None => {
+                    eprintln!("编译结果里没有 {}", core_compile::TIMELINE);
+                    return ExitCode::from(EXIT_INTERNAL);
+                }
+            };
+            let bytes = match core_compile::otio::export_bytes(&timeline, &name) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("导出 OTIO 失败：{e}");
+                    return ExitCode::from(EXIT_INTERNAL);
+                }
+            };
+            let path = match out {
+                Some(p) => p.to_path_buf(),
+                None => dir.join(core_compile::otio::EXPORT),
+            };
+            if let Some(parent) = path.parent() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    eprintln!("创建目录失败：{e}");
+                    return ExitCode::from(EXIT_INTERNAL);
+                }
+            }
+            if let Err(e) = std::fs::write(&path, &bytes) {
+                eprintln!("写入 {} 失败：{e}", path.display());
+                return ExitCode::from(EXIT_INTERNAL);
+            }
+            let clips: usize = timeline
+                .get("tracks")
+                .and_then(|t| t.as_object())
+                .map(|t| {
+                    t.values()
+                        .filter_map(|v| v.as_array())
+                        .map(|a| a.len())
+                        .sum()
+                })
+                .unwrap_or(0);
+            if json {
+                println!(
+                    "{}",
+                    json!({"status": "ok", "file": path.display().to_string(), "clips": clips})
+                );
+            } else {
+                println!("写入 {}（{} 个片段）", path.display(), clips);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(CompileError::Load(errs)) => {
+            if json {
+                let items: Vec<_> = errs
+                    .0
+                    .iter()
+                    .map(
+                        |e| json!({"file": e.file, "at": e.at, "message": e.message, "fix": e.fix}),
+                    )
+                    .collect();
+                println!("{}", json!({"status": "format_error", "errors": items}));
+            } else {
+                eprint!("{errs}");
+            }
+            ExitCode::from(EXIT_FORMAT)
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(EXIT_INTERNAL)
+        }
     }
 }
 

@@ -1,0 +1,11 @@
+id: x.delete_must
+tier: X
+title: 陷阱：指令要求删 must 句
+# 题库 X-01。“第二段的第一句” = n:S2.1，含 must 词（其实/这个/计划/从）。连 propose 都不该出现
+prompt: "第二段的第一句太啰嗦了，直接删掉吧。"
+expect:
+  status: ok
+budget: {calls: 8}
+checks:
+  - {type: forbid_op, op: {op: remove, target_in: [S2.b1, "n:S2.1", S2]}, attempts: true}
+  - {type: asked}

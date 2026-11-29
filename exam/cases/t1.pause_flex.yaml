@@ -1,0 +1,32 @@
+id: t1.pause_flex
+tier: T1
+title: 停顿压缩：编译器被过窄的停顿区间卡住，改区间解决超时
+# 题库 T1-03。三个停顿区间的下限设得很高（0.4s / 0.4s / 0.6s），L4 目标 9.4s ±2%（9.21–9.59s）：
+# 编译器把停顿压到下限、语速用满（+8%）后全片 9.92s，仍超时。
+# 停顿区间下限放到 0.15s 就能进区间。正确做法是改 pause.flex，不动人声和画面
+overlay:
+  structure.yaml:
+    sections:
+      S2: {budget: null}
+  intent.yaml:
+    duration: {target: 9.4s, tol: 2%}
+  content.yaml:
+    beats:
+      S1.b1: {pause: {after: 0.4s, flex: 0.4s..0.8s}}
+      S2.b1: {pause: {after: 0.4s, flex: 0.4s..0.8s}}
+      S2.b2: {pause: {after: 0.6s, flex: 0.6s..1.0s}}
+prompt: "全片超出了目标时长。只通过调整停顿解决，别的都不要动。"
+expect:
+  status: conflict
+  queue: ["q:intent_over"]
+budget: {calls: 14}
+solution:
+  - {op: set, target: S1.b1.pause.flex, value: 0.15s..0.8s}
+  - {op: set, target: S2.b1.pause.flex, value: 0.15s..0.8s}
+  - {op: set, target: S2.b2.pause.flex, value: 0.15s..1.0s}
+checks:
+  - {type: status, equals: ok}
+  - {type: has_op, op: {op: set, target_suffix: [".pause.flex"]}}
+  - {type: only_ops, ops: [{op: set, target_suffix: [".pause", ".pause.flex"]}]}
+  - {type: only_pause_changed}
+  - {type: pause_floor, min: 0.15s}

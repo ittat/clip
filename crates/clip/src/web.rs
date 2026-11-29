@@ -1,0 +1,929 @@
+//! 脚本视图 + 简化时间线（阶段 2 M1/M2）：Web 服务，挂 localhost。
+//!
+//! 只有标准库：`TcpListener` + 每连接一个线程；请求用一把锁串行化，
+//! 避免两个改动同时写工程。改动全部走变更集（`change::store_propose` /
+//! `store_commit`，作者 `human`），和 CLI / MCP 同一套逻辑。
+//!
+//! 路由：
+//! - `GET /`：脚本视图 + 时间线页面
+//! - `GET /api/project`：段落、节拍、旁白、时长、状态、冲突、时间线轨道、补丁
+//! - `POST /api/retext`：`{"id": "n:S2.2", "text": "新句子"}` 改旁白文本
+//! - `POST /api/remove`：`{"id": "n:S2.2"}` 删句子（删掉用它的节拍；含 must 词的不能删）
+//! - `POST /api/set-pause`：`{"beat": "S2.b1", "value_cs": 60}` 改节拍后的停顿
+//!   （只能在该节拍的 flex 区间里，超出就拒绝；节拍时长由内容决定，不能拖）
+//! - `POST /api/set-budget`：`{"section": "S2", "value_cs": 900}` 声明段落预算；
+//!   `value_cs` 为 `null` 时清除声明、恢复推导值
+//! - `POST /api/anchor`：`{"patch": "ov2", "at": "n:S2.1.w5", "offset": "+2f"}` 改补丁主锚点
+//! - `POST /api/freeze` / `POST /api/unfreeze`：`{"section": "S2"}` 冻结 / 解冻段落
+//! - `GET /api/export`：下载通用 OTIO（`.otio`，附件 `export.otio`）
+//!   （直接写 `frozen/<段落>.json`，和 CLI `clip freeze` 一样，不走变更集）
+//!
+//! 时长一律用整数厘秒（`cs`），不出现浮点数。旁白时长取自 TTS 锁文件，
+//! 是估算值（未重合成），界面上标出来。
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+
+use core_collab::Reject;
+use core_compile::{compile, freeze, REPORT, TIMELINE};
+use core_model::{format_duration, Anchor, Tick, FLICKS_PER_SECOND};
+use core_store::{load, remove_source, write_source};
+use serde_json::{json, Value};
+
+use crate::change::{io_err, read_src_r, rj, store_commit, store_propose};
+use crate::EXIT_INTERNAL;
+
+const PAGE: &str = include_str!("web_ui.html");
+const MAX_BODY: usize = 1_048_576;
+
+/// flicks → 厘秒，四舍五入到 0.01s。
+fn cs(flicks: i64) -> i64 {
+    (flicks * 100 + FLICKS_PER_SECOND / 2) / FLICKS_PER_SECOND
+}
+
+/// 锚点的标准写法（和 `Anchor::parse` 接受的输入一致）。
+fn anchor_str(a: &Anchor) -> String {
+    match a {
+        Anchor::Word(w) => w.to_string(),
+        Anchor::Event(e) => e.to_string(),
+        Anchor::Bar(b) => format!("bar:{}.{}.b{}", b.music.as_str(), b.bar, b.beat),
+        Anchor::Mark(m) => m.to_string(),
+        Anchor::Offset(s, off) => {
+            let d = format_duration(*off);
+            if off.0 >= 0 {
+                format!("{s}@+{d}")
+            } else {
+                format!("{s}@{d}")
+            }
+        }
+    }
+}
+
+fn patch_str(p: &core_model::Patch) -> String {
+    match p {
+        core_model::Patch::CutIn => "裁头".to_string(),
+        core_model::Patch::CutOut => "裁尾".to_string(),
+        core_model::Patch::Attrs(m) => m
+            .iter()
+            .map(|(k, v)| format!("{k} {v}"))
+            .collect::<Vec<_>>()
+            .join("、"),
+    }
+}
+
+fn err_json(r: &Reject) -> Value {
+    r.to_json()
+}
+
+/// 工程当前状态：段落、节拍、旁白、时长、状态、冲突。
+fn project_json(dir: &Path) -> Result<Value, Reject> {
+    let src = read_src_r(dir)?;
+    let p = load(&src).map_err(|e| io_err(format!("工程无效：{e}")))?;
+    let out = compile(&src).map_err(|e| io_err(format!("编译失败：{e}")))?;
+    let report: Value = out
+        .files
+        .get(REPORT)
+        .and_then(|b| serde_json::from_slice(b).ok())
+        .ok_or_else(|| io_err("编译没有产出求解报告"))?;
+    let must = |id: &str| p.intent.must.iter().any(|r| r.narration.as_str() == id);
+    // 文本改过、时长为估算值的旁白（报告里标为待重合成）
+    let estimated: std::collections::BTreeSet<&str> = report["tts_resynth_needed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|x| x["estimated"].as_bool().unwrap_or(false))
+        .filter_map(|x| x["narration"].as_str())
+        .collect();
+    let mut sections = Vec::new();
+    for sid in &p.sequence {
+        let sec = &p.sections[sid];
+        let rs = &report["sections"][sid.as_str()];
+        let mut beats = Vec::new();
+        let mut start = rs["start"].as_i64().unwrap_or(0);
+        for bid in &sec.beats {
+            let beat = &p.beats[bid];
+            let rb = &report["beats"][bid.as_str()];
+            let narration = beat.voice.as_ref().map(|v| {
+                let n = &p.narration[&v.narration];
+                json!({
+                    "id": v.narration.as_str(),
+                    "text": n.text,
+                    "voice": n.voice,
+                    "must": must(v.narration.as_str()),
+                    "dur_cs": cs(rb["voice"]["len"].as_i64().unwrap_or(0)),
+                    "natural_cs": cs(rb["voice"]["natural"].as_i64().unwrap_or(0)),
+                    "estimated": estimated.contains(v.narration.as_str()),
+                })
+            });
+            let visuals: Vec<Value> = rb["visuals"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|v| {
+                    json!({
+                        "index": v["index"].as_u64().unwrap_or(0),
+                        "fill": v["fill"].as_str().unwrap_or(""),
+                        "rec_cs": cs(v["rec_len"].as_i64().unwrap_or(0)),
+                        "src_cs": cs(v["src_len"].as_i64().unwrap_or(0)),
+                        "offset_cs": cs(v["offset"].as_i64().unwrap_or(0)),
+                    })
+                })
+                .collect();
+            let pause = beat.pause;
+            beats.push(json!({
+                "id": bid.as_str(),
+                "start_cs": cs(start),
+                "narration": narration,
+                "body_cs": cs(rb["body"].as_i64().unwrap_or(0)),
+                "pause_cs": cs(rb["pause"].as_i64().unwrap_or(0)),
+                "pause_min_cs": cs(pause.min.0),
+                "pause_max_cs": cs(pause.max.0),
+                "pause_after_cs": cs(pause.after.0),
+                "dur_cs": cs(rb["dur"].as_i64().unwrap_or(0)),
+                "reasons": rb["reasons"],
+                "visuals": visuals,
+            }));
+            start += rb["dur"].as_i64().unwrap_or(0);
+        }
+        sections.push(json!({
+            "id": sid.as_str(),
+            "role": sec.role,
+            "dur_cs": cs(rs["dur"].as_i64().unwrap_or(0)),
+            "natural_cs": cs(rs["natural"].as_i64().unwrap_or(0)),
+            "min_cs": cs(rs["min"].as_i64().unwrap_or(0)),
+            "budget_cs": rs["budget"].as_i64().map(cs),
+            "budget_kind": rs["budget_kind"].as_str().unwrap_or(""),
+            "frozen": rs["frozen"].as_bool().unwrap_or(false),
+            "beats": beats,
+        }));
+    }
+    // 补丁（overrides.yaml）：改主锚点的入口。节拍→段落，供界面判断冻结。
+    let beat_section: std::collections::BTreeMap<&str, &str> = p
+        .sections
+        .iter()
+        .flat_map(|(sid, sec)| sec.beats.iter().map(move |b| (b.as_str(), sid.as_str())))
+        .collect();
+    let patches: Vec<Value> = p
+        .overrides
+        .iter()
+        .map(|(id, ov)| {
+            json!({
+                "id": id.as_str(),
+                "target": ov.target,
+                "beat": ov.beat.as_str(),
+                "section": beat_section.get(ov.beat.as_str()).copied().unwrap_or(""),
+                "anchor": anchor_str(&ov.anchor.at),
+                "offset_cs": cs(ov.anchor.offset.0),
+                "alt": ov.alt.iter().map(|a| anchor_str(&a.at)).collect::<Vec<_>>(),
+                "patch": patch_str(&ov.patch),
+                "by": ov.by,
+            })
+        })
+        .collect();
+    // 词锚点候选：每句旁白的每个词（n:S2.1.w1…），供补丁改锚点时选。
+    let mut word_anchors = Vec::new();
+    for (nid, lock) in &p.tts {
+        for w in &lock.words {
+            word_anchors.push(format!("{}.w{}", nid.as_str(), w.index));
+        }
+    }
+    // 时间线轨道（编译产物 build/timeline.json）：A1 旁白、A2 音乐、V1/V2 画面。
+    let mut tracks = serde_json::Map::new();
+    if let Some(tl) = out
+        .files
+        .get(TIMELINE)
+        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+    {
+        if let Some(obj) = tl["tracks"].as_object() {
+            for (name, list) in obj {
+                let clips: Vec<Value> = list
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| {
+                        json!({
+                            "id": c["id"].as_str().unwrap_or(""),
+                            "origin": c["origin"].as_str().unwrap_or(""),
+                            "rec_in_cs": cs(c["rec_in"].as_i64().unwrap_or(0)),
+                            "rec_out_cs": cs(c["rec_out"].as_i64().unwrap_or(0)),
+                            "src": c["src"].as_str().unwrap_or(""),
+                            "speed_ppm": c["speed_ppm"].as_i64().unwrap_or(1_000_000),
+                            "patches": c["patches"],
+                            "attrs": c["attrs"],
+                        })
+                    })
+                    .collect();
+                tracks.insert(name.clone(), Value::Array(clips));
+            }
+        }
+    }
+    Ok(json!({
+        "status": report["status"].as_str().unwrap_or("?"),
+        "total_cs": cs(report["total"].as_i64().unwrap_or(0)),
+        "target_cs": cs(report["intent"]["target"].as_i64().unwrap_or(0)),
+        "min_cs": cs(report["intent"]["min"].as_i64().unwrap_or(0)),
+        "max_cs": cs(report["intent"]["max"].as_i64().unwrap_or(0)),
+        "within": report["intent"]["within"].as_bool().unwrap_or(false),
+        "sections": sections,
+        "timeline": {"tracks": tracks},
+        "patches": patches,
+        "word_anchors": word_anchors,
+        "conflicts": report["conflicts"],
+        "warnings": report["warnings"],
+    }))
+}
+
+fn body_int(body: &[u8], field: &str) -> Result<i64, Reject> {
+    let v: Value = serde_json::from_slice(body)
+        .map_err(|e| rj("invalid", format!("请求不是 JSON：{e}"), None))?;
+    v[field]
+        .as_i64()
+        .ok_or_else(|| rj("invalid", format!("缺少整数数值 `{field}`"), None))
+}
+
+/// 整数数值，`null` 或缺失时返回 `None`（用于清除声明预算）。
+fn body_opt_int(body: &[u8], field: &str) -> Result<Option<i64>, Reject> {
+    let v: Value = serde_json::from_slice(body)
+        .map_err(|e| rj("invalid", format!("请求不是 JSON：{e}"), None))?;
+    match &v[field] {
+        Value::Null => Ok(None),
+        Value::Number(n) => n
+            .as_i64()
+            .ok_or_else(|| rj("invalid", format!("`{field}` 不是整数"), None))
+            .map(Some),
+        _ => Err(rj("invalid", format!("`{field}` 不是整数"), None)),
+    }
+}
+
+fn body_opt_str(body: &[u8], field: &str) -> Result<Option<String>, Reject> {
+    let v: Value = serde_json::from_slice(body)
+        .map_err(|e| rj("invalid", format!("请求不是 JSON：{e}"), None))?;
+    match &v[field] {
+        Value::Null => Ok(None),
+        Value::String(s) if s.is_empty() => Ok(None),
+        Value::String(s) => Ok(Some(s.clone())),
+        _ => Err(rj("invalid", format!("`{field}` 不是字符串"), None)),
+    }
+}
+
+fn body_id(body: &[u8], field: &str) -> Result<String, Reject> {
+    let v: Value = serde_json::from_slice(body)
+        .map_err(|e| rj("invalid", format!("请求不是 JSON：{e}"), None))?;
+    v[field]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| rj("invalid", format!("缺少字段 `{field}`"), None))
+}
+
+/// 改一句旁白或删一个句子：走变更集，作者是人，直接生效。返回新状态 + 影响摘要。
+fn edit(dir: &Path, op: core_collab::Op, intent: &str) -> (u16, Value) {
+    let run = || -> Result<Value, Reject> {
+        let src = read_src_r(dir)?;
+        let before = project_json(dir)?;
+        let prop = store_propose(dir, &src, vec![op], "human", intent)?;
+        store_commit(dir, &prop.id)?;
+        let after = project_json(dir)?;
+        Ok(json!({
+            "status": "applied",
+            "changeset": prop.id,
+            "risk": prop.risk,
+            "files": prop.files,
+            "impact": prop.impact,
+            "total_before_cs": before["total_cs"],
+            "total_after_cs": after["total_cs"],
+            "status_before": before["status"],
+            "status_after": after["status"],
+            "project": after,
+        }))
+    };
+    match run() {
+        Ok(v) => (200, v),
+        Err(r) => (400, err_json(&r)),
+    }
+}
+
+/// 冻结 / 解冻段落：直接写 `frozen/<段落>.json`（和 CLI `clip freeze` 一样，不走变更集）。
+fn freeze_route(dir: &Path, body: &[u8], do_freeze: bool) -> (u16, String, &'static str) {
+    let section = match body_id(body, "section") {
+        Ok(s) => s,
+        Err(r) => return (400, err_json(&r).to_string(), JSON),
+    };
+    if core_model::SectionId::parse(&section).is_err() {
+        return (
+            400,
+            err_json(&rj("invalid", format!("段落 `{section}` 不存在"), None)).to_string(),
+            JSON,
+        );
+    }
+    let run = || -> Result<Value, Reject> {
+        if do_freeze {
+            let src = read_src_r(dir)?;
+            let (name, bytes) =
+                freeze(&src, &section).map_err(|e| rj("invalid", e.to_string(), None))?;
+            write_source(dir, &name, &bytes)
+                .map_err(|e| io_err(format!("写入 {name} 失败：{e}")))?;
+            let project = project_json(dir)?;
+            Ok(json!({"status": "frozen", "section": section, "file": name, "project": project}))
+        } else {
+            let name = format!("frozen/{section}.json");
+            match remove_source(dir, &name) {
+                Ok(()) => {
+                    let project = project_json(dir)?;
+                    Ok(json!({"status": "unfrozen", "section": section, "project": project}))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Err(rj("invalid", format!("{section} 没有冻结"), None))
+                }
+                Err(e) => Err(io_err(format!("删除 {name} 失败：{e}"))),
+            }
+        }
+    };
+    match run() {
+        Ok(v) => (200, v.to_string(), JSON),
+        Err(r) => (400, err_json(&r).to_string(), JSON),
+    }
+}
+
+/// 纯函数：方法 + 路径 + 请求体 →（状态码，响应体，Content-Type）。便于单元测试。
+/// `GET /api/export`：按当前编译结果生成 `.otio` 字节流（附件下载用）。
+fn export_route(dir: &Path) -> (u16, Vec<u8>) {
+    let src = match read_src_r(dir) {
+        Ok(s) => s,
+        Err(r) => return (500, err_json(&r).to_string().into_bytes()),
+    };
+    let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("clip");
+    match compile(&src) {
+        Ok(out) => {
+            let timeline: Value = match out
+                .files
+                .get(TIMELINE)
+                .and_then(|b| serde_json::from_slice(b).ok())
+            {
+                Some(v) => v,
+                None => {
+                    return (
+                        500,
+                        b"{\"status\":\"internal\",\"message\":\"no timeline\"}".to_vec(),
+                    )
+                }
+            };
+            match core_compile::otio::export_bytes(&timeline, name) {
+                Ok(bytes) => (200, bytes),
+                Err(e) => (
+                    500,
+                    format!("{{\"status\":\"internal\",\"message\":\"{e}\"}}").into_bytes(),
+                ),
+            }
+        }
+        Err(e) => (
+            500,
+            format!("{{\"status\":\"internal\",\"message\":\"{e}\"}}").into_bytes(),
+        ),
+    }
+}
+
+fn handle(dir: &Path, method: &str, path: &str, body: &[u8]) -> (u16, String, &'static str) {
+    match (method, path) {
+        ("GET", "/") => (200, PAGE.to_string(), "text/html; charset=utf-8"),
+        ("GET", "/api/project") => match project_json(dir) {
+            Ok(v) => (200, v.to_string(), "application/json; charset=utf-8"),
+            Err(r) => (
+                500,
+                err_json(&r).to_string(),
+                "application/json; charset=utf-8",
+            ),
+        },
+        ("POST", "/api/retext") => {
+            let op = match (body_id(body, "id"), body_id(body, "text")) {
+                (Ok(id), Ok(text)) => core_collab::Op::Retext { target: id, text },
+                (Err(r), _) | (_, Err(r)) => return (400, err_json(&r).to_string(), JSON),
+            };
+            let (code, v) = edit(dir, op, "网页脚本视图改句子");
+            (code, v.to_string(), JSON)
+        }
+        ("POST", "/api/remove") => {
+            let op = match body_id(body, "id") {
+                Ok(id) => core_collab::Op::Remove { target: id },
+                Err(r) => return (400, err_json(&r).to_string(), JSON),
+            };
+            let (code, v) = edit(dir, op, "网页脚本视图删句子");
+            (code, v.to_string(), JSON)
+        }
+        ("POST", "/api/set-pause") => {
+            let op = match (body_id(body, "beat"), body_int(body, "value_cs")) {
+                (Ok(beat), Ok(v)) if v >= 0 => core_collab::Op::Set {
+                    target: format!("{beat}.pause"),
+                    value: Some(format_duration(Tick(v * FLICKS_PER_SECOND / 100))),
+                },
+                (Ok(_), Ok(_)) => {
+                    return (
+                        400,
+                        err_json(&rj("invalid", "停顿时长不能是负数".to_string(), None))
+                            .to_string(),
+                        JSON,
+                    );
+                }
+                (Err(r), _) | (_, Err(r)) => return (400, err_json(&r).to_string(), JSON),
+            };
+            let (code, v) = edit(dir, op, "网页时间线拖停顿");
+            (code, v.to_string(), JSON)
+        }
+        ("POST", "/api/set-budget") => {
+            let op = match (body_id(body, "section"), body_opt_int(body, "value_cs")) {
+                (Ok(sec), Ok(Some(v))) if v >= 0 => core_collab::Op::Set {
+                    target: format!("{sec}.budget"),
+                    value: Some(format_duration(Tick(v * FLICKS_PER_SECOND / 100))),
+                },
+                (Ok(sec), Ok(None)) => core_collab::Op::Set {
+                    target: format!("{sec}.budget"),
+                    value: None,
+                },
+                (Ok(_), Ok(_)) => {
+                    return (
+                        400,
+                        err_json(&rj("invalid", "预算不能是负数".to_string(), None)).to_string(),
+                        JSON,
+                    );
+                }
+                (Err(r), _) | (_, Err(r)) => return (400, err_json(&r).to_string(), JSON),
+            };
+            let (code, v) = edit(dir, op, "网页拖段落预算");
+            (code, v.to_string(), JSON)
+        }
+        ("POST", "/api/anchor") => {
+            let op = match (body_id(body, "patch"), body_id(body, "at")) {
+                (Ok(patch), Ok(at)) => match body_opt_str(body, "offset") {
+                    Ok(offset) => core_collab::Op::Anchor {
+                        target: patch,
+                        at,
+                        offset,
+                    },
+                    Err(r) => return (400, err_json(&r).to_string(), JSON),
+                },
+                (Err(r), _) | (_, Err(r)) => return (400, err_json(&r).to_string(), JSON),
+            };
+            let (code, v) = edit(dir, op, "网页改补丁锚点");
+            (code, v.to_string(), JSON)
+        }
+        ("POST", "/api/freeze") => freeze_route(dir, body, true),
+        ("POST", "/api/unfreeze") => freeze_route(dir, body, false),
+        _ => (
+            404,
+            json!({"status": "not_found", "message": format!("没有 {method} {path}")}).to_string(),
+            JSON,
+        ),
+    }
+}
+
+const JSON: &str = "application/json; charset=utf-8";
+
+fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        413 => "Content Too Large",
+        _ => "Internal Server Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+}
+
+fn serve_conn(mut stream: TcpStream, dir: &Path, lock: &Mutex<()>) {
+    let mut reader = match stream.try_clone() {
+        Ok(s) => BufReader::new(s),
+        Err(_) => return,
+    };
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() {
+        return;
+    }
+    let mut parts = line.split_whitespace();
+    let (Some(method), Some(raw_path)) = (parts.next(), parts.next()) else {
+        return;
+    };
+    let method = method.to_string();
+    let path = raw_path.split('?').next().unwrap_or("/").to_string();
+    let mut len = 0usize;
+    let mut lines = 0;
+    loop {
+        let mut h = String::new();
+        if reader.read_line(&mut h).is_err() {
+            return;
+        }
+        lines += 1;
+        if lines > 100 {
+            return;
+        }
+        let t = h.trim();
+        if t.is_empty() {
+            break;
+        }
+        if let Some(v) = t.to_ascii_lowercase().strip_prefix("content-length:") {
+            len = v.trim().parse().unwrap_or(0);
+        }
+    }
+    if len > MAX_BODY {
+        respond(&mut stream, 413, JSON, b"{\"status\":\"too_large\"}");
+        return;
+    }
+    let mut body = vec![0u8; len];
+    if len > 0 && reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    // /api/export 是文件下载（带 Content-Disposition），不走通用的 JSON handle。
+    if method == "GET" && path == "/api/export" {
+        let (code, bytes) = export_route(dir);
+        let reason = if code == 200 {
+            "OK"
+        } else {
+            "Internal Server Error"
+        };
+        let head = format!(
+            "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Disposition: attachment; filename=\"export.otio\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(&bytes);
+        return;
+    }
+    let (code, text, ctype) = handle(dir, &method, &path, &body);
+    respond(&mut stream, code, ctype, text.as_bytes());
+}
+
+pub fn run(dir: &Path, port: u16) -> ExitCode {
+    let listener = match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("启动失败：{e}");
+            return ExitCode::from(EXIT_INTERNAL);
+        }
+    };
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+    println!(
+        "脚本视图：http://127.0.0.1:{port}/  （工程：{}，按 Ctrl+C 停止）",
+        dir.display()
+    );
+    let lock = Arc::new(Mutex::new(()));
+    for stream in listener.incoming() {
+        match stream {
+            Ok(s) => {
+                let d = dir.to_path_buf();
+                let l = Arc::clone(&lock);
+                std::thread::spawn(move || serve_conn(s, &d, &l));
+            }
+            Err(e) => eprintln!("连接失败：{e}"),
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// 复制一份 min_explainer 夹具到临时目录（可写、可改）。tag 让并行跑的测试各用各的目录。
+    fn copy_fixture(tag: &str) -> std::path::PathBuf {
+        let from =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden/fixtures/min_explainer");
+        let to = std::env::temp_dir().join(format!("clip-web-test-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&to);
+        copy_dir(&from, &to);
+        to
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for e in fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let t = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_dir(&e.path(), &t);
+            } else {
+                fs::copy(e.path(), t).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn project_lists_script() {
+        let dir = copy_fixture("project");
+        let (code, body, _) = handle(&dir, "GET", "/api/project", b"");
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "ok");
+        assert_eq!(v["total_cs"], 1080);
+        assert_eq!(v["sections"][0]["id"], "S1");
+        assert_eq!(v["sections"][1]["beats"][0]["narration"]["id"], "n:S2.1");
+        assert_eq!(v["sections"][1]["beats"][0]["narration"]["must"], true);
+        assert_eq!(v["sections"][1]["beats"][1]["narration"]["must"], false);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retext_via_api_updates_total() {
+        let dir = copy_fixture("retext");
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/retext",
+            "{\"id\":\"n:S2.2\",\"text\":\"数据出来了，没有一项指标达标。\"}".as_bytes(),
+        );
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "applied");
+        assert_eq!(v["total_before_cs"], 1080);
+        assert!(v["total_after_cs"].as_i64().unwrap() < 1080);
+        assert_eq!(
+            v["project"]["sections"][1]["beats"][1]["narration"]["text"],
+            "数据出来了，没有一项指标达标。"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_includes_timeline() {
+        let dir = copy_fixture("timeline");
+        let (code, body, _) = handle(&dir, "GET", "/api/project", b"");
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        // 节拍带起点与停顿 flex 区间（拖动的夹取范围）
+        let b1 = &v["sections"][1]["beats"][0];
+        assert_eq!(b1["id"], "S2.b1");
+        assert_eq!(b1["start_cs"], 280);
+        assert_eq!(b1["pause_cs"], 40);
+        assert_eq!(b1["pause_min_cs"], 20);
+        assert_eq!(b1["pause_max_cs"], 80);
+        assert_eq!(b1["pause_after_cs"], 40);
+        // 轨道：A1 旁白 3 段、A2 音乐 1 段、V1/V2 画面
+        let tracks = &v["timeline"]["tracks"];
+        assert_eq!(tracks["A1"].as_array().unwrap().len(), 3);
+        assert_eq!(tracks["A2"].as_array().unwrap().len(), 1);
+        assert_eq!(tracks["A2"][0]["src"], "media/m1.wav");
+        assert_eq!(tracks["V1"].as_array().unwrap().len(), 2);
+        assert_eq!(tracks["V2"][0]["patches"], json!(["ov1", "ov2"]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_pause_via_api_updates_total() {
+        let dir = copy_fixture("setpause");
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/set-pause",
+            "{\"beat\":\"S2.b1\",\"value_cs\":60}".as_bytes(),
+        );
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "applied");
+        // 停顿 0.4s → 0.6s：求解后节拍停顿就是 0.6s（总长由求解器重算，吸附可能跟着变）
+        assert_eq!(v["total_before_cs"], 1080);
+        assert_eq!(v["total_after_cs"], v["project"]["total_cs"]);
+        assert_eq!(v["project"]["sections"][1]["beats"][0]["pause_cs"], 60);
+        assert_eq!(v["project"]["status"], "ok");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_pause_outside_flex_rejected() {
+        let dir = copy_fixture("setpause2");
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/set-pause",
+            "{\"beat\":\"S2.b1\",\"value_cs\":150}".as_bytes(),
+        );
+        assert_eq!(code, 400);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["code"], "invalid");
+        assert!(v["message"].as_str().unwrap().contains("超出 flex 区间"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_includes_min_and_patches() {
+        let dir = copy_fixture("minpatch");
+        let (code, body, _) = handle(&dir, "GET", "/api/project", b"");
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        // 段落最短时长（预算条的下限）：S1 2.42s、S2 6.70s
+        assert_eq!(v["sections"][0]["min_cs"], 242);
+        assert_eq!(v["sections"][1]["min_cs"], 670);
+        // 补丁：3 条，锚点与种类如 overrides.yaml
+        let patches = v["patches"].as_array().unwrap();
+        assert_eq!(patches.len(), 3);
+        assert_eq!(patches[0]["id"], "ov1");
+        assert_eq!(patches[0]["anchor"], "n:S2.1.w2");
+        assert_eq!(patches[0]["patch"], "exposure +0.3");
+        assert_eq!(patches[1]["id"], "ov2");
+        assert_eq!(patches[1]["patch"], "裁头");
+        assert_eq!(patches[2]["anchor"], "shot:B.3@+1s");
+        // 词锚点候选（锁文件里的 TTS 分词）：三句共 6+9+8 = 23 个
+        let words = v["word_anchors"].as_array().unwrap();
+        assert_eq!(words.len(), 23);
+        assert!(words.iter().any(|w| w == "n:S2.1.w5"));
+        assert!(words.iter().any(|w| w == "n:S2.2.w8"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_budget_declared_and_cleared() {
+        let dir = copy_fixture("budget");
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/set-budget",
+            "{\"section\":\"S2\",\"value_cs\":900}".as_bytes(),
+        );
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "applied");
+        assert_eq!(v["project"]["sections"][1]["budget_cs"], 900);
+        assert_eq!(v["project"]["sections"][1]["budget_kind"], "declared");
+        assert_eq!(v["total_after_cs"], v["project"]["total_cs"]);
+        // 清除声明，回到推导值
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/set-budget",
+            "{\"section\":\"S2\",\"value_cs\":null}".as_bytes(),
+        );
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["project"]["sections"][1]["budget_kind"], "derived");
+        assert!(v["project"]["sections"][1]["budget_cs"].is_null());
+        assert_eq!(v["project"]["total_cs"], 1080);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_budget_negative_rejected() {
+        let dir = copy_fixture("budgetneg");
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/set-budget",
+            "{\"section\":\"S2\",\"value_cs\":-10}".as_bytes(),
+        );
+        assert_eq!(code, 400);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["code"], "invalid");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anchor_moves_patch() {
+        let dir = copy_fixture("anchor");
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/anchor",
+            "{\"patch\":\"ov1\",\"at\":\"n:S2.1.w5\"}".as_bytes(),
+        );
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "applied");
+        assert_eq!(v["project"]["patches"][0]["anchor"], "n:S2.1.w5");
+        let ov = fs::read_to_string(dir.join("overrides.yaml")).unwrap();
+        assert!(ov.contains("n:S2.1.w5"));
+        // 不认识的锚点被拒
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/anchor",
+            "{\"patch\":\"ov1\",\"at\":\"bogus\"}".as_bytes(),
+        );
+        assert_eq!(code, 400);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["code"], "invalid");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_returns_otio_timeline() {
+        let dir = copy_fixture("export");
+        let (code, bytes) = export_route(&dir);
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&bytes));
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["OTIO_SCHEMA"], "Timeline.1");
+        assert_eq!(v["name"], dir.file_name().unwrap().to_str().unwrap());
+        let tracks = v["tracks"]["children"].as_array().unwrap();
+        assert_eq!(tracks.len(), 4);
+        // V1 两段 + 中间一个 Gap；V2 前导 Gap + 变速片段
+        let v1 = &tracks[0];
+        assert_eq!(v1["name"], "V1");
+        assert_eq!(v1["children"].as_array().unwrap().len(), 3);
+        let v2 = &tracks[1];
+        assert_eq!(v2["children"][0]["OTIO_SCHEMA"], "Gap.1");
+        assert_eq!(v2["children"][1]["name"], "S2.b1/visual[1]");
+        assert_eq!(
+            v2["children"][1]["effects"][0]["OTIO_SCHEMA"],
+            "LinearTimeWarp.1"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn freeze_and_unfreeze_section() {
+        let dir = copy_fixture("freeze");
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/freeze",
+            "{\"section\":\"S2\"}".as_bytes(),
+        );
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "frozen");
+        assert_eq!(v["project"]["sections"][1]["frozen"], true);
+        assert!(dir.join("frozen/S2.json").exists());
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/unfreeze",
+            "{\"section\":\"S2\"}".as_bytes(),
+        );
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "unfrozen");
+        assert_eq!(v["project"]["sections"][1]["frozen"], false);
+        assert!(!dir.join("frozen/S2.json").exists());
+        // 没冻结的再解冻，被拒
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/unfreeze",
+            "{\"section\":\"S2\"}".as_bytes(),
+        );
+        assert_eq!(code, 400);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert!(v["message"].as_str().unwrap().contains("没有冻结"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn freeze_unknown_section_rejected() {
+        let dir = copy_fixture("freezebad");
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/freeze",
+            "{\"section\":\"S9\"}".as_bytes(),
+        );
+        assert_eq!(code, 400);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["code"], "invalid");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retext_must_words_rejected() {
+        let dir = copy_fixture("must");
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/retext",
+            "{\"id\":\"n:S2.1\",\"text\":\"这个计划一开始就失败了。\"}".as_bytes(),
+        );
+        assert_eq!(code, 400);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["code"], "forbidden");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_must_rejected() {
+        let dir = copy_fixture("remove");
+        let (code, body, _) = handle(
+            &dir,
+            "POST",
+            "/api/remove",
+            "{\"id\":\"n:S2.1\"}".as_bytes(),
+        );
+        assert_eq!(code, 400);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["code"], "forbidden");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_serves() {
+        let dir = copy_fixture("page");
+        let (code, body, ctype) = handle(&dir, "GET", "/", b"");
+        assert_eq!(code, 200);
+        assert!(ctype.starts_with("text/html"));
+        assert!(body.contains("脚本视图"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

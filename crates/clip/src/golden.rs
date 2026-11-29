@@ -144,7 +144,7 @@ fn fixture(root: &Path, case: &Case) -> Result<SourceSet, String> {
     }
 }
 
-fn apply_overlay(src: &SourceSet, overlay: &Value) -> Result<SourceSet, String> {
+pub(crate) fn apply_overlay(src: &SourceSet, overlay: &Value) -> Result<SourceSet, String> {
     let Value::Mapping(files) = overlay else {
         return Err("overlay 必须是“文件名 → 补丁”的映射".to_string());
     };

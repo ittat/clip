@@ -130,3 +130,94 @@ pub fn remove_source(root: &Path, name: &str) -> io::Result<()> {
     check_writable_source(name)?;
     fs::remove_file(root.join(name))
 }
+
+/// 变更集生效时写回的源文件。冻结段和锁文件只能由各自的命令写，这里不允许。
+pub fn write_edited(root: &Path, name: &str, text: &str) -> io::Result<()> {
+    if !SOURCE_FILES.contains(&name) || name.starts_with("locks/") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("变更集不能写入 {name}"),
+        ));
+    }
+    let path = root.join(name);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(path, text)
+}
+
+/// `history/` 下的文件（变更集记录、待审阅的提案）。不属于源文件，不影响编译。
+fn history_path(root: &Path, name: &str) -> io::Result<std::path::PathBuf> {
+    let ok = name.starts_with("history/")
+        && !name.contains("..")
+        && !name.contains('\\')
+        && (name.ends_with(".json") || name.ends_with(".jsonl"));
+    if ok {
+        Ok(root.join(name))
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("只能写 history/*.json 或 *.jsonl：{name}"),
+        ))
+    }
+}
+
+pub fn write_history(root: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let path = history_path(root, name)?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(path, bytes)
+}
+
+/// 往 `history/*.jsonl` 追加一行（MCP 调用记录用）。
+pub fn append_history(root: &Path, name: &str, line: &str) -> io::Result<()> {
+    use std::io::Write;
+    let path = history_path(root, name)?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(f, "{line}")
+}
+
+pub fn read_history(root: &Path, name: &str) -> io::Result<Option<String>> {
+    match fs::read_to_string(history_path(root, name)?) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn remove_history(root: &Path, name: &str) -> io::Result<()> {
+    match fs::remove_file(history_path(root, name)?) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// `history/<dir>/` 下的文件名（不含 `.json`），排好序。
+pub fn list_history(root: &Path, dir: &str) -> io::Result<Vec<String>> {
+    let mut out = Vec::new();
+    match fs::read_dir(root.join("history").join(dir)) {
+        Ok(entries) => {
+            for e in entries {
+                let e = e?;
+                if !e.file_type()?.is_file() {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                if let Some(stem) = name.strip_suffix(".json") {
+                    out.push(stem.to_string());
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    out.sort();
+    Ok(out)
+}

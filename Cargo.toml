@@ -5,6 +5,7 @@ members = [
     "crates/core-store",
     "crates/core-solver",
     "crates/core-compile",
+    "crates/core-collab",
     "crates/clip",
 ]
 
@@ -18,6 +19,7 @@ core-model = { path = "crates/core-model" }
 core-store = { path = "crates/core-store" }
 core-solver = { path = "crates/core-solver" }
 core-compile = { path = "crates/core-compile" }
+core-collab = { path = "crates/core-collab" }
 serde = { version = "1", features = ["derive"] }
 # 不要开启 preserve_order：规范化输出依赖 Map 按键排序（CI 会检查）
 serde_json = "1"

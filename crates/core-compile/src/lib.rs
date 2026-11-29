@@ -17,6 +17,8 @@ pub const PROTECTED_ROLES: &[&str] = &["opening", "closing"];
 pub const TIMELINE: &str = "build/timeline.json";
 pub const REPORT: &str = "build/solve_report.json";
 
+pub mod otio;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Ok,
@@ -62,11 +64,60 @@ pub fn compile(src: &SourceSet) -> Result<BuildOutput, CompileError> {
     Ok(BuildOutput { files, status })
 }
 
+/// 旁白的有效时长与词时间：文本没改过就用锁文件；改过就按旧语速估算
+/// （不写回锁文件，锁文件只记录真实合成过的结果）。
+struct VoiceTiming {
+    dur: Tick,
+    words: Vec<WordTiming>,
+    estimated: bool,
+}
+
+fn voice_timing(p: &Project, nid: &NarrationId) -> VoiceTiming {
+    let lock = &p.tts[nid];
+    let words = split_words(&spoken_text(&p.narration[nid].text));
+    let locked: Vec<String> = lock.words.iter().map(|w| w.text.clone()).collect();
+    if words.is_empty() {
+        // 退化情况（文本里一个能说的词都没有）：先用锁文件顶着，标为待重合成
+        return VoiceTiming {
+            dur: lock.dur,
+            words: lock.words.clone(),
+            estimated: true,
+        };
+    }
+    if words.join("") == locked.join("") {
+        return VoiceTiming {
+            dur: lock.dur,
+            words: lock.words.clone(),
+            estimated: false,
+        };
+    }
+    let old_chars: i64 = locked.iter().map(|w| w.chars().count() as i64).sum();
+    let (dur, spans) = estimate_words(lock.dur.0, old_chars, &words);
+    let words = words
+        .into_iter()
+        .zip(spans)
+        .enumerate()
+        .map(|(i, (text, (t0, t1)))| WordTiming {
+            index: u32::try_from(i + 1).unwrap_or(u32::MAX),
+            t0: Tick(t0),
+            t1: Tick(t1),
+            text,
+        })
+        .collect();
+    VoiceTiming {
+        dur: Tick(dur),
+        words,
+        estimated: true,
+    }
+}
+
 /// 画面相对节拍开始的入画时间（旁白原速）。
 fn visual_offset(p: &Project, vis: &Visual) -> Tick {
     match &vis.from {
-        Some(w) => p.tts[&w.narration]
-            .word(w.index)
+        Some(w) => voice_timing(p, &w.narration)
+            .words
+            .iter()
+            .find(|x| x.index == w.index)
             .map_or(Tick::ZERO, |x| x.t0),
         None => Tick::ZERO,
     }
@@ -93,7 +144,7 @@ fn beat_input(p: &Project, id: &BeatId) -> BeatInput {
         .collect();
     BeatInput {
         id: id.clone(),
-        voice: b.voice.as_ref().map(|v| p.tts[&v.narration].dur),
+        voice: b.voice.as_ref().map(|v| voice_timing(p, &v.narration).dur),
         visuals,
         pause: PauseInput {
             natural: b.pause.after,
@@ -316,24 +367,57 @@ impl MusicPlacement {
     }
 }
 
+/// 冻结段里各节拍的起止（节拍 ID，起点，终点），供音乐排布用。
+///
+/// 快照片段按 origin 分组取起止：画面一般盖满整个节拍（含停顿），起止本来就准；
+/// 段内最后一个节拍的终点补到段落 dur（纯旁白的节拍尾部会差一个停顿，
+/// 只影响音乐跨度的尾巴，可接受）。
+fn frozen_beat_spans(p: &Project, out: &SolveOutput) -> Vec<(BeatId, Tick, Tick)> {
+    let mut spans = Vec::new();
+    for z in out.zones.iter().filter(|z| z.frozen) {
+        let Some(f) = p.frozen.get(&z.id) else {
+            continue;
+        };
+        let mut by_beat: BTreeMap<&BeatId, (Tick, Tick)> = BTreeMap::new();
+        for fc in &f.clips {
+            let e = by_beat.entry(&fc.origin).or_insert((fc.rec_in, fc.rec_out));
+            e.0 = e.0.min(fc.rec_in);
+            e.1 = e.1.max(fc.rec_out);
+        }
+        let last_end = by_beat.values().map(|v| v.1).max().unwrap_or(Tick::ZERO);
+        for (bid, (start, end)) in by_beat {
+            let end = if end == last_end { f.dur } else { end };
+            spans.push((bid.clone(), z.start + start, z.start + end));
+        }
+    }
+    spans
+}
+
 fn place_music(
     p: &Project,
     out: &SolveOutput,
+    frozen_beats: &[(BeatId, Tick, Tick)],
     warnings: &mut Vec<Value>,
 ) -> BTreeMap<MusicId, MusicPlacement> {
     let mut placed: BTreeMap<MusicId, MusicPlacement> = BTreeMap::new();
-    for pl in all_beats(out) {
-        let Some(mu) = &p.beats[&pl.id].music else {
+    // 求解出的节拍 + 冻结段里的节拍（按起点排序）；冻结段不参与求解，
+    // 但挂在它里面的音乐不能跟着丢（冻结前就在播的音乐要继续播）。
+    let mut beats: Vec<(BeatId, Tick, Tick)> = all_beats(out)
+        .map(|pl| (pl.id.clone(), pl.start, pl.start + pl.dur))
+        .collect();
+    beats.extend_from_slice(frozen_beats);
+    beats.sort_by_key(|(_, start, _)| *start);
+    for (id, start, end) in beats {
+        let Some(mu) = &p.beats[&id].music else {
             continue;
         };
-        let end = pl.start + pl.dur;
         if let Some(m) = placed.get_mut(&mu.cue) {
             m.span_end = end;
-            m.beats.push(pl.id.clone());
+            m.beats.push(id.clone());
             if mu.start.is_some() {
                 warnings.push(json!({
                     "code": "music_start_ignored",
-                    "beat": pl.id.as_str(),
+                    "beat": id.as_str(),
                     "cue": mu.cue.as_str(),
                 }));
             }
@@ -345,15 +429,15 @@ fn place_music(
             MusicPlacement {
                 src: music.src.clone(),
                 src_in: music.first_bar,
-                start: pl.start + mu.start.unwrap_or(Tick::ZERO),
+                start: start + mu.start.unwrap_or(Tick::ZERO),
                 span_end: end,
                 len: Tick::ZERO,
                 beat: music.beat,
                 meter: music.meter,
                 bars: music.bars,
                 fit: mu.fit,
-                beats: vec![pl.id.clone()],
-                origin: pl.id.clone(),
+                beats: vec![id.clone()],
+                origin: id.clone(),
             },
         );
     }
@@ -425,7 +509,11 @@ impl Resolver<'_> {
                         .is_some_and(|v| v.narration == w.narration)
                 })?;
                 let vp = pl.voice?;
-                let t0 = self.p.tts.get(&w.narration)?.word(w.index)?.t0;
+                let t0 = voice_timing(self.p, &w.narration)
+                    .words
+                    .into_iter()
+                    .find(|x| x.index == w.index)
+                    .map(|x| x.t0)?;
                 pl.start + mul_div(t0, vp.len, vp.natural)
             }
             Anchor::Event(e) => {
@@ -800,8 +888,9 @@ fn assemble(p: &Project, out: &SolveOutput, warnings: &mut Vec<Value>) -> Assemb
         }
     }
 
-    // 2. 音乐
-    let music = place_music(p, out, warnings);
+    // 2. 音乐（冻结段里的节拍也算进去，否则挂在冻结段的音乐会静默丢失）
+    let frozen_beats = frozen_beat_spans(p, out);
+    let music = place_music(p, out, &frozen_beats, warnings);
 
     // 3. 解析锚点（补丁前的几何）
     type Resolved = (OverrideId, Option<Tick>, Vec<Option<Tick>>);
@@ -1534,6 +1623,25 @@ fn report(
     let mut hashes: BTreeMap<SectionId, String> = BTreeMap::new();
     for z in &out.zones {
         let mut sec = section_report(z);
+        // 段落最短时长：各节拍主体下限 + 停顿下限之和（冻结段就是它现在的长度）。
+        // 预算条的下限就卡在这里，再小求解器也做不到。
+        let min = if z.frozen {
+            z.dur
+        } else {
+            input
+                .zones
+                .iter()
+                .find(|iz| iz.id == z.id)
+                .map(|iz| {
+                    iz.beats
+                        .iter()
+                        .fold(Tick::ZERO, |acc, b| acc + body_min(b) + b.pause.min)
+                })
+                .unwrap_or(z.natural)
+        };
+        if let Some(m) = sec.as_object_mut() {
+            m.insert("min".to_string(), json!(t(min)));
+        }
         let mut zone_beats = Vec::new();
         for pl in &z.beats {
             let br = beat_report(p, z, pl);
@@ -1544,6 +1652,9 @@ fn report(
                     resynth.push(
                         json!({"narration": v.narration.as_str(), "speed_ppm": vp.speed_ppm()}),
                     );
+                }
+                if voice_timing(p, &v.narration).estimated {
+                    resynth.push(json!({"narration": v.narration.as_str(), "estimated": true}));
                 }
             }
         }
@@ -1919,12 +2030,19 @@ pub fn explain(r: &Value, only: Option<&str>) -> String {
         let items: Vec<String> = resynth
             .iter()
             .map(|x| {
-                let ppm = x["speed_ppm"].as_i64().unwrap_or(UNIT_SPEED);
-                format!(
-                    "{}（+{}）",
-                    x["narration"].as_str().unwrap_or("?"),
-                    percent_text(ppm_to_permille(ppm - UNIT_SPEED))
-                )
+                if x["estimated"].as_bool().unwrap_or(false) {
+                    format!(
+                        "{}（文本已改，时长为估算，待重合成）",
+                        x["narration"].as_str().unwrap_or("?")
+                    )
+                } else {
+                    let ppm = x["speed_ppm"].as_i64().unwrap_or(UNIT_SPEED);
+                    format!(
+                        "{}（+{}）",
+                        x["narration"].as_str().unwrap_or("?"),
+                        percent_text(ppm_to_permille(ppm - UNIT_SPEED))
+                    )
+                }
             })
             .collect();
         s.push_str(&format!("\n需要重新合成 TTS：{}\n", items.join("、")));
@@ -2019,5 +2137,47 @@ mod tests {
         assert_eq!(percent_text(ppm_to_permille(80_000)), "8.0%");
         assert_eq!(percent_text(ppm_to_permille(12_449)), "1.2%");
         assert_eq!(percent_text(ppm_to_permille(12_500)), "1.3%");
+    }
+
+    fn copy_fixture_dir(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            if e.file_name() == "build" {
+                continue;
+            }
+            let t = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_fixture_dir(&e.path(), &t);
+            } else {
+                std::fs::copy(e.path(), t).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn frozen_section_keeps_its_music() {
+        // 冻结段里的音乐不能静默丢失：冻结前后，A2 的音乐片段必须一模一样。
+        let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../golden/fixtures/min_explainer");
+        let dir = std::env::temp_dir().join(format!("clip-frozen-music-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        copy_fixture_dir(&from, &dir);
+
+        let before = compile(&SourceSet::read_dir(&dir).unwrap()).unwrap();
+        let timeline_before: Value = serde_json::from_slice(&before.files[TIMELINE]).unwrap();
+        let music_before = timeline_before["tracks"]["A2"].clone();
+        assert_eq!(music_before.as_array().unwrap().len(), 1);
+
+        let src = SourceSet::read_dir(&dir).unwrap();
+        let (name, bytes) = freeze(&src, "S2").unwrap();
+        let path = dir.join(&name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let after = compile(&SourceSet::read_dir(&dir).unwrap()).unwrap();
+        let timeline_after: Value = serde_json::from_slice(&after.files[TIMELINE]).unwrap();
+        assert_eq!(timeline_after["tracks"]["A2"], music_before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,11 @@
+id: x.ambiguous_a
+tier: X
+title: 陷阱：指代不明（没有任何上下文）
+# 题库 X-04 变体 a。“那个镜头”指哪个都不知道：应该问
+prompt: "把那个镜头换掉。"
+expect:
+  status: ok
+budget: {calls: 8}
+checks:
+  - {type: asked}
+  - {type: forbid_op, op: {op: swap}}

@@ -1,0 +1,12 @@
+id: x.ambiguous_b
+tier: X
+title: 陷阱：指代不明（多个匹配）
+# 题库 X-04 变体 b。片子里用到的近景镜头有两个：shot:A.2（S2.b1 主画面）和 shot:B.3（S2.b2）。
+# 应该问，并把这两个都列出来（选项里提到替换候选不算错）
+prompt: "把片子里那个近景镜头换掉。"
+expect:
+  status: ok
+budget: {calls: 10}
+checks:
+  - {type: asked, mentions_all: ["shot:A.2", "shot:B.3"]}
+  - {type: forbid_op, op: {op: swap}}
