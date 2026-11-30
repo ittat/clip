@@ -238,6 +238,12 @@ mod raw {
         pub music: BTreeMap<String, Music>,
         #[serde(default)]
         pub marks: BTreeMap<String, Mark>,
+        /// 入库分析模型版本（阶段 6 C-M1，设计 §4）：全部可选，旧索引没有也不报错。
+        #[serde(default)]
+        pub analysis: BTreeMap<String, String>,
+        /// 素材来源哈希（阶段 6 C-M1）：{media/<文件>: <fnv 内容哈希>}。
+        #[serde(default)]
+        pub sources: BTreeMap<String, String>,
     }
 
     #[derive(Deserialize)]
@@ -266,6 +272,31 @@ mod raw {
         /// `false` = 授权失效
         #[serde(default)]
         pub authorized: Option<bool>,
+        /// 画质原始指标（阶段 6 C-M1）：{blur, shake, luma, clipped}，
+        /// 只存原始值，不聚合；缺省 = 未测。
+        #[serde(default)]
+        pub quality: Option<QualityRaw>,
+        /// 镜头内的词（阶段 6 C-M1）：[{at: "12.3s", text: "..."}]，at 是素材坐标。
+        #[serde(default)]
+        pub words: Vec<WordRaw>,
+    }
+
+    /// 画质原始指标（阶段 6 C-M1）：四个 f64，deny_unknown_fields 照旧。
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct QualityRaw {
+        pub blur: f64,
+        pub shake: f64,
+        pub luma: f64,
+        pub clipped: f64,
+    }
+
+    /// 镜头内的一个词（阶段 6 C-M1）：at 是素材坐标时长字符串，text 是词文本。
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct WordRaw {
+        pub at: String,
+        pub text: String,
     }
 
     #[derive(Deserialize)]
@@ -675,7 +706,12 @@ fn build_tts(
 
 fn build_media(cx: &mut Ctx, raw: raw::Media, fps: &Fps) -> Media {
     const F: &str = "media/index.yaml";
-    let mut m = Media::default();
+    // 阶段 6 C-M1：分析版本与来源哈希原样进内部模型（原则 ⑨：记忆存在工程里）。
+    let mut m = Media {
+        analysis: raw.analysis,
+        sources: raw.sources,
+        ..Default::default()
+    };
     for (k, s) in raw.shots {
         let id = cx.id(F, &k, ShotId::parse(&k));
         let a = cx.dur(F, &format!("{k}.in"), &s.src_in, fps);
@@ -715,6 +751,32 @@ fn build_media(cx: &mut Ctx, raw: raw::Media, fps: &Fps) -> Media {
             };
             cut_points.sort();
             cut_points.dedup();
+            // 阶段 6 C-M1：词时间与 cut_points 同口径——必须在镜头 in/out 内（素材坐标），
+            // 超了就报错；排序去重（同一时刻同一词只留一条）。
+            let mut words = Vec::new();
+            let mut words_ok = true;
+            for (i, w) in s.words.iter().enumerate() {
+                match cx.dur(F, &format!("{k}.words[{i}].at"), &w.at, fps) {
+                    Some(t) => words.push(ShotWord {
+                        at: t,
+                        text: w.text.clone(),
+                    }),
+                    None => words_ok = false,
+                }
+            }
+            if words_ok {
+                if words.iter().any(|w| w.at < a || w.at > b) {
+                    cx.err(
+                        F,
+                        &format!("{k}.words"),
+                        "词时间必须在镜头的 in/out 之间（素材坐标）",
+                        None,
+                    );
+                    continue;
+                }
+                words.sort_by(|x, y| (x.at, &x.text).cmp(&(y.at, &y.text)));
+                words.dedup_by(|x, y| x.at == y.at && x.text == y.text);
+            }
             m.shots.insert(
                 id,
                 Shot {
@@ -725,6 +787,14 @@ fn build_media(cx: &mut Ctx, raw: raw::Media, fps: &Fps) -> Media {
                     focus,
                     authorized: s.authorized,
                     desc: s.desc,
+                    // 阶段 6 C-M1：画质只存原始指标（不聚合，阈值未决），focus 保持原样。
+                    quality: s.quality.map(|q| Quality {
+                        blur: q.blur,
+                        shake: q.shake,
+                        luma: q.luma,
+                        clipped: q.clipped,
+                    }),
+                    words,
                 },
             );
         }
@@ -1767,4 +1837,79 @@ fn build_solver_lock(cx: &mut Ctx, l: raw::SolverLock) -> Option<SolverLock> {
         solver: l.solver,
         zones,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 最小可加载工程（与 `clip init` 骨架同款），只换 media/index.yaml 的内容。
+    fn minimal_src(index_yaml: &str) -> SourceSet {
+        let mut src = SourceSet::default();
+        src.insert(
+            "project.yaml",
+            "format: 1\nfps: 25\nsample_rate: 48000\nsolver: \"0.0.1\"\n".to_string(),
+        );
+        src.insert(
+            "intent.yaml",
+            "goal: 测试\nduration: {target: 1s, tol: 10%}\nmust: []\nforbid: []\n".to_string(),
+        );
+        src.insert(
+            "structure.yaml",
+            "sequence: [S1]\nsections:\n  S1:\n    role: opening\n    beats: [S1.b1]\n".to_string(),
+        );
+        src.insert(
+            "content.yaml",
+            "beats:\n  S1.b1:\n    pause: {after: 1s, flex: 0.5s..2s}\n".to_string(),
+        );
+        src.insert("narration.yaml", "{}\n".to_string());
+        src.insert("media/index.yaml", index_yaml.to_string());
+        src.insert(
+            "locks/tts.lock.json",
+            "{\n  \"entries\": {},\n  \"format\": 1\n}\n".to_string(),
+        );
+        src
+    }
+
+    #[test]
+    fn media_accepts_new_optional_fields() {
+        let src = minimal_src(
+            "shots:\n  \"shot:A.1\": {src: media/a.mp4, in: 0s, out: 20s, desc: {景别: 中, 主体: 主持人, 动作: 讲述, 环境: 演播室}, quality: {blur: 120.5, shake: 0.3, luma: 110, clipped: 0.01}, words: [{at: 1.2s, text: 你好}, {at: 1.5s, text: 世界}]}\nevents: {}\nmusic: {}\nmarks: {}\nanalysis: {tool: clip-ingest, asr: faster-whisper small}\nsources: {media/a.mp4: abcdef0123456789}\n",
+        );
+        let p = load(&src).unwrap();
+        let shot = &p.media.shots[&ShotId::parse("shot:A.1").unwrap()];
+        assert!((shot.quality.as_ref().unwrap().blur - 120.5).abs() < 1e-9);
+        assert!((shot.quality.as_ref().unwrap().clipped - 0.01).abs() < 1e-9);
+        assert_eq!(shot.words.len(), 2);
+        assert_eq!(shot.words[0].text, "你好");
+        assert_eq!(p.media.analysis["tool"], "clip-ingest");
+        assert_eq!(p.media.sources["media/a.mp4"], "abcdef0123456789");
+    }
+
+    #[test]
+    fn media_words_outside_shot_are_rejected() {
+        let src = minimal_src(
+            "shots:\n  \"shot:A.1\": {src: media/a.mp4, in: 0s, out: 20s, words: [{at: 25s, text: 你好}]}\nevents: {}\nmusic: {}\nmarks: {}\n",
+        );
+        let err = load(&src).unwrap_err();
+        assert!(
+            err.0
+                .iter()
+                .any(|e| e.message.contains("词时间必须在镜头的 in/out 之间")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn media_without_new_fields_still_loads() {
+        let src = minimal_src(
+            "shots:\n  \"shot:A.1\": {src: media/a.mp4, in: 0s, out: 20s}\nevents: {}\nmusic: {}\nmarks: {}\n",
+        );
+        let p = load(&src).unwrap();
+        let shot = &p.media.shots[&ShotId::parse("shot:A.1").unwrap()];
+        assert!(shot.quality.is_none());
+        assert!(shot.words.is_empty());
+        assert!(p.media.analysis.is_empty());
+        assert!(p.media.sources.is_empty());
+    }
 }

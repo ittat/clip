@@ -1,0 +1,1050 @@
+//! 入库（阶段 6 C-M1，设计 §4）：`clip ingest <工程目录> <视频/音乐文件>...`。
+//!
+//! 链路：ffmpeg 镜头切分 → faster-whisper 转写（词级时间戳）→ 逐镜头 VLM 描述
+//! → 画质评分 → 可剪点与事件锚点 → 写 `media/index.yaml`（不再手写）。
+//! 音乐文件入库时算节拍与小节线（供 §6.9 music.snap）。
+//!
+//! 分工（各写自己的文件，互不碰）：
+//! - `segments`：ffmpeg 切分/抽帧、ASR、可剪点、事件、画质原始指标。
+//! - `vlm`：Nemotron 视觉模型 provider 包（Magpie 免费档）。
+//! - `music`：音乐节拍检测（numpy 谱通量 + 自相关，`scripts/music_beats.py`）。
+//! - `index`：`media/index.yaml` 生成与重跑合并。
+//! - 本文件（`mod`）：编排 `run_ingest` + 共享类型 + 确定性 helpers。
+//!
+//! 原则（设计 §1）：③ 看是一次性成本——重跑同一份素材直接复用旧结果，
+//! 不重复调模型；④ 能确定的事交给程序——ID、归一化、合并规则全是确定函数；
+//! ⑤ 每条事实只有一个主人——描述只进 index，锚点只按素材坐标。
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::json;
+
+use self::index::{IndexEvent, IndexMark, IndexMusic, IndexShot, IndexWord};
+
+pub mod index;
+pub mod music;
+pub mod segments;
+pub mod vlm;
+
+/// 一个镜头的入库草稿（segments 产，vlm 填 desc，index 落盘）。
+#[derive(Clone, Debug, Default)]
+pub struct ShotDraft {
+    /// 复制进工程后的相对路径，如 `media/arkansas_hailstorm.mp4`。
+    pub src_file: String,
+    /// 文件词干（清洗后），如 `arkansas_hailstorm`。
+    pub stem: String,
+    /// 镜头序号（从 1 起，按时间顺序）。
+    pub index: usize,
+    pub start_s: f64,
+    pub end_s: f64,
+    /// 抽帧路径（3 帧，25%/50%/75% 处，768px 宽 JPEG），vlm 用。
+    pub frames: Vec<PathBuf>,
+    /// 画面简述（景别/主体/动作/环境）。无 VLM 且无人填时为空。
+    pub desc: BTreeMap<String, String>,
+    pub desc_source: DescSource,
+    /// 该镜头内的词（素材坐标秒，whisper 词级时间戳）。
+    pub words: Vec<WordDraft>,
+    /// 可剪点（素材坐标秒，升序）：ASR 停顿中点。
+    pub cut_points_s: Vec<f64>,
+    /// 事件锚点（不含人工标记）。
+    pub events: Vec<EventDraft>,
+    /// 画质原始指标（不做 0-1 聚合，阈值未决——见 index.rs 注释）。
+    pub quality: Quality,
+}
+
+/// 描述的来源（原则 5：描述只有一个主人，写进索引备查）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DescSource {
+    /// VLM 填的。
+    Vlm,
+    /// 人工填的（--desc 文件）。
+    Manual,
+    /// 没填。
+    #[default]
+    None,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WordDraft {
+    pub text: String,
+    pub start_s: f64,
+    pub end_s: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct EventDraft {
+    /// 事件种别：C-M1 只出 `pause`（ASR 停顿，声音事件）；
+    /// `action_end`（动作结束点）无确定检测手段，列为未决，不硬编。
+    pub kind: String,
+    /// 素材坐标秒。
+    pub at_s: f64,
+}
+
+/// 画质原始指标（segments 实测，不聚合、不分档）。
+#[derive(Clone, Debug, Default)]
+pub struct Quality {
+    /// 清晰度：拉普拉斯方差（越大越清晰），每镜头取抽帧中位数。
+    pub blur: f64,
+    /// 抖动：相邻采样帧平均绝对差（越大越抖）。
+    pub shake: f64,
+    /// 曝光：平均亮度 0-255。
+    pub luma: f64,
+    /// 过曝/欠曝：亮度 <8 或 >247 的像素占比 0-1。
+    pub clipped: f64,
+}
+
+/// 音乐入库草稿（music 产，index 落盘）。
+#[derive(Clone, Debug)]
+pub struct MusicDraft {
+    pub src_file: String,
+    pub bpm: u32,
+    /// 拍号：C-M1 只认 4/4（检测拍号超出范围，列为未决）。
+    pub meter: u32,
+    pub first_bar_s: f64,
+    pub bars: u32,
+    /// 检测置信度（自相关峰 prominence，相对值）：低于阈值时不写音乐条目。
+    // 合同字段：music 侧产、D 的单测断言；编排侧只认 Ok/Err（置信度门在 D 侧，
+    // confidence < 2.0 直接 Err），这里不读它。
+    #[allow(dead_code)]
+    pub confidence: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct IngestOptions {
+    /// 不调 VLM（离线/无密钥时）：desc 留空或只用 --desc。
+    pub no_vlm: bool,
+    /// 人工描述文件（JSON：{"shot:<stem>.<n>": {"景别":..,"主体":..,"动作":..,"环境":..}}）。
+    pub desc_file: Option<PathBuf>,
+    /// 人工标记文件（YAML/JSON 列表：{at: "12.3s", label: goal, by: human}，时间是源文件内秒）。
+    pub marks_file: Option<PathBuf>,
+    /// 音乐 BPM 人工指定（检测不可靠时的兜底）。
+    pub bpm: Option<u32>,
+    /// 强制重跑全流程（缺省：同一份素材直接复用旧结果）。
+    pub force: bool,
+}
+
+/// FNV-1a 64 位（resynth.rs 同款思路）：文件内容哈希，16 位 hex。
+/// 用途：重跑判定（同一份素材直接复用）与同名不同文件消歧。只做变更检测，不做安全用途。
+pub fn fnv_hash_hex(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+/// 文件词干清洗成 ID 安全字符：小写 ASCII 字母数字下划线，其余变 `_`，
+/// 首字符非字母时补 `m`，空时为 `media`。确定函数，同名输入同名输出。
+pub fn sanitize_stem(raw: &str) -> String {
+    let mut out = String::new();
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let out = out.trim_matches('_').to_string();
+    if out.is_empty() {
+        return "media".to_string();
+    }
+    if out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("m{out}")
+    } else {
+        out
+    }
+}
+
+/// 镜头 ID：`shot:<stem>.<n>`（n 从 1 起）。同名不同文件时 C-M1 的 index
+/// 在 stem 后加 `-<hash 前 8 位>` 再编号（见 index.rs）。
+pub fn shot_id(stem: &str, n: usize) -> String {
+    format!("shot:{stem}.{n}")
+}
+
+/// 事件 ID：`ev:<stem>.<n>.<k>`（k 从 1 起，按时间顺序）。
+/// 与现有 `ev:B.2.1`（shot 后缀 + 序号）同一写法。
+pub fn event_id(stem: &str, shot_n: usize, k: usize) -> String {
+    format!("ev:{stem}.{shot_n}.{k}")
+}
+
+/// 标记 ID：`mk:<stem>.<n>.<label>`（D-9：marks 表，`{shot, at, by}`）。
+pub fn mark_id(stem: &str, shot_n: usize, label: &str) -> String {
+    format!("mk:{stem}.{shot_n}.{label}")
+}
+
+/// 秒数写进 YAML 的格式：两位小数去尾零（`20s`、`4.48s`、`0.65s`）。
+/// 与现有 index.yaml（`in: 20s`、`at: 4.48s`）同一写法。
+// 骨架原有函数，逻辑不动：十进制舍入是入库边界的显示格式，不是求解器状态，
+// 浮点运算只出现在这里（与 music.rs 的模块级 allow 同一口径）。
+#[allow(clippy::float_arithmetic, clippy::float_cmp)]
+pub fn fmt_dur(s: f64) -> String {
+    let v = (s * 100.0).round() / 100.0;
+    if v == v.trunc() {
+        format!("{}s", v as i64)
+    } else {
+        let t = format!("{v:.2}");
+        format!("{}s", t.trim_end_matches('0').trim_end_matches('.'))
+    }
+}
+
+/// 景别归一化（验收毛边 1：模型 9/10 写双字口语）。
+/// `远景→远、全景→全、中景→中、近景→近、特写→特写`；单字原样；其余返回 None。
+/// 确定函数，vlm 与人工描述共用同一入口（原则 5：归一化只有一个主人）。
+pub fn normalize_scale(s: &str) -> Option<&'static str> {
+    match s.trim() {
+        "远" | "远景" => Some("远"),
+        "全" | "全景" => Some("全"),
+        "中" | "中景" => Some("中"),
+        "近" | "近景" => Some("近"),
+        "特写" => Some("特写"),
+        _ => None,
+    }
+}
+
+/// VLM 免费档限流 20 次/分钟：镜头之间至少间隔 4 秒。
+const VLM_SLEEP: Duration = Duration::from_secs(4);
+
+/// 人工标记文件里的一项（at 是源文件内秒）。
+#[derive(Clone, Debug)]
+struct ManualMark {
+    at_s: f64,
+    label: String,
+    by: String,
+}
+
+/// 一个输入文件的处理结果（合并阶段再写进现有索引）。
+struct FileOutcome {
+    src_rel: String,
+    hash: String,
+    reused: bool,
+    /// 本轮是否新跑了视频（决定 analysis 的 vlm 键留不留）。
+    fresh_video: bool,
+    shots: Vec<IndexShot>,
+    music: Option<IndexMusic>,
+    marks: Vec<IndexMark>,
+}
+
+/// 入库编排（设计 §4）：复制素材 → 切分/ASR → VLM 描述 → 人工描述/标记 →
+/// 合并写盘。原则 ③：同一份素材重跑直接复用旧结果；原则 ④：ID、归一化、
+/// 合并规则全是确定函数；原则 ⑤：描述只有一个主人，人工优先于 VLM；
+/// 原则 ⑨：分析版本与来源哈希写进索引，记忆存在工程里。
+///
+/// 错误分两类（main.rs 按前缀映射退出码）：`输入错误：…` 是用户给的东西
+/// 有问题（文件读不到、无音视频流、label/描述不合法），其余是内部错误。
+pub fn run_ingest(
+    dir: &Path,
+    files: &[PathBuf],
+    opts: &IngestOptions,
+) -> Result<serde_json::Value, String> {
+    if files.is_empty() {
+        return Err("输入错误：没有给入库文件".to_string());
+    }
+    // 1. 工程目录没有 project.yaml 时，用 main.rs 的 INIT_FILES 骨架初始化
+    // （原则 ⑤：骨架只有一个主人，这里不重复写骨架内容）。
+    if !dir.join("project.yaml").exists() {
+        for (name, text) in crate::INIT_FILES {
+            let path = dir.join(name);
+            if path.exists() {
+                continue;
+            }
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建目录 {} 失败：{e}", parent.display()))?;
+            }
+            std::fs::write(&path, text)
+                .map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
+        }
+    }
+    std::fs::create_dir_all(dir.join("media"))
+        .map_err(|e| format!("创建 {} 失败：{e}", dir.join("media").display()))?;
+
+    let mut existing = index::read_existing(dir)?;
+    let manual_desc = match &opts.desc_file {
+        Some(p) => Some(read_manual_desc(p)?),
+        None => None,
+    };
+    let manual_marks = match &opts.marks_file {
+        Some(p) => Some(read_manual_marks(p)?),
+        None => None,
+    };
+    // VLM provider 只建一次（失败不中断整批：描述留空并记 warning）。
+    let mut warnings: Vec<String> = Vec::new();
+    let mut vlm_provider = None;
+    if !opts.no_vlm && self::vlm::available() {
+        match self::vlm::VlmProvider::from_env() {
+            Ok(p) => vlm_provider = Some(p),
+            Err(e) => warnings.push(format!("VLM 初始化失败（{e}），描述留空")),
+        }
+    }
+    if !opts.no_vlm && !self::vlm::available() {
+        warnings.push("VLM 不可用（未配置 Magpie 密钥），描述留空".to_string());
+    }
+
+    let mut next_music_n: u32 = existing
+        .music
+        .keys()
+        .filter_map(|id| id.strip_prefix('M'))
+        .filter_map(|n| n.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let mut vlm_calls = 0usize;
+    let mut used_vlm = false;
+    let mut outcomes: Vec<FileOutcome> = Vec::new();
+    let mut seen: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    let mut seq = 0usize;
+
+    for file in files {
+        if !seen.insert(file.clone()) {
+            continue; // 同一个文件给两次只跑一次
+        }
+        // 2. 读字节算哈希；复制进 dir/media/（同名不同内容改名，同名同内容直接用）。
+        let bytes = std::fs::read(file)
+            .map_err(|e| format!("输入错误：读 {} 失败：{e}", file.display()))?;
+        let hash = fnv_hash_hex(&bytes);
+        let orig_name = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("输入错误：文件名不是合法 UTF-8：{}", file.display()))?
+            .to_string();
+        let file_stem = file
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("输入错误：文件名不是合法 UTF-8：{}", file.display()))?
+            .to_string();
+        let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let media_dir = dir.join("media");
+        let mut dest_name = orig_name.clone();
+        let dest = media_dir.join(&dest_name);
+        if dest.exists() {
+            let old =
+                std::fs::read(&dest).map_err(|e| format!("读 {} 失败：{e}", dest.display()))?;
+            if fnv_hash_hex(&old) != hash {
+                // 同名不同内容：改名 <stem>-<hash 前 8 位>.<ext>
+                dest_name = if ext.is_empty() {
+                    format!("{file_stem}-{}", &hash[..8])
+                } else {
+                    format!("{file_stem}-{}.{ext}", &hash[..8])
+                };
+                let dest2 = media_dir.join(&dest_name);
+                if dest2.exists() {
+                    let old2 = std::fs::read(&dest2)
+                        .map_err(|e| format!("读 {} 失败：{e}", dest2.display()))?;
+                    if fnv_hash_hex(&old2) != hash {
+                        return Err(format!(
+                            "输入错误：{} 与工程里已有的 {} 内容不同且重命名目标也已占用",
+                            file.display(),
+                            dest2.display()
+                        ));
+                    }
+                } else {
+                    std::fs::copy(file, &dest2)
+                        .map_err(|e| format!("复制到 {} 失败：{e}", dest2.display()))?;
+                }
+            }
+            // 同名同内容：直接用，不复制
+        } else {
+            std::fs::copy(file, &dest)
+                .map_err(|e| format!("复制到 {} 失败：{e}", dest.display()))?;
+        }
+        let src_rel = format!("media/{dest_name}");
+        let stem = sanitize_stem(&file_stem);
+        // ID 用词干：同名不同内容时加 _<hash 前 8 位>。不用连字符：
+        // ShotId/MarkId 只接受字母数字下划线（core-model id.rs 的 is_word），
+        // 连字符会让加载器拒绝整个索引，所以这里用下划线。
+        let renamed = dest_name != orig_name;
+        let id_stem = if renamed {
+            format!("{stem}_{}", &hash[..8])
+        } else {
+            stem.clone()
+        };
+        let media_path = media_dir.join(&dest_name);
+
+        // 7. 合并判定（原则 ③）：哈希一致就复用旧条目，跳过 2–5 步。
+        if !opts.force && existing.sources.get(&src_rel).is_some_and(|h| h == &hash) {
+            let old_shots: Vec<IndexShot> = existing
+                .shots
+                .values()
+                .filter(|s| s.src == src_rel)
+                .cloned()
+                .collect();
+            let marks = apply_marks(
+                manual_marks.as_deref().unwrap_or(&[]),
+                &old_shots,
+                &id_stem,
+                &src_rel,
+            )?;
+            outcomes.push(FileOutcome {
+                src_rel,
+                hash,
+                reused: true,
+                fresh_video: false,
+                shots: Vec::new(),
+                music: None,
+                marks,
+            });
+            continue;
+        }
+
+        // 3. probe 判类型：probe 失败（读不出媒体信息）就是输入错误，直接失败，
+        // 不静默走音乐分支再 warning 跳过（原则 ⑦：输入错误要明确失败）。
+        // 音频文件 probe 返回 Ok（has_video=false），走音乐分支；
+        // 音乐分析的 Err 只记 warning 跳过，绝不混进这一支（决议 D，2026-11-30）。
+        let probe = self::segments::probe(&media_path)
+            .map_err(|e| format!("输入错误：{src_rel} 无法入库：{e}"))?;
+        if !probe.has_video && !probe.has_audio {
+            return Err(format!(
+                "输入错误：{src_rel} 既无视频流又无音频流，无法入库"
+            ));
+        }
+        let is_video = probe.has_video;
+        if is_video {
+            seq += 1;
+            let work =
+                std::env::temp_dir().join(format!("clip-ingest-{}-{seq}", std::process::id()));
+            let analyzed = self::segments::analyze_video(&media_path, &work, &src_rel, &id_stem);
+            // 注意：这里不能删 work——draft.frames 指着 work/frames 里的抽帧，
+            // VLM 描述还要读它们；删了就是上一轮 24 个镜头全报“抽帧不存在”的 bug。
+            // 清理放在 VLM 循环之后（循环内 return Err 时漏一个临时目录，可接受）。
+            let mut drafts = analyzed.map_err(|e| format!("切分 {} 失败：{e}", src_rel))?;
+            // 4. VLM 描述（视频才有）：单镜头失败不中断整批，desc 留空并记 warning。
+            for draft in &mut drafts {
+                if let Some(p) = &vlm_provider {
+                    if vlm_calls > 0 {
+                        std::thread::sleep(VLM_SLEEP); // 镜头之间 sleep 4 秒（免费档限流）
+                    }
+                    vlm_calls += 1;
+                    match p.describe(&draft.frames) {
+                        Ok(desc) if !desc.is_empty() => {
+                            draft.desc = desc;
+                            draft.desc_source = DescSource::Vlm;
+                            used_vlm = true;
+                        }
+                        Ok(_) => warnings.push(format!(
+                            "VLM 对 {} 未返回描述，留空",
+                            shot_id(&id_stem, draft.index)
+                        )),
+                        Err(e) => warnings.push(format!(
+                            "VLM 描述 {} 失败（{e}），留空",
+                            shot_id(&id_stem, draft.index)
+                        )),
+                    }
+                }
+                // 5. 人工描述（--desc）：归一化 + 校验后覆盖，人工优先于 VLM（原则 ⑤）。
+                if let Some(manual) = &manual_desc {
+                    let key = shot_id(&id_stem, draft.index);
+                    if let Some(d) = manual.get(&key) {
+                        let mut norm = d.clone();
+                        if let Some(scale) = d.get("景别") {
+                            match normalize_scale(scale) {
+                                Some(s) => {
+                                    norm.insert("景别".to_string(), s.to_string());
+                                }
+                                None => {
+                                    return Err(format!(
+                                        "输入错误：人工描述 {key} 的景别 `{scale}` 不合法，应为 远/全/中/近/特写（或 远景/全景/中景/近景）"
+                                    ));
+                                }
+                            }
+                        }
+                        core_model::validate_brief(&norm)
+                            .map_err(|e| format!("输入错误：人工描述 {key} 无效：{e}"))?;
+                        draft.desc = norm;
+                        draft.desc_source = DescSource::Manual;
+                    }
+                }
+            }
+            // VLM 读完了抽帧，临时工作目录（抽帧 + wav）可以清理。
+            std::fs::remove_dir_all(&work).ok();
+            let shots: Vec<IndexShot> = drafts.iter().map(draft_to_index).collect();
+            // 6. 人工标记（--marks）：复用与否都应用（marks 是人随时补的刻度，不走复用）。
+            let marks = apply_marks(
+                manual_marks.as_deref().unwrap_or(&[]),
+                &shots,
+                &id_stem,
+                &src_rel,
+            )?;
+            outcomes.push(FileOutcome {
+                src_rel,
+                hash,
+                reused: false,
+                fresh_video: true,
+                shots,
+                music: None,
+                marks,
+            });
+        } else {
+            // 非视频：走音乐分支；分析出错时只记 warning、跳过该文件音乐条目，
+            // 不中断整批（决议 D：音乐条目缺失是可接受的降级，不是硬失败）。
+            seq += 1;
+            let work =
+                std::env::temp_dir().join(format!("clip-ingest-{}-{seq}", std::process::id()));
+            let music = ingest_music_file(
+                &media_path,
+                &work,
+                &src_rel,
+                opts.bpm,
+                &existing.music,
+                &mut next_music_n,
+                &mut warnings,
+            );
+            outcomes.push(FileOutcome {
+                src_rel,
+                hash,
+                reused: false,
+                fresh_video: false,
+                shots: Vec::new(),
+                music,
+                marks: Vec::new(),
+            });
+        }
+    }
+
+    // 7. 合并写盘：复用的不动；重跑的替换该 src 的旧条目；其他 src 一律不动。
+    let mut any_fresh = false;
+    let any_fresh_video = outcomes.iter().any(|o| o.fresh_video);
+    let mut reused: Vec<String> = Vec::new();
+    for o in outcomes {
+        if o.reused {
+            reused.push(o.src_rel.clone());
+        } else {
+            any_fresh = true;
+            index::drop_src(&mut existing, &o.src_rel);
+            for s in o.shots {
+                existing.shots.insert(s.id.clone(), s);
+            }
+            if let Some(m) = o.music {
+                existing.music.insert(m.id.clone(), m);
+            }
+        }
+        for mk in o.marks {
+            existing.marks.insert(mk.id.clone(), mk);
+        }
+        existing.sources.insert(o.src_rel.clone(), o.hash.clone());
+    }
+    if any_fresh {
+        // 本轮有新跑的文件才刷新 analysis：无 VLM 时不写 vlm 键；全复用时旧 analysis 原样保留。
+        // vlm 键只在新跑了视频时才动（纯音乐入库不碰它）。
+        existing
+            .analysis
+            .insert("tool".to_string(), "clip-ingest".to_string());
+        existing
+            .analysis
+            .insert("asr".to_string(), "faster-whisper small".to_string());
+        if used_vlm {
+            existing.analysis.insert(
+                "vlm".to_string(),
+                "openrouter/nvidia/nemotron-3.5-super-vl:free".to_string(),
+            );
+        } else if any_fresh_video {
+            existing.analysis.remove("vlm");
+        }
+    }
+    index::write_index(
+        dir,
+        &existing.shots,
+        &existing.music,
+        &existing.marks,
+        &existing.analysis,
+        &existing.sources,
+    )?;
+
+    // 9. 返回汇总（计数是写盘后索引里的总数）。
+    Ok(json!({
+        "shots": existing.shots.len(),
+        "events": existing.shots.values().map(|s| s.events.len()).sum::<usize>(),
+        "marks": existing.marks.len(),
+        "music": existing.music.len(),
+        "reused": reused,
+        "warnings": warnings,
+        "analysis": existing.analysis,
+    }))
+}
+
+/// 音乐 ID 分配（原则 ③/⑤：ID 是永久锚点，重跑不漂移）：
+/// 同一 src 重跑复用旧 ID（M1 不会漂成 M2）；新 src 才从 next_n 取号，
+/// 取号后计数器 +1。旧 ID 复用时不消耗计数器。
+fn next_music_id(
+    existing_music: &BTreeMap<String, IndexMusic>,
+    src: &str,
+    next_n: &mut u32,
+) -> String {
+    if let Some(m) = existing_music.values().find(|m| m.src == src) {
+        return m.id.clone();
+    }
+    let id = format!("M{next_n}");
+    *next_n += 1;
+    id
+}
+
+/// 音乐文件入库（决议 D，2026-11-30）：调 music::analyze；出错时不中断整批——
+/// 记一条 warning，跳过该文件的音乐条目，继续处理其他文件。音乐条目缺失是
+/// 可接受的降级，不是硬失败。D 侧的置信度门（confidence < 1.5 直接 Err，
+/// 不猜 BPM，原则 ⑦）保证了白噪声（实测约 1.01–1.04）不会被当成 174 BPM 入库。
+/// 只有 probe 判“既无视频流又无音频流”时，run_ingest 才按原口径报硬失败。
+/// 返回 Some = 已入库；None = 本文件无音乐条目（warning 已记）。
+/// 临时工作目录成功失败都清理。
+fn ingest_music_file(
+    media_path: &Path,
+    work: &Path,
+    src_rel: &str,
+    bpm: Option<u32>,
+    existing_music: &BTreeMap<String, IndexMusic>,
+    next_music_n: &mut u32,
+    warnings: &mut Vec<String>,
+) -> Option<IndexMusic> {
+    let analyzed = self::music::analyze(media_path, work, bpm);
+    std::fs::remove_dir_all(work).ok();
+    match analyzed {
+        Ok(mut draft) => {
+            draft.src_file = src_rel.to_string();
+            let m = IndexMusic {
+                id: next_music_id(existing_music, &draft.src_file, next_music_n),
+                src: draft.src_file.clone(),
+                bpm: draft.bpm,
+                meter: draft.meter,
+                first_bar_s: draft.first_bar_s,
+                bars: draft.bars,
+            };
+            Some(m)
+        }
+        Err(e) => {
+            // warning 写明三点：检测不可靠、D 侧错误里的置信度数值（低置信度时自带，
+            // 如“置信度 1.03 低于阈值 2.0”）、可用 --bpm 指定（D 侧错误自带时不再重复）。
+            let hint = if e.contains("--bpm") {
+                String::new()
+            } else {
+                "；可用 --bpm 指定 BPM".to_string()
+            };
+            warnings.push(format!(
+                "音乐 {src_rel} 未入库：音乐节拍检测不可靠（{e}）{hint}"
+            ));
+            None
+        }
+    }
+}
+
+/// 镜头草稿 → 写盘用的 IndexShot：事件按时间顺序编号（`ev:<stem>.<n>.<k>`），
+/// 可剪点与词排序去重（确定函数，原则 ④）。词干用草稿自带的 `stem`
+///（segments 已按调用方给的 id_stem 填好），不另传一份。
+fn draft_to_index(d: &ShotDraft) -> IndexShot {
+    let id_stem = &d.stem;
+    let id = shot_id(id_stem, d.index);
+    let mut cut_points_s = d.cut_points_s.clone();
+    cut_points_s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    cut_points_s.dedup();
+    let mut words: Vec<IndexWord> = d
+        .words
+        .iter()
+        .map(|w| IndexWord {
+            at_s: w.start_s,
+            text: w.text.clone(),
+        })
+        .collect();
+    words.sort_by(|a, b| {
+        a.at_s
+            .partial_cmp(&b.at_s)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.text.cmp(&b.text))
+    });
+    // 精确去重（同一时刻同一词只留一条）：比较位模式，不做 epsilon 比较
+    //（clippy::float_cmp 禁止；重复值来自同一份计算，本来就是按位相同的数）。
+    words.dedup_by(|a, b| a.at_s.to_bits() == b.at_s.to_bits() && a.text == b.text);
+    let events: Vec<IndexEvent> = d
+        .events
+        .iter()
+        .enumerate()
+        .map(|(k, e)| IndexEvent {
+            id: event_id(id_stem, d.index, k + 1),
+            shot: id.clone(),
+            at_s: e.at_s,
+            kind: e.kind.clone(),
+        })
+        .collect();
+    IndexShot {
+        id,
+        src: d.src_file.clone(),
+        start_s: d.start_s,
+        end_s: d.end_s,
+        desc: d.desc.clone(),
+        cut_points_s,
+        // 画质只存原始指标（不做 0–1 聚合，阈值未决）；focus 保持 None（见汇报未决事项）。
+        focus: None,
+        authorized: None,
+        quality: Some(d.quality.clone()),
+        words,
+        events,
+    }
+}
+
+/// 人工标记落到镜头上：按 at 找到所在镜头，ID 用 mark_id(stem, shot_n, label)。
+/// label 须符合 MarkId 的字符规则（core-model id.rs：非空 ASCII 字母/数字/下划线），
+/// 不合规就 Err 报清楚；by 只认 human / ai / ai:<名字>（与加载器口径一致）。
+/// 多个视频输入时，同一条标记对每个文件各落一次（at 是各源文件内秒）；
+/// 单个视频输入时 at 落不到任何镜头内是输入错误。
+fn apply_marks(
+    marks: &[ManualMark],
+    shots: &[IndexShot],
+    id_stem: &str,
+    src_rel: &str,
+) -> Result<Vec<IndexMark>, String> {
+    let mut out = Vec::new();
+    let mut ordered: Vec<&IndexShot> = shots.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.start_s
+            .partial_cmp(&b.start_s)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for m in marks {
+        if m.label.is_empty()
+            || !m
+                .label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(format!(
+                "输入错误：标记 label `{}` 不合法：只允许 ASCII 字母、数字、下划线（MarkId 规则，如 mk:{}.1.goal）",
+                m.label, id_stem
+            ));
+        }
+        if !(m.by == "human" || m.by == "ai" || m.by.starts_with("ai:")) {
+            return Err(format!(
+                "输入错误：标记 `{}` 的 by `{}` 不合法，应为 human、ai 或 ai:<名字>",
+                m.label, m.by
+            ));
+        }
+        let shot = ordered
+            .iter()
+            .find(|s| m.at_s >= s.start_s && m.at_s < s.end_s);
+        let Some(shot) = shot else {
+            return Err(format!(
+                "输入错误：标记 `{}` 的 at {} 不在 {} 的任何镜头内",
+                m.label,
+                fmt_dur(m.at_s),
+                src_rel
+            ));
+        };
+        // 从镜头 ID 反推 shot 序号：`shot:<stem>.<n>`。
+        let n: usize = shot
+            .id
+            .strip_prefix("shot:")
+            .and_then(|r| r.rsplit_once('.'))
+            .and_then(|(_, n)| n.parse().ok())
+            .unwrap_or(0);
+        out.push(IndexMark {
+            id: mark_id(id_stem, n, &m.label),
+            shot: shot.id.clone(),
+            at_s: m.at_s,
+            by: m.by.clone(),
+        });
+    }
+    Ok(out)
+}
+
+/// 读人工描述文件（JSON）：{"shot:<stem>.<n>": {"景别":..,"主体":..,"动作":..,"环境":..}}。
+/// 这里只做形状检查；景别归一化与 validate_brief 在用到它的镜头上做（run_ingest 步骤 5）。
+fn read_manual_desc(path: &Path) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("输入错误：读人工描述文件 {} 失败：{e}", path.display()))?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "输入错误：人工描述文件 {} 不是合法 JSON：{e}",
+            path.display()
+        )
+    })?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| format!("输入错误：人工描述文件 {} 顶层应为对象", path.display()))?;
+    let mut out = BTreeMap::new();
+    for (k, d) in obj {
+        let m = d.as_object().ok_or_else(|| {
+            format!("输入错误：人工描述 {k} 应为对象，如 {{\"景别\": \"近\", \"主体\": \"手\"}}")
+        })?;
+        let mut desc = BTreeMap::new();
+        for (fk, fv) in m {
+            let s = fv
+                .as_str()
+                .ok_or_else(|| format!("输入错误：人工描述 {k} 的字段 {fk} 应为字符串"))?;
+            desc.insert(fk.clone(), s.to_string());
+        }
+        out.insert(k.clone(), desc);
+    }
+    Ok(out)
+}
+
+/// 读人工标记文件（YAML 或 JSON 列表）：[{at: "12.3s", label: goal, by: human}]。
+/// at 是源文件内秒，可写 "12.3s" 或裸数字 12.3；by 缺省为 human。
+fn read_manual_marks(path: &Path) -> Result<Vec<ManualMark>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("输入错误：读人工标记文件 {} 失败：{e}", path.display()))?;
+    let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).map_err(|e| {
+        format!(
+            "输入错误：人工标记文件 {} 不是合法 YAML/JSON：{e}",
+            path.display()
+        )
+    })?;
+    let list = v
+        .as_sequence()
+        .ok_or_else(|| format!("输入错误：人工标记文件 {} 顶层应为列表", path.display()))?;
+    let mut out = Vec::new();
+    for (i, item) in list.iter().enumerate() {
+        let m = item
+            .as_mapping()
+            .ok_or_else(|| format!("输入错误：人工标记文件第 {} 项应为映射", i + 1))?;
+        let at = m
+            .get(serde_yaml_ng::Value::String("at".to_string()))
+            .ok_or_else(|| format!("输入错误：人工标记文件第 {} 项缺 at", i + 1))?;
+        let at_s = match at {
+            serde_yaml_ng::Value::Number(n) => n
+                .as_f64()
+                .ok_or_else(|| format!("输入错误：人工标记文件第 {} 项的 at 不是数字", i + 1))?,
+            serde_yaml_ng::Value::String(s) => {
+                let t = s.strip_suffix('s').unwrap_or(s);
+                t.parse::<f64>().map_err(|_| {
+                    format!(
+                        "输入错误：人工标记文件第 {} 项的 at `{s}` 应写成 12.3s 这样",
+                        i + 1
+                    )
+                })?
+            }
+            _ => {
+                return Err(format!(
+                    "输入错误：人工标记文件第 {} 项的 at 应写成 12.3s 这样",
+                    i + 1
+                ));
+            }
+        };
+        let label = m
+            .get(serde_yaml_ng::Value::String("label".to_string()))
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| format!("输入错误：人工标记文件第 {} 项缺 label", i + 1))?
+            .to_string();
+        let by = m
+            .get(serde_yaml_ng::Value::String("by".to_string()))
+            .and_then(|x| x.as_str())
+            .unwrap_or("human")
+            .to_string();
+        out.push(ManualMark { at_s, label, by });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stem_sanitize_is_deterministic() {
+        assert_eq!(
+            sanitize_stem("Arkansas_Hailstorm 720x1280"),
+            "arkansas_hailstorm_720x1280"
+        );
+        assert_eq!(sanitize_stem("2026-11-23"), "m2026_11_23");
+        assert_eq!(sanitize_stem("!!!"), "media");
+        assert_eq!(sanitize_stem("a.mp4"), "a_mp4");
+    }
+
+    #[test]
+    fn ids_follow_existing_conventions() {
+        assert_eq!(
+            shot_id("arkansas_hailstorm", 1),
+            "shot:arkansas_hailstorm.1"
+        );
+        assert_eq!(
+            event_id("arkansas_hailstorm", 2, 1),
+            "ev:arkansas_hailstorm.2.1"
+        );
+        assert_eq!(mark_id("dymer_rescue", 3, "goal"), "mk:dymer_rescue.3.goal");
+    }
+
+    #[test]
+    fn dur_format_matches_index_yaml() {
+        assert_eq!(fmt_dur(20.0), "20s");
+        assert_eq!(fmt_dur(4.48), "4.48s");
+        assert_eq!(fmt_dur(0.65), "0.65s");
+        assert_eq!(fmt_dur(0.0), "0s");
+        assert_eq!(fmt_dur(12.345), "12.35s");
+    }
+
+    #[test]
+    fn scale_normalization_covers_spoken_forms() {
+        assert_eq!(normalize_scale("远景"), Some("远"));
+        assert_eq!(normalize_scale("全景"), Some("全"));
+        assert_eq!(normalize_scale("中景"), Some("中"));
+        assert_eq!(normalize_scale("近景"), Some("近"));
+        assert_eq!(normalize_scale("特写"), Some("特写"));
+        assert_eq!(normalize_scale("远"), Some("远"));
+        assert_eq!(normalize_scale("大特写"), None);
+        assert_eq!(normalize_scale(""), None);
+    }
+
+    #[test]
+    fn fnv_hash_is_stable() {
+        assert_eq!(fnv_hash_hex(b"abc"), fnv_hash_hex(b"abc"));
+        assert_ne!(fnv_hash_hex(b"abc"), fnv_hash_hex(b"abd"));
+    }
+
+    fn two_shots() -> Vec<IndexShot> {
+        vec![
+            IndexShot {
+                id: "shot:demo.1".to_string(),
+                src: "media/demo.mp4".to_string(),
+                start_s: 0.0,
+                end_s: 10.0,
+                ..Default::default()
+            },
+            IndexShot {
+                id: "shot:demo.2".to_string(),
+                src: "media/demo.mp4".to_string(),
+                start_s: 10.0,
+                end_s: 20.0,
+                ..Default::default()
+            },
+        ]
+    }
+
+    #[test]
+    fn marks_land_on_the_shot_containing_at() {
+        let shots = two_shots();
+        let marks = vec![ManualMark {
+            at_s: 12.3,
+            label: "goal".to_string(),
+            by: "human".to_string(),
+        }];
+        let out = apply_marks(&marks, &shots, "demo", "media/demo.mp4").unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, "mk:demo.2.goal");
+        assert_eq!(out[0].shot, "shot:demo.2");
+        assert!((out[0].at_s - 12.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn marks_reject_bad_label_and_out_of_range_at() {
+        let shots = two_shots();
+        let bad_label = vec![ManualMark {
+            at_s: 1.0,
+            label: "进 球".to_string(),
+            by: "human".to_string(),
+        }];
+        assert!(apply_marks(&bad_label, &shots, "demo", "media/demo.mp4").is_err());
+        let bad_by = vec![ManualMark {
+            at_s: 1.0,
+            label: "goal".to_string(),
+            by: "someone".to_string(),
+        }];
+        assert!(apply_marks(&bad_by, &shots, "demo", "media/demo.mp4").is_err());
+        let bad_at = vec![ManualMark {
+            at_s: 25.0,
+            label: "goal".to_string(),
+            by: "human".to_string(),
+        }];
+        assert!(apply_marks(&bad_at, &shots, "demo", "media/demo.mp4").is_err());
+    }
+
+    #[test]
+    fn manual_desc_and_marks_files_parse() {
+        let dir = std::env::temp_dir().join(format!("clip-ingest-test-f-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let desc_path = dir.join("desc.json");
+        std::fs::write(
+            &desc_path,
+            r#"{"shot:demo.1": {"景别": "近景", "主体": "手", "动作": "拧紧螺丝", "环境": "车间"}}"#,
+        )
+        .unwrap();
+        let desc = read_manual_desc(&desc_path).unwrap();
+        assert_eq!(desc["shot:demo.1"]["景别"], "近景");
+        let marks_path = dir.join("marks.yaml");
+        std::fs::write(&marks_path, "- {at: \"12.3s\", label: goal, by: human}\n").unwrap();
+        let marks = read_manual_marks(&marks_path).unwrap();
+        assert_eq!(marks.len(), 1);
+        assert!((marks[0].at_s - 12.3).abs() < 1e-9);
+        assert_eq!(marks[0].by, "human");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn music_id_reused_for_same_src_not_bumped() {
+        // 同一 src 重跑复用旧 ID（M1 不漂成 M2）；新 src 才取号，且复用不消耗计数器。
+        let mut existing = BTreeMap::new();
+        existing.insert(
+            "M1".to_string(),
+            IndexMusic {
+                id: "M1".to_string(),
+                src: "media/a.m4a".to_string(),
+                bpm: 120,
+                meter: 4,
+                first_bar_s: 0.0,
+                bars: 3,
+            },
+        );
+        let mut next_n = 2;
+        assert_eq!(next_music_id(&existing, "media/a.m4a", &mut next_n), "M1");
+        assert_eq!(next_n, 2); // 复用不消耗计数器
+        assert_eq!(next_music_id(&existing, "media/b.m4a", &mut next_n), "M2");
+        assert_eq!(next_n, 3);
+        assert_eq!(
+            next_music_id(&BTreeMap::new(), "media/c.m4a", &mut next_n),
+            "M3"
+        );
+    }
+
+    #[test]
+    fn draft_to_index_numbers_events_and_sorts_words() {
+        let draft = ShotDraft {
+            src_file: "media/demo.mp4".to_string(),
+            stem: "demo".to_string(),
+            index: 2,
+            start_s: 10.0,
+            end_s: 20.0,
+            frames: vec![],
+            desc: BTreeMap::new(),
+            desc_source: DescSource::None,
+            words: vec![
+                WordDraft {
+                    text: "b".to_string(),
+                    start_s: 12.0,
+                    end_s: 12.4,
+                },
+                WordDraft {
+                    text: "a".to_string(),
+                    start_s: 11.0,
+                    end_s: 11.4,
+                },
+                WordDraft {
+                    text: "a".to_string(),
+                    start_s: 11.0,
+                    end_s: 11.4,
+                },
+            ],
+            cut_points_s: vec![15.0, 13.0, 13.0],
+            events: vec![
+                EventDraft {
+                    kind: "pause".to_string(),
+                    at_s: 13.0,
+                },
+                EventDraft {
+                    kind: "pause".to_string(),
+                    at_s: 18.0,
+                },
+            ],
+            quality: Quality {
+                blur: 10.0,
+                shake: 0.1,
+                luma: 100.0,
+                clipped: 0.0,
+            },
+        };
+        let shot = draft_to_index(&draft);
+        assert_eq!(shot.id, "shot:demo.2");
+        assert_eq!(shot.cut_points_s, vec![13.0, 15.0]);
+        assert_eq!(shot.words.len(), 2, "重复词去重");
+        assert_eq!(shot.words[0].text, "a");
+        assert_eq!(shot.events[0].id, "ev:demo.2.1");
+        assert_eq!(shot.events[1].id, "ev:demo.2.2");
+        assert_eq!(shot.focus, None, "C-M1 不出 focus（未决）");
+        assert!(shot.quality.is_some());
+    }
+}
