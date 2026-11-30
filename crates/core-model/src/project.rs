@@ -190,6 +190,12 @@ pub struct Media {
     pub events: BTreeMap<EventId, Event>,
     pub music: BTreeMap<MusicId, Music>,
     pub marks: BTreeMap<MarkId, Mark>,
+    /// 入库分析模型版本（设计 §4）：如 {tool: clip-ingest, asr: faster-whisper small,
+    /// vlm: openrouter/nvidia/nemotron-3.5-super-vl:free}。空 = 手写旧索引，未经入库。
+    pub analysis: BTreeMap<String, String>,
+    /// 素材来源哈希（设计 §4 / 原则 ③）：{media/<文件>: <fnv 内容哈希>}，
+    /// 重跑入库时同一份素材直接复用旧结果。
+    pub sources: BTreeMap<String, String>,
 }
 
 /// 标记：人或 AI 在素材上打的有名刻度（素材坐标）。
@@ -218,6 +224,33 @@ pub struct Shot {
     /// 画面简述（media/index.yaml 的 `desc`）：景别/主体/动作/环境等。
     /// 求解器不用它；候选排序（设计 §5.4 语义匹配档）靠它算相似度。
     pub desc: BTreeMap<String, String>,
+    /// 画质原始指标（阶段 6 C-M1，设计 §4）：segments 实测的 blur/shake/luma/clipped。
+    /// 只存原始值，不做 0–1 聚合（聚合映射与阈值未决，见汇报）；`None` = 未测。
+    /// focus 保持 None，待 C-M2 硬过滤需要阈值时再定。
+    pub quality: Option<Quality>,
+    /// 该镜头内的词（ASR 词级时间戳，素材坐标）：入库时写进索引，供查询与字幕对齐。
+    /// 空 = 无语音或未转写。
+    pub words: Vec<ShotWord>,
+}
+
+/// 画质原始指标（阶段 6 C-M1）：不聚合、不分档，四个数都是 segments 的实测值。
+#[derive(Clone, Debug, Default)]
+pub struct Quality {
+    /// 清晰度：拉普拉斯方差（越大越清晰），每镜头取抽帧中位数。
+    pub blur: f64,
+    /// 抖动：相邻采样帧平均绝对差（越大越抖）。
+    pub shake: f64,
+    /// 曝光：平均亮度 0–255。
+    pub luma: f64,
+    /// 过曝/欠曝：亮度 <8 或 >247 的像素占比 0–1。
+    pub clipped: f64,
+}
+
+/// 镜头内的一个词（素材坐标）。
+#[derive(Clone, Debug)]
+pub struct ShotWord {
+    pub at: Tick,
+    pub text: String,
 }
 
 impl Shot {

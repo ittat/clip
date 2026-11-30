@@ -19,6 +19,7 @@ mod change;
 mod diff;
 mod exam;
 mod golden;
+mod ingest;
 mod mcp;
 mod resynth;
 mod tools;
@@ -180,6 +181,23 @@ enum Cmd {
         /// 只算成本预估（字数与估算时长），不构造 provider、不调网络、不写文件
         #[arg(long)]
         dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 入库：视频切分 + ASR + VLM 描述 + 画质 + 锚点，写 media/index.yaml
+    Ingest {
+        dir: PathBuf,
+        files: Vec<PathBuf>,
+        #[arg(long)]
+        no_vlm: bool,
+        #[arg(long)]
+        desc: Option<PathBuf>,
+        #[arg(long)]
+        marks: Option<PathBuf>,
+        #[arg(long)]
+        bpm: Option<u32>,
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
     },
@@ -398,6 +416,25 @@ fn main() -> ExitCode {
             by,
             json,
         } => change::answer_cmd(&dir, &item, &option, &by, json),
+        Cmd::Ingest {
+            dir,
+            files,
+            no_vlm,
+            desc,
+            marks,
+            bpm,
+            force,
+            json,
+        } => {
+            let opts = ingest::IngestOptions {
+                no_vlm,
+                desc_file: desc,
+                marks_file: marks,
+                bpm,
+                force,
+            };
+            ingest_cmd(&dir, &files, opts, json)
+        }
     }
 }
 
@@ -888,6 +925,47 @@ fn resynth_cmd(dir: &Path, sentence: Option<&str>, dry_run: bool, json_out: bool
         ExitCode::SUCCESS
     } else {
         ExitCode::from(EXIT_INTERNAL)
+    }
+}
+
+fn ingest_cmd(
+    dir: &Path,
+    files: &[PathBuf],
+    opts: ingest::IngestOptions,
+    json_out: bool,
+) -> ExitCode {
+    match ingest::run_ingest(dir, files, &opts) {
+        Ok(summary) => {
+            if json_out {
+                println!("{summary}");
+            } else {
+                let reused = summary["reused"].as_array().map(|a| a.len()).unwrap_or(0);
+                println!(
+                    "入库完成：{} 个镜头、{} 个事件、{} 个标记、{} 段音乐（复用 {} 个文件）",
+                    summary["shots"].as_u64().unwrap_or(0),
+                    summary["events"].as_u64().unwrap_or(0),
+                    summary["marks"].as_u64().unwrap_or(0),
+                    summary["music"].as_u64().unwrap_or(0),
+                    reused,
+                );
+                for w in summary["warnings"].as_array().into_iter().flatten() {
+                    if let Some(w) = w.as_str() {
+                        println!("警告：{w}");
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            // 现有惯例：用户给的东西有问题是格式错误（2），其余是内部错误（3）。
+            // run_ingest 用 `输入错误：` 前缀区分这两类。
+            if e.starts_with("输入错误：") {
+                ExitCode::from(EXIT_FORMAT)
+            } else {
+                ExitCode::from(EXIT_INTERNAL)
+            }
+        }
     }
 }
 

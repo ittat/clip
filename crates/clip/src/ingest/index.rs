@@ -1,0 +1,685 @@
+//! `media/index.yaml` 的写盘与重跑合并（阶段 6 C-M1，设计 §4）。
+//!
+//! 手写 YAML 发射器（不用 serde_yaml_ng 序列化），输出样式与
+//! `golden/fixtures/min_explainer/media/index.yaml` 一致：shots/events/music/marks
+//! 四表，键按 BTreeMap 排序，shot 行用 flow map，空表写 `{}`，末尾换行。
+//! 确定性（原则 ⑦）：同一输入 → 逐字节相同输出。
+//!
+//! 合并（原则 ③ 看是一次性成本 + ⑨ 记忆存在工程里）：重跑同一份素材时，
+//! `sources[src]` 的哈希一致就复用旧条目，不一致才替换该 src 的旧条目，
+//! 其他 src 的条目一律不动。读现有文件用 serde_yaml_ng::Value 直接解析
+//! （load.rs 的 `raw::Media` 是私有的，这里不碰它）。
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use super::{fmt_dur, Quality};
+
+/// 写盘用的一个镜头（含它名下的事件锚点）。
+#[derive(Clone, Debug, Default)]
+pub struct IndexShot {
+    pub id: String,
+    pub src: String,
+    pub start_s: f64,
+    pub end_s: f64,
+    pub desc: BTreeMap<String, String>,
+    pub cut_points_s: Vec<f64>,
+    pub focus: Option<f32>,
+    pub authorized: Option<bool>,
+    /// 画质原始指标（不聚合，阈值未决——见 `Quality` 注释）；`None` = 未测。
+    pub quality: Option<Quality>,
+    pub words: Vec<IndexWord>,
+    pub events: Vec<IndexEvent>,
+}
+
+/// 写盘用的镜头内的一个词（at 是素材坐标秒）。
+#[derive(Clone, Debug)]
+pub struct IndexWord {
+    pub at_s: f64,
+    pub text: String,
+}
+
+/// 写盘用的一个事件锚点（at 是素材坐标秒）。
+#[derive(Clone, Debug)]
+pub struct IndexEvent {
+    pub id: String,
+    pub shot: String,
+    pub at_s: f64,
+    pub kind: String,
+}
+
+/// 写盘用的一段音乐。
+#[derive(Clone, Debug)]
+pub struct IndexMusic {
+    pub id: String,
+    pub src: String,
+    pub bpm: u32,
+    pub meter: u32,
+    pub first_bar_s: f64,
+    pub bars: u32,
+}
+
+/// 写盘用的一个人工标记（at 是素材坐标秒）。
+#[derive(Clone, Debug)]
+pub struct IndexMark {
+    pub id: String,
+    pub shot: String,
+    pub at_s: f64,
+    pub by: String,
+}
+
+/// 现有 `media/index.yaml` 解析后的内容（合并用）。
+#[derive(Clone, Debug, Default)]
+pub struct ExistingIndex {
+    pub shots: BTreeMap<String, IndexShot>,
+    pub music: BTreeMap<String, IndexMusic>,
+    pub marks: BTreeMap<String, IndexMark>,
+    pub analysis: BTreeMap<String, String>,
+    pub sources: BTreeMap<String, String>,
+}
+
+/// 读现有 `media/index.yaml`（不存在 = 空索引，刚初始化的工程）。
+/// 解析失败（文件损坏）时返回 Err，不静默丢数据（原则 ⑦：可预测比最优重要）。
+pub fn read_existing(dir: &Path) -> Result<ExistingIndex, String> {
+    let path = dir.join("media/index.yaml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ExistingIndex::default()),
+        Err(e) => return Err(format!("读 {} 失败：{e}", path.display())),
+    };
+    let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text)
+        .map_err(|e| format!("解析 {} 失败：{e}，先修好它再入库", path.display()))?;
+    let mut out = ExistingIndex {
+        analysis: string_map(&v, "analysis"),
+        sources: string_map(&v, "sources"),
+        ..Default::default()
+    };
+    if let Some(shots) = v.get("shots").and_then(|x| x.as_mapping()) {
+        for (k, s) in shots {
+            let id = k
+                .as_str()
+                .ok_or_else(|| format!("media/index.yaml：镜头 ID 不是字符串：{k:?}"))?
+                .to_string();
+            let shot = parse_shot(&id, s).map_err(|e| format!("media/index.yaml {id}：{e}"))?;
+            out.shots.insert(id, shot);
+        }
+    }
+    if let Some(events) = v.get("events").and_then(|x| x.as_mapping()) {
+        for (k, e) in events {
+            let id = k
+                .as_str()
+                .ok_or_else(|| format!("media/index.yaml：事件 ID 不是字符串：{k:?}"))?
+                .to_string();
+            let ev = parse_event(&id, e).map_err(|e| format!("media/index.yaml {id}：{e}"))?;
+            match out.shots.get_mut(&ev.shot) {
+                Some(shot) => shot.events.push(ev),
+                None => {
+                    return Err(format!(
+                        "media/index.yaml：事件 {id} 属于不存在的镜头 {}",
+                        ev.shot
+                    ));
+                }
+            }
+        }
+    }
+    // 事件在镜头内按 ID 排（写盘时 events 表按 BTreeMap 键排序，与之一致）。
+    for shot in out.shots.values_mut() {
+        shot.events.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+    if let Some(music) = v.get("music").and_then(|x| x.as_mapping()) {
+        for (k, m) in music {
+            let id = k
+                .as_str()
+                .ok_or_else(|| format!("media/index.yaml：音乐 ID 不是字符串：{k:?}"))?
+                .to_string();
+            let mu = parse_music(&id, m).map_err(|e| format!("media/index.yaml {id}：{e}"))?;
+            out.music.insert(id, mu);
+        }
+    }
+    if let Some(marks) = v.get("marks").and_then(|x| x.as_mapping()) {
+        for (k, m) in marks {
+            let id = k
+                .as_str()
+                .ok_or_else(|| format!("media/index.yaml：标记 ID 不是字符串：{k:?}"))?
+                .to_string();
+            let mk = parse_mark(&id, m).map_err(|e| format!("media/index.yaml {id}：{e}"))?;
+            out.marks.insert(id, mk);
+        }
+    }
+    Ok(out)
+}
+
+/// 从现有索引里删掉属于 `src` 的全部条目（镜头及名下事件、标记、音乐），
+/// 供重跑替换用；其他 src 的条目一律不动（原则 ③：只重算变了的那份素材）。
+pub fn drop_src(idx: &mut ExistingIndex, src: &str) {
+    let dead_shots: Vec<String> = idx
+        .shots
+        .iter()
+        .filter(|(_, s)| s.src == src)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in &dead_shots {
+        idx.shots.remove(id);
+    }
+    idx.marks
+        .retain(|_, m| !dead_shots.iter().any(|s| &m.shot == s));
+    idx.music.retain(|_, m| m.src != src);
+    idx.sources.remove(src);
+}
+
+fn string_map(v: &serde_yaml_ng::Value, key: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Some(m) = v.get(key).and_then(|x| x.as_mapping()) {
+        for (k, val) in m {
+            if let (Some(k), Some(val)) = (k.as_str(), val.as_str()) {
+                out.insert(k.to_string(), val.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// 时长值：`"20s"` 字符串或裸数字（都按秒算）。
+fn parse_dur(v: &serde_yaml_ng::Value) -> Option<f64> {
+    match v {
+        serde_yaml_ng::Value::Number(n) => n.as_f64(),
+        serde_yaml_ng::Value::String(s) => s
+            .strip_suffix('s')
+            .and_then(|n| n.parse::<f64>().ok())
+            .or_else(|| s.parse::<f64>().ok()),
+        _ => None,
+    }
+}
+
+fn req_str<'a>(m: &'a serde_yaml_ng::Mapping, key: &str) -> Result<&'a str, String> {
+    m.get(serde_yaml_ng::Value::String(key.to_string()))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("缺字段 {key}（应为字符串）"))
+}
+
+fn req_dur(m: &serde_yaml_ng::Mapping, key: &str) -> Result<f64, String> {
+    m.get(serde_yaml_ng::Value::String(key.to_string()))
+        .and_then(parse_dur)
+        .ok_or_else(|| format!("缺字段 {key}（应为时长，如 20s）"))
+}
+
+fn req_u32(m: &serde_yaml_ng::Mapping, key: &str) -> Result<u32, String> {
+    m.get(serde_yaml_ng::Value::String(key.to_string()))
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| format!("缺字段 {key}（应为正整数）"))
+}
+
+fn parse_shot(id: &str, v: &serde_yaml_ng::Value) -> Result<IndexShot, String> {
+    let m = v.as_mapping().ok_or_else(|| "镜头应为映射".to_string())?;
+    let mut desc = BTreeMap::new();
+    if let Some(d) = m
+        .get(serde_yaml_ng::Value::String("desc".to_string()))
+        .and_then(|x| x.as_mapping())
+    {
+        for (k, val) in d {
+            if let (Some(k), Some(val)) = (k.as_str(), val.as_str()) {
+                desc.insert(k.to_string(), val.to_string());
+            }
+        }
+    }
+    let mut cut_points_s = Vec::new();
+    if let Some(cps) = m
+        .get(serde_yaml_ng::Value::String("cut_points".to_string()))
+        .and_then(|x| x.as_sequence())
+    {
+        for c in cps {
+            cut_points_s.push(parse_dur(c).ok_or_else(|| "cut_points 应为时长列表".to_string())?);
+        }
+    }
+    let quality = m
+        .get(serde_yaml_ng::Value::String("quality".to_string()))
+        .and_then(|x| x.as_mapping())
+        .map(|q| -> Result<Quality, String> {
+            let num = |k: &str| {
+                q.get(serde_yaml_ng::Value::String(k.to_string()))
+                    .and_then(|v| v.as_f64())
+                    .ok_or_else(|| format!("quality 缺字段 {k}（应为数字）"))
+            };
+            Ok(Quality {
+                blur: num("blur")?,
+                shake: num("shake")?,
+                luma: num("luma")?,
+                clipped: num("clipped")?,
+            })
+        })
+        .transpose()?;
+    let mut words = Vec::new();
+    if let Some(ws) = m
+        .get(serde_yaml_ng::Value::String("words".to_string()))
+        .and_then(|x| x.as_sequence())
+    {
+        for w in ws {
+            let wm = w
+                .as_mapping()
+                .ok_or_else(|| "words 每项应为映射".to_string())?;
+            words.push(IndexWord {
+                at_s: req_dur(wm, "at")?,
+                text: req_str(wm, "text")?.to_string(),
+            });
+        }
+    }
+    Ok(IndexShot {
+        id: id.to_string(),
+        src: req_str(m, "src")?.to_string(),
+        start_s: req_dur(m, "in")?,
+        end_s: req_dur(m, "out")?,
+        desc,
+        cut_points_s,
+        focus: m
+            .get(serde_yaml_ng::Value::String("focus".to_string()))
+            .and_then(|v| v.as_f64())
+            .map(|f| f as f32),
+        authorized: m
+            .get(serde_yaml_ng::Value::String("authorized".to_string()))
+            .and_then(|v| v.as_bool()),
+        quality,
+        words,
+        events: Vec::new(),
+    })
+}
+
+fn parse_event(id: &str, v: &serde_yaml_ng::Value) -> Result<IndexEvent, String> {
+    let m = v.as_mapping().ok_or_else(|| "事件应为映射".to_string())?;
+    Ok(IndexEvent {
+        id: id.to_string(),
+        shot: req_str(m, "shot")?.to_string(),
+        at_s: req_dur(m, "at")?,
+        kind: req_str(m, "kind")?.to_string(),
+    })
+}
+
+fn parse_music(id: &str, v: &serde_yaml_ng::Value) -> Result<IndexMusic, String> {
+    let m = v.as_mapping().ok_or_else(|| "音乐应为映射".to_string())?;
+    Ok(IndexMusic {
+        id: id.to_string(),
+        src: req_str(m, "src")?.to_string(),
+        bpm: req_u32(m, "bpm")?,
+        meter: req_u32(m, "meter")?,
+        first_bar_s: req_dur(m, "first_bar")?,
+        bars: req_u32(m, "bars")?,
+    })
+}
+
+fn parse_mark(id: &str, v: &serde_yaml_ng::Value) -> Result<IndexMark, String> {
+    let m = v.as_mapping().ok_or_else(|| "标记应为映射".to_string())?;
+    Ok(IndexMark {
+        id: id.to_string(),
+        shot: req_str(m, "shot")?.to_string(),
+        at_s: req_dur(m, "at")?,
+        by: req_str(m, "by")?.to_string(),
+    })
+}
+
+/// 写 `media/index.yaml`：shots/events/music/marks 四表 + analysis/sources。
+/// 事件从各镜头的 `events` 里汇总（按 ID 排序）；同一输入逐字节相同。
+pub fn write_index(
+    dir: &Path,
+    shots: &BTreeMap<String, IndexShot>,
+    music: &BTreeMap<String, IndexMusic>,
+    marks: &BTreeMap<String, IndexMark>,
+    analysis: &BTreeMap<String, String>,
+    sources: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let mut out = String::new();
+    // shots 表
+    if shots.is_empty() {
+        out.push_str("shots: {}\n");
+    } else {
+        out.push_str("shots:\n");
+        for (id, s) in shots {
+            out.push_str(&format!("  {}: {}\n", yaml_str(id), shot_row(s)));
+        }
+    }
+    // events 表（从镜头汇总，按 ID 排序）
+    let mut events: BTreeMap<String, &IndexEvent> = BTreeMap::new();
+    for s in shots.values() {
+        for e in &s.events {
+            events.insert(e.id.clone(), e);
+        }
+    }
+    if events.is_empty() {
+        out.push_str("events: {}\n");
+    } else {
+        out.push_str("events:\n");
+        for (id, e) in &events {
+            out.push_str(&format!(
+                "  {}: {{shot: {}, at: {}, kind: {}}}\n",
+                yaml_str(id),
+                yaml_str(&e.shot),
+                fmt_dur(e.at_s),
+                yaml_str(&e.kind),
+            ));
+        }
+    }
+    // music 表
+    if music.is_empty() {
+        out.push_str("music: {}\n");
+    } else {
+        out.push_str("music:\n");
+        for (id, m) in music {
+            out.push_str(&format!(
+                "  {}: {{src: {}, bpm: {}, meter: {}, first_bar: {}, bars: {}}}\n",
+                yaml_str(id),
+                yaml_str(&m.src),
+                m.bpm,
+                m.meter,
+                fmt_dur(m.first_bar_s),
+                m.bars,
+            ));
+        }
+    }
+    // marks 表
+    if marks.is_empty() {
+        out.push_str("marks: {}\n");
+    } else {
+        out.push_str("marks:\n");
+        for (id, m) in marks {
+            out.push_str(&format!(
+                "  {}: {{shot: {}, at: {}, by: {}}}\n",
+                yaml_str(id),
+                yaml_str(&m.shot),
+                fmt_dur(m.at_s),
+                yaml_str(&m.by),
+            ));
+        }
+    }
+    // analysis / sources 表（空表也写 {}，与旧骨架 `shots: {}` 同一写法）
+    out.push_str(&format!("analysis: {}\n", flow_str_map(analysis)));
+    out.push_str(&format!("sources: {}\n", flow_str_map(sources)));
+    let media = dir.join("media");
+    std::fs::create_dir_all(&media).map_err(|e| format!("创建 {} 失败：{e}", media.display()))?;
+    let path = media.join("index.yaml");
+    std::fs::write(&path, &out).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
+    Ok(())
+}
+
+fn shot_row(s: &IndexShot) -> String {
+    let mut parts: Vec<String> = vec![
+        format!("src: {}", yaml_str(&s.src)),
+        format!("in: {}", fmt_dur(s.start_s)),
+        format!("out: {}", fmt_dur(s.end_s)),
+    ];
+    if !s.desc.is_empty() {
+        parts.push(format!("desc: {}", flow_desc(&s.desc)));
+    }
+    if !s.cut_points_s.is_empty() {
+        let cps: Vec<String> = s.cut_points_s.iter().map(|c| fmt_dur(*c)).collect();
+        parts.push(format!("cut_points: [{}]", cps.join(", ")));
+    }
+    if let Some(f) = s.focus {
+        parts.push(format!("focus: {f}"));
+    }
+    if let Some(a) = s.authorized {
+        parts.push(format!("authorized: {a}"));
+    }
+    if let Some(q) = &s.quality {
+        parts.push(format!(
+            "quality: {{blur: {}, shake: {}, luma: {}, clipped: {}}}",
+            fmt_num(q.blur),
+            fmt_num(q.shake),
+            fmt_num(q.luma),
+            fmt_num(q.clipped),
+        ));
+    }
+    if !s.words.is_empty() {
+        let ws: Vec<String> = s
+            .words
+            .iter()
+            .map(|w| format!("{{at: {}, text: {}}}", fmt_dur(w.at_s), yaml_str(&w.text)))
+            .collect();
+        parts.push(format!("words: [{}]", ws.join(", ")));
+    }
+    format!("{{{}}}", parts.join(", "))
+}
+
+/// desc 的键顺序：先设计 §4 的固定四字段（景别/主体/动作/环境），再是其余键的 BTreeMap 顺序。
+/// 这样写出的行与手写 fixture（`{景别: 中, 主体: …, 动作: …, 环境: …}`）同一写法。
+fn flow_desc(desc: &BTreeMap<String, String>) -> String {
+    let mut items: Vec<String> = Vec::new();
+    for k in ["景别", "主体", "动作", "环境"] {
+        if let Some(v) = desc.get(k) {
+            items.push(format!("{}: {}", yaml_str(k), yaml_str(v)));
+        }
+    }
+    for (k, v) in desc {
+        if !["景别", "主体", "动作", "环境"].contains(&k.as_str()) {
+            items.push(format!("{}: {}", yaml_str(k), yaml_str(v)));
+        }
+    }
+    format!("{{{}}}", items.join(", "))
+}
+
+fn flow_str_map(m: &BTreeMap<String, String>) -> String {
+    if m.is_empty() {
+        return "{}".to_string();
+    }
+    let items: Vec<String> = m
+        .iter()
+        .map(|(k, v)| format!("{}: {}", yaml_str(k), yaml_str(v)))
+        .collect();
+    format!("{{{}}}", items.join(", "))
+}
+
+/// f64 写进 YAML：f64 的 Display 本来就是最短表示（120.0 → "120"，0.01 → "0.01"），
+/// 不用再拿 `f == f.trunc()` 判断是不是整数（clippy::float_cmp 禁止）。
+/// 非有限值不该来自 segments，防御性地写 0。
+fn fmt_num(f: f64) -> String {
+    if f.is_finite() {
+        format!("{f}")
+    } else {
+        "0".to_string()
+    }
+}
+
+/// YAML 标量：安全时裸写，否则双引号（JSON 转义与 YAML 双引号转义兼容）。
+/// 裸写禁：空串、会被读成数字/布尔/null 的串、含 `: `、` #`、流指示符、
+/// 首尾空白、起首 `- ` / `? ` / `: `、结尾 `:`。
+fn yaml_str(s: &str) -> String {
+    let needs_quote = s.is_empty()
+        || s != s.trim()
+        || s.ends_with(':')
+        || s.contains(':') // 含冒号一律加引号（镜头/事件 ID 如 shot:A.1，fixture 同款写法）
+        || s.contains(" #")
+        || s.starts_with("- ")
+        || s.starts_with("? ")
+        || s.starts_with(": ")
+        || s.chars().any(|c| "{}[],&*!|>'\"%@`#".contains(c) || c.is_control())
+        || s.parse::<f64>().is_ok()
+        || matches!(
+            s.to_ascii_lowercase().as_str(),
+            "true" | "false" | "null" | "~" | "yes" | "no" | "on" | "off"
+        );
+    if needs_quote {
+        serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""))
+    } else {
+        s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_shot() -> IndexShot {
+        IndexShot {
+            id: "shot:arkansas_hailstorm.1".to_string(),
+            src: "media/arkansas_hailstorm.mp4".to_string(),
+            start_s: 0.0,
+            end_s: 20.0,
+            desc: [
+                ("景别".to_string(), "中".to_string()),
+                ("主体".to_string(), "主持人".to_string()),
+                ("动作".to_string(), "讲述".to_string()),
+                ("环境".to_string(), "演播室".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            cut_points_s: vec![4.48],
+            focus: None,
+            authorized: None,
+            quality: Some(Quality {
+                blur: 120.5,
+                shake: 0.3,
+                luma: 110.0,
+                clipped: 0.01,
+            }),
+            words: vec![IndexWord {
+                at_s: 1.2,
+                text: "你好".to_string(),
+            }],
+            events: vec![IndexEvent {
+                id: "ev:arkansas_hailstorm.1.1".to_string(),
+                shot: "shot:arkansas_hailstorm.1".to_string(),
+                at_s: 4.48,
+                kind: "pause".to_string(),
+            }],
+        }
+    }
+
+    fn write_sample(dir: &Path) {
+        let mut shots = BTreeMap::new();
+        shots.insert(sample_shot().id.clone(), sample_shot());
+        let mut music = BTreeMap::new();
+        music.insert(
+            "M1".to_string(),
+            IndexMusic {
+                id: "M1".to_string(),
+                src: "media/m1.wav".to_string(),
+                bpm: 120,
+                meter: 4,
+                first_bar_s: 0.0,
+                bars: 16,
+            },
+        );
+        let analysis: BTreeMap<String, String> = [
+            ("tool".to_string(), "clip-ingest".to_string()),
+            ("asr".to_string(), "faster-whisper small".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let sources: BTreeMap<String, String> = [(
+            "media/arkansas_hailstorm.mp4".to_string(),
+            "0123456789abcdef".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        write_index(dir, &shots, &music, &BTreeMap::new(), &analysis, &sources).unwrap();
+    }
+
+    #[test]
+    fn write_is_deterministic_and_matches_fixture_style() {
+        let a = std::env::temp_dir().join(format!("clip-ingest-test-a-{}", std::process::id()));
+        let b = std::env::temp_dir().join(format!("clip-ingest-test-b-{}", std::process::id()));
+        write_sample(&a);
+        write_sample(&b);
+        let ta = std::fs::read_to_string(a.join("media/index.yaml")).unwrap();
+        let tb = std::fs::read_to_string(b.join("media/index.yaml")).unwrap();
+        assert_eq!(ta, tb, "同一输入必须逐字节相同");
+        assert!(
+            ta.ends_with('\n') && !ta.ends_with("\n\n"),
+            "末尾恰好一个换行"
+        );
+        assert!(ta.contains(
+            "\"shot:arkansas_hailstorm.1\": {src: media/arkansas_hailstorm.mp4, in: 0s, out: 20s, desc: {景别: 中, 主体: 主持人, 动作: 讲述, 环境: 演播室}, cut_points: [4.48s], quality: {blur: 120.5, shake: 0.3, luma: 110, clipped: 0.01}, words: [{at: 1.2s, text: 你好}]}"
+        ), "{ta}");
+        assert!(ta.contains(
+            "\"ev:arkansas_hailstorm.1.1\": {shot: \"shot:arkansas_hailstorm.1\", at: 4.48s, kind: pause}"
+        ), "{ta}");
+        assert!(
+            ta.contains("M1: {src: media/m1.wav, bpm: 120, meter: 4, first_bar: 0s, bars: 16}"),
+            "{ta}"
+        );
+        assert!(ta.contains("marks: {}"), "{ta}");
+        assert!(
+            ta.contains("analysis: {asr: faster-whisper small, tool: clip-ingest}"),
+            "{ta}"
+        );
+        std::fs::remove_dir_all(&a).ok();
+        std::fs::remove_dir_all(&b).ok();
+    }
+
+    #[test]
+    fn write_then_read_round_trips() {
+        let dir = std::env::temp_dir().join(format!("clip-ingest-test-c-{}", std::process::id()));
+        write_sample(&dir);
+        let back = read_existing(&dir).unwrap();
+        let shot = &back.shots["shot:arkansas_hailstorm.1"];
+        assert_eq!(shot.src, "media/arkansas_hailstorm.mp4");
+        assert!((shot.start_s - 0.0).abs() < 1e-9 && (shot.end_s - 20.0).abs() < 1e-9);
+        assert_eq!(shot.desc["景别"], "中");
+        assert_eq!(shot.cut_points_s, vec![4.48]);
+        assert!((shot.quality.as_ref().unwrap().blur - 120.5).abs() < 1e-9);
+        assert_eq!(shot.words.len(), 1);
+        assert_eq!(shot.words[0].text, "你好");
+        assert_eq!(shot.events.len(), 1);
+        assert_eq!(shot.events[0].kind, "pause");
+        assert_eq!(back.music["M1"].bpm, 120);
+        assert_eq!(back.analysis["tool"], "clip-ingest");
+        assert_eq!(
+            back.sources["media/arkansas_hailstorm.mp4"],
+            "0123456789abcdef"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn read_missing_index_is_empty() {
+        let dir = std::env::temp_dir().join(format!("clip-ingest-test-d-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let back = read_existing(&dir).unwrap();
+        assert!(back.shots.is_empty() && back.music.is_empty() && back.sources.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn drop_src_keeps_other_sources() {
+        let dir = std::env::temp_dir().join(format!("clip-ingest-test-e-{}", std::process::id()));
+        write_sample(&dir);
+        let mut idx = read_existing(&dir).unwrap();
+        // 再挂一份别的 src 的条目，删第一份时它必须不动
+        idx.shots.insert(
+            "shot:other.1".to_string(),
+            IndexShot {
+                id: "shot:other.1".to_string(),
+                src: "media/other.mp4".to_string(),
+                start_s: 0.0,
+                end_s: 5.0,
+                ..Default::default()
+            },
+        );
+        idx.marks.insert(
+            "mk:other.1.goal".to_string(),
+            IndexMark {
+                id: "mk:other.1.goal".to_string(),
+                shot: "shot:other.1".to_string(),
+                at_s: 2.0,
+                by: "human".to_string(),
+            },
+        );
+        idx.sources
+            .insert("media/other.mp4".to_string(), "ff".to_string());
+        drop_src(&mut idx, "media/arkansas_hailstorm.mp4");
+        assert!(!idx.shots.contains_key("shot:arkansas_hailstorm.1"));
+        assert!(!idx.sources.contains_key("media/arkansas_hailstorm.mp4"));
+        assert!(idx.shots.contains_key("shot:other.1"));
+        assert!(idx.marks.contains_key("mk:other.1.goal"));
+        assert!(idx.music.contains_key("M1"), "音乐属于别的 src，不动");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn yaml_scalar_quotes_only_when_needed() {
+        assert_eq!(yaml_str("media/a.mp4"), "media/a.mp4");
+        assert_eq!(yaml_str("中"), "中");
+        assert_eq!(yaml_str("shot:A.1"), "\"shot:A.1\"");
+        assert_eq!(yaml_str("120"), "\"120\"");
+        assert_eq!(yaml_str("a: b"), "\"a: b\"");
+        assert_eq!(yaml_str(""), "\"\"");
+    }
+}

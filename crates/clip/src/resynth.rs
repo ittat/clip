@@ -267,9 +267,15 @@ impl MimoProvider {
 /// `~/workspace/ai-video-editor/data/venv-whisper/bin/python`。
 /// `resolve()` 从不失败：python 找不到时 `transcribe()` 再报（管线保留估算
 /// 与“未完成”标注，不把缺环境写成合成失败）。
+/// 语种：缺省 `zh`（resynth 反向检查是中文旁白）；入库用 `with_language("auto")`
+/// 自动检测（B-roll 语种不定，强制 zh 会把英文访谈转成中文幻觉词）。
+/// VAD：缺省关（resynth 是干净 TTS 音频）；入库用 `with_vad(true)` 滤掉
+/// 无语音段（风声/噪声的“温/泉”式幻觉词）。
 pub struct WhisperAsr {
     python: String,
     model: String,
+    language: String,
+    vad: bool,
 }
 
 /// faster-whisper 助手脚本（`scripts/whisper_asr.py`），编译进二进制，运行时写
@@ -292,19 +298,46 @@ impl WhisperAsr {
         Self {
             python,
             model: "small".to_string(),
+            language: "zh".to_string(),
+            vad: false,
         }
+    }
+
+    /// 转写用的 python 是否存在（只供测试的跳过判断用；缺了 transcribe 会直接报错）。
+    /// bin crate 里 pub 方法只在测试里用会被 dead_code 拦，按仓库惯例加 allow。
+    #[allow(dead_code)]
+    pub fn python_available(&self) -> bool {
+        Path::new(&self.python).exists()
+    }
+
+    /// 换语种（如 `"auto"` 自动检测）；只改本次调用的设置，不动缺省。
+    pub fn with_language(mut self, language: &str) -> Self {
+        self.language = language.to_string();
+        self
+    }
+
+    /// 开/关 VAD 过滤（滤掉无语音段再转写）。
+    pub fn with_vad(mut self, vad: bool) -> Self {
+        self.vad = vad;
+        self
     }
 
     /// 调助手脚本，带超时：超时先杀子进程再报错。stdout/stderr 直接丢弃
     ///（结果走 out.json 文件，避免管道写满死锁）。
     #[allow(clippy::disallowed_methods)] // 超时只管等子进程多久，不影响编译结果的确定性
     fn run_helper(&self, script: &Path, wav: &Path, out: &Path) -> Result<(), String> {
-        let mut child = Command::new(&self.python)
-            .arg(script)
+        let mut cmd = Command::new(&self.python);
+        cmd.arg(script)
             .arg(wav)
             .arg(out)
             .arg("--model")
             .arg(&self.model)
+            .arg("--language")
+            .arg(&self.language);
+        if self.vad {
+            cmd.arg("--vad");
+        }
+        let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1799,6 +1832,8 @@ mod tests {
         let asr = WhisperAsr {
             python: "/nonexistent/python".to_string(),
             model: "small".to_string(),
+            language: "zh".to_string(),
+            vad: false,
         };
         let outcomes = run(
             &dir,

@@ -345,6 +345,28 @@ fn render(p: &Project, r: &Value, only: Option<&SectionId>, beats: bool, head: S
     out.push_str(
         "下一步：view --ref <段> 看细节 · query <槽位> 找镜头 · queue 看待决 · propose 试改\n",
     );
+    // 素材库（阶段 6 C-M1）：入库后的镜头一览——镜头 ID + desc 四字段 + focus。
+    // 只做展示，不参与求解（原则 2：AI 读意义不读帧，镜头描述就是意义层）。
+    if !p.media.shots.is_empty() {
+        out.push_str("## 素材库\n");
+        for (sid, shot) in &p.media.shots {
+            let desc = ["景别", "主体", "动作", "环境"]
+                .iter()
+                .map(|k| {
+                    format!(
+                        "{k}:{}",
+                        shot.desc.get(*k).map(String::as_str).unwrap_or("—")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let focus = match shot.focus {
+                Some(f) => format!("focus:{f}"),
+                None => "focus:未评分".to_string(),
+            };
+            out.push_str(&format!("{sid} {desc} {focus}\n"));
+        }
+    }
     out
 }
 
@@ -988,6 +1010,11 @@ mod tests {
         assert!(v.contains("S2.b1【must】"), "{v}");
         assert!(!v.contains("S2.b2【must】"));
         assert!(v.contains("停 0.80s（声明 0.60s，吸附 +0.20s）"), "{v}");
+        assert!(v.contains("## 素材库"), "{v}");
+        assert!(
+            v.contains("shot:A.1 景别:中 主体:主持人 动作:讲述 环境:演播室 focus:0.9"),
+            "{v}"
+        );
         let small = view(&src, None, 300).unwrap();
         assert!(small.contains("--ref"));
         assert!(!small.contains("S2.b1  "), "退到一行一个段落");
