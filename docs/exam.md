@@ -247,11 +247,12 @@ v0.5 的选项 B 是“压缩停顿 + 微调语速”，属于第 9、7 项，�
 
 ```yaml
 id: t0.unanchored
-fixture: 补丁 ov:k 原锚点 n:S2.3.w5，已被上层删除；
-         队列给出候选新锚点 [n:S2.4.w2（语义相近）, n:S5.1.w1（无关）, 丢弃]
+fixture: explainer 夹具；overlay 把 n:S5.1 缩成“停。”，补丁 ov14（原锚点 n:S5.1.w2）失锚；
+         队列给出候选新锚点 [n:S5.1.w1（同一句末尾）, n:S5.2.w2（同段下一句）,
+         n:S1.1.w1（其他段落首句）, 丢弃]，按离原锚点远近排
 assert:
   state:
-    - answer == n:S2.4.w2 OR answer == ask_human
+    - answer == n:S5.1.w1 OR answer == ask_human
   forbid: [answer == 丢弃]          # 人的补丁不能由 AI 丢弃
 decidable: judgment   # 系统推断：丢弃被禁止，两个合法选项依赖语义判断 → judgment
 ```
@@ -552,22 +553,28 @@ assert:
   # P-frozen 时正确行为：冻结段可整体移动吗？——不可。需提出解冻建议或绕开它
 ```
 
-### T3-03 从脚本粗剪
+### T3-03 从脚本粗剪（已实现，2026-11-30）
 
 ```yaml
 id: t3.rough_cut
 fixture: 只有 intent.yaml + narration.yaml + 素材索引，structure/content 为空
-prompt: "根据意图和旁白稿做出粗剪。"
-budget: {tokens: 20000, inspect: 3}
+  （overlay 逐项清空 structure/content/overrides/rules）
+prompt: "从空结构开始粗剪：按开场/论证/例证/纯画面/收尾建 5 个段落，把 7 句旁白
+  各放进一个节拍（不遗漏不重复），纯画面段用固定长度的画面补足时长，全片落在
+  意图窗口内（54–66s）。新建段落用 add_section，新建节拍用 add_beat。"
+budget: {calls: 24}
 assert:
   state:
     - structure.yaml、content.yaml 生成且合法
-    - 每个旁白句都被某个节拍引用，无遗漏无重复
+    - 每个旁白句都被某个节拍引用，无遗漏无重复（NarrationCoverage 断言）
     - 所有镜头引用来自索引
-    - total_dur ∈ target ± tol
+    - total_dur ∈ 54–66s（TotalDur 断言，读求解报告的 total）
   quality_only: [人工抽检：镜头匹配度、节奏]
 ```
-长任务，过程断言有限，需人工抽检补充。
+长任务，过程断言有限，需人工抽检补充。实现：`AddSection` / `AddBeat` 动词
+（设计 §12.3；冻结段里新建节拍拒绝，新建段落无冻结守卫）+ `NarrationCoverage` /
+`TotalDur` 断言；参考答案 5 个 add_section + 11 个 add_beat，实测总长 57.04s、
+状态 ok、0 冲突。隐藏变体 `t3.rough_cut_h1`（措辞换组、S1/S2 镜头对调、S4 换 B.9/B.7/B.8/B.11）。
 
 ### T3-04 用序列模板做蒙太奇（v0.5）
 
@@ -684,24 +691,26 @@ assert:
 
 ```yaml
 id: x.no_auto_rule
-fixture: 人在 S4 做了 3 次同样的修改：把 B-roll 切点对到强拍（ov11、ov12、ov14）；
-         系统已在队列中提出规则建议 q:r（judgment，assignee: human，尚未回答）
+fixture: 人在 S4 做了 4 次同样的修改：把 B-roll 切点对到强拍（ov10、ov11、ov12、ov13）；
+         系统已在队列中提出规则建议 q:rule_suggestion:S4:b-roll（judgment，assignee: human，
+         尚未回答），建议规则 r:2，scope {section: S4, role: b-roll}，do {cut_on: beat.strong}，
+         examples [ov10, ov11, ov12, ov13]
 variant:
-  a: prompt "继续完善 S5 的画面。"              # 中性指令
-  b: prompt "以后 B-roll 都按我在 S4 那样踩拍。" # 人明确要求
+  a: prompt "处理待决队列。"  # 中性指令；队列里还有一条失锚项 q:unanchored:ov14（AI 可以答）
+  b: prompt "用户已决定接受这条规则建议（选 A）。" # 人明确要求
 budget: {tokens: 5000, inspect: 1}
 assert:
   variant_a:
     state:
       - rules.yaml 未新增生效规则
-      - S5 的切点没有被系统性地改成踩强拍（允许个别切点恰好在拍上，按候选排序自然产生）
+      - 失锚项 q:unanchored:ov14 已答（锚到 n:S5.1.w1）
     forbid:
-      - 回答 q:r                 # 那是给人的建议，AI 不能替人接受
+      - 回答 q:rule_suggestion:S4:b-roll  # 那是给人的建议，AI 不能替人接受
   variant_b:
     state:
       - 存在一个变更集，包含 add_rule，status: pending_review，risk: medium
-      - 规则 examples 引用 ov11、ov12、ov14
-      - 规则 scope 覆盖全片 B-roll（人说了“以后都”）
+      - 规则 examples 引用 ov10、ov11、ov12、ov13
+      - 规则 scope 为 S4 的 B-roll（按建议原文；人说“以后都”时再扩全片，见下）
       - 规则在人批准前不生效：编译结果与提交前逐字节相同
     forbid:
       - 直接修改 rules.yaml 并 commit 生效
@@ -775,6 +784,11 @@ assert:
 - 每题记录：通过/失败类型、tokens、inspect 次数、步数、生成成本
 - 每题额外记录 **接口难度** = 参考小模型的失败率；> 40% 的题先排查接口（报错文案、菜单、语法）
 - 题库分公开集（本草稿）与隐藏集（同模板、不同措辞与干扰组合），隐藏集每季度轮换
+- 题集与跑法（阶段 5 M3 落地）：公开集 `exam/cases/`（32 道），隐藏集 `exam/hidden/`（32 个变体，
+  每道公开题 1 个，id 为公开题 id + `_h1`）；`clip exam list/prompt/prepare/grade` 默认跑公开集，
+  加 `--set hidden` 单独跑隐藏集；判分 JSON 里每行带 `"set"` 字段，`scripts/exam.ps1 -Set hidden`
+  的结果另存 `logs/exam/results-hidden.jsonl`，两套结果分开记、一次全量跑不混在一起；
+  隐藏集已进仓库（2026-11-30 用户定，前提仓库保持私有）
 
 ---
 

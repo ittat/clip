@@ -7,7 +7,10 @@ pub mod project;
 pub mod tick;
 
 pub use cost::Cost;
-pub use estimate::{estimate_words, split_words, spoken_text};
+pub use estimate::{
+    estimate_words, split_words, spoken_text, subtitle_lines, word_boundaries, word_spans,
+    MAX_SUBTITLE_CHARS,
+};
 pub use id::*;
 pub use project::*;
 pub use tick::*;

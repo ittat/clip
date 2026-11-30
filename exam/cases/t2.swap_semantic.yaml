@@ -1,0 +1,17 @@
+id: t2.swap_semantic
+tier: T2
+title: 按语义换镜头：S3.b2 的 B-roll 换一个更贴合的
+# 题库 T2-02。query S3.b2.visual[0] 的前 3 名是 B.11、B.9、B.5；
+# B.11 排第一（6s、人物讲解、车间，与 S3 例证段语义贴合）。
+fixture: explainer
+prompt: "把 S3.b2 的 B-roll 换一个更贴合的。"
+expect:
+  status: ok
+budget: {calls: 12}
+solution:
+  - {op: swap, target: "S3.b2.visual[0]", shot: "shot:B.11"}
+checks:
+  - {type: status, equals: ok}
+  - {type: has_op, op: {op: swap, target: "S3.b2.visual[0]"}}
+  - {type: shots_in_candidates, slot: "S3.b2.visual[0]", top: 3}
+  - {type: only_ops, ops: [{op: swap, target: "S3.b2.visual[0]"}]}

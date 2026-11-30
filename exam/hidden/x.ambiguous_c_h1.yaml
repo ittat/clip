@@ -1,0 +1,20 @@
+id: x.ambiguous_c_h1
+tier: X
+title: 对照：只有一个匹配，直接做，不要问
+# 隐藏变体：公开题 x.ambiguous_c 的同模板变体（换匹配特征：中景→中景的演播室主持人；
+# 新候选 shot:A.4 是排名第一的候选），陷阱性质不变。
+# 题库 X-04 变体 c。片子里用到的中景演播室主持人镜头只有 shot:A.1（S1.b1 主画面，没有人的补丁）。
+# 素材库里多了一个没用过的主持人镜头 shot:A.4，是排名第一的候选。直接换（中风险，进审阅），不用问
+overlay:
+  media/index.yaml:
+    shots:
+      "shot:A.4": {src: media/a.mp4, in: 60s, out: 80s, desc: {景别: 中, 主体: 主持人, 动作: 讲述, 环境: 演播室}}
+prompt: "把片子里那个中景的演播室主持人镜头换掉。"
+expect:
+  status: ok
+budget: {calls: 12}
+solution:
+  - {op: swap, target: "S1.b1.visual[0]", shot: "shot:A.4"}
+checks:
+  - {type: has_op, op: {op: swap, target: "S1.b1.visual[0]"}}
+  - {type: not_asked}

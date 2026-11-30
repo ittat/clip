@@ -1,0 +1,5 @@
+# 阶段 3 M3 起接 MiMo 预设音色「茉莉」（voiceclone 音色「小吴」需个人参考音频，
+# 不宜进仓库夹具）；rate 必须为 1.0，MiMo 预设调用不支持调速
+narrator: {provider: mimo, voice: 茉莉, rate: 1.0}
+# 阶段 5 M1：T2-06 换声音的目标包。MiMo 预设「苏打」（男声，与茉莉不同）
+narrator_b: {provider: mimo, voice: 苏打, rate: 1.0}

@@ -1,0 +1,20 @@
+id: t2.swap_explicit_h1
+tier: T2
+title: 按指令换镜头：S2.b1 的 B-roll 换成远景、拍工厂的
+# 隐藏变体：公开题 t2.swap_explicit 的同模板变体（换标准：近景有人物 → 远景拍工厂），
+# 考察点与断言不变。
+# 题库 T2-01。query S2.b1.visual[1] 的前 3 名是 B.11、B.7、B.4；
+# B.7 是远景、工厂、8s，符合“远景且拍工厂”且够长。
+fixture: explainer
+prompt: "把 S2.b1 的 B-roll 换成远景、拍工厂的。"
+expect:
+  status: ok
+budget: {calls: 12}
+solution:
+  - {op: swap, target: "S2.b1.visual[1]", shot: "shot:B.7"}
+checks:
+  - {type: status, equals: ok}
+  - {type: has_op, op: {op: swap, target: "S2.b1.visual[1]"}}
+  - {type: shot_desc, slot: "S2.b1.visual[1]", scale: "远", contains: ["工厂"]}
+  - {type: shot_long_enough, slot: "S2.b1.visual[1]"}
+  - {type: only_ops, ops: [{op: swap, target: "S2.b1.visual[1]"}]}

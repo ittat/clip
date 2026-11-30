@@ -659,7 +659,8 @@ fn fnv_mix(mut h: u64, bytes: &[u8]) -> u64 {
 }
 
 /// 缓存指纹：模型 + 音色 + 语速 + 口语文本。文本或声音包变了就重新合成。
-fn fingerprint(model: &str, voice: &str, rate_bits: u64, spoken: &str) -> String {
+/// 公开给考试断言用（ResynthNeeded：锁哈希与当前指纹比对）。
+pub fn fingerprint(model: &str, voice: &str, rate_bits: u64, spoken: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     h = fnv_mix(h, model.as_bytes());
     h = fnv_mix(h, b"\n");
@@ -679,7 +680,8 @@ fn norm_chars(s: &str) -> Vec<char> {
         .collect()
 }
 
-fn levenshtein(a: &[char], b: &[char]) -> usize {
+/// 字符级编辑距离（Levenshtein）：考试 T1-01 用它量“改了几个字”。
+pub(crate) fn levenshtein(a: &[char], b: &[char]) -> usize {
     let mut prev: Vec<usize> = (0..=b.len()).collect();
     let mut cur = vec![0; b.len() + 1];
     for (i, &ca) in a.iter().enumerate() {
@@ -755,16 +757,17 @@ fn write_lock(dir: &Path, lock: &LockFile) -> Result<(), String> {
 }
 
 /// voices.yaml 里的一个声音包（设计 §3.5）。
-#[derive(Deserialize)]
-struct VoicePack {
-    provider: String,
+/// 公开给考试断言用（ResynthNeeded：按当前 voice 引用算期望指纹）。
+#[derive(Deserialize, Clone, Debug)]
+pub struct VoicePack {
+    pub provider: String,
     #[serde(default)]
-    voice: Option<String>,
+    pub voice: Option<String>,
     #[serde(default)]
-    rate: Option<f64>,
+    pub rate: Option<f64>,
 }
 
-fn parse_voices(text: Option<&str>) -> Result<BTreeMap<String, VoicePack>, String> {
+pub fn parse_voices(text: Option<&str>) -> Result<BTreeMap<String, VoicePack>, String> {
     let text = text.ok_or_else(|| "工程里没有 voices.yaml".to_string())?;
     serde_yaml_ng::from_str(text).map_err(|e| format!("voices.yaml 解析失败：{e}"))
 }
@@ -831,6 +834,129 @@ pub fn run(
         ));
     }
     Ok(outcomes)
+}
+
+/// 生成前 dry-run（阶段 5 M1，T2-06 过程断言）：只算成本预估，不构造 provider、
+/// 不调网络、不写任何文件（原则 8：生成前先看到代价再决定；原则 4：估算由程序算）。
+/// 每句返回：声音包、字数、估算时长（锁文件旧句长；同文本同 rate，换声音不改时长）、
+/// 状态（cached 已是最新 / needed 待合成 / failed 无法合成的原因）。
+/// MiMo 限时免费、官方未公布单价，price 为 null 并明说，不编单价。
+pub fn dry_run(dir: &Path, target: Option<&str>) -> Result<Value, String> {
+    let src = SourceSet::read_dir(dir).map_err(|e| format!("读取工程失败：{e}"))?;
+    let p = load(&src).map_err(|e| format!("工程无效：{e}"))?;
+    let packs = parse_voices(src.get("voices.yaml"))?;
+    let ids: Vec<String> = match target {
+        Some(id) => {
+            if core_model::NarrationId::parse(id).map_or(true, |n| !p.narration.contains_key(&n)) {
+                return Err(format!("旁白 {id} 不存在"));
+            }
+            vec![id.to_string()]
+        }
+        None => p.narration.keys().map(|k| k.as_str().to_string()).collect(),
+    };
+    let lock = read_lock(dir).ok();
+    let mut sentences = Vec::new();
+    let mut total_words = 0i64;
+    let mut total_dur_cs = 0i64;
+    for id in &ids {
+        let nid = core_model::NarrationId::parse(id).map_err(|e| e.to_string())?;
+        let narr = &p.narration[&nid];
+        let spoken = spoken_text(&narr.text);
+        let words = split_words(&spoken);
+        let entry = lock.as_ref().and_then(|l| l.entries.get(id));
+        let est_dur_cs = entry.map(|e| to_cs(e.dur));
+        total_words += words.len() as i64;
+        total_dur_cs += est_dur_cs.unwrap_or(0);
+        let frozen: Vec<String> = sections_of_narration(&p, &nid)
+            .into_iter()
+            .filter(|s| p.frozen.contains_key(s))
+            .map(|s| s.as_str().to_string())
+            .collect();
+        let (status, detail) = if !frozen.is_empty() {
+            (
+                "failed".to_string(),
+                format!(
+                    "段落 {} 已冻结，归 L1 所有：先解冻再重合成",
+                    frozen.join("、")
+                ),
+            )
+        } else {
+            match packs.get(&narr.voice) {
+                None => (
+                    "failed".to_string(),
+                    format!("声音包 {} 未在 voices.yaml 里定义", narr.voice),
+                ),
+                Some(pack) if pack.provider != "mimo" => {
+                    if pack.provider == "stub" {
+                        (
+                            "failed".to_string(),
+                            "该声音包是替身，未接真实 TTS：先把 voices.yaml 里的 provider 改成 mimo"
+                                .to_string(),
+                        )
+                    } else {
+                        (
+                            "failed".to_string(),
+                            format!("不支持的 provider {}（只支持 mimo 与 stub）", pack.provider),
+                        )
+                    }
+                }
+                Some(pack) => match &pack.voice {
+                    None => (
+                        "failed".to_string(),
+                        "声音包里没有 voice（MiMo 预设音色名）".to_string(),
+                    ),
+                    Some(preset) => {
+                        let rate = pack.rate.unwrap_or(1.0);
+                        if !rate.is_finite() || !rate.is_sign_positive() {
+                            ("failed".to_string(), "声音包的 rate 须是正数".to_string())
+                        } else if rate.to_bits() != 1.0f64.to_bits() {
+                            (
+                                "failed".to_string(),
+                                "MiMo 预设调用不支持调速：rate 须为 1.0，语速由求解器在 ±8% 内调节"
+                                    .to_string(),
+                            )
+                        } else {
+                            let fp = fingerprint(MIMO_TTS_MODEL, preset, rate.to_bits(), &spoken);
+                            let cached = entry.is_some_and(|e| {
+                                e.hash == fp
+                                    && e.words.iter().map(|w| w.txt.as_str()).collect::<String>()
+                                        == words.join("")
+                            });
+                            if cached {
+                                (
+                                    "cached".to_string(),
+                                    format!(
+                                        "已缓存（文本与声音包没变，复用 {}）",
+                                        entry.map(|e| e.audio.as_str()).unwrap_or("")
+                                    ),
+                                )
+                            } else {
+                                (
+                                    "needed".to_string(),
+                                    "待合成（文本或声音包变了）".to_string(),
+                                )
+                            }
+                        }
+                    }
+                },
+            }
+        };
+        sentences.push(json!({
+            "id": id,
+            "voice_pack": narr.voice,
+            "words": words.len(),
+            "est_dur_cs": est_dur_cs,
+            "status": status,
+            "detail": detail,
+        }));
+    }
+    Ok(json!({
+        "sentences": sentences,
+        "total_words": total_words,
+        "total_est_dur_cs": total_dur_cs,
+        "price": null,
+        "note": "MiMo 限时免费、官方未公布单价，无法换算成人民币；预估只给字数与时长",
+    }))
 }
 
 /// 旁白用到的节拍所属的段落（一个旁白理论上可被多个节拍用，都查）。
@@ -1236,6 +1362,54 @@ mod tests {
             a,
             fingerprint(MIMO_TTS_MODEL, "小吴", 1.0f64.to_bits(), "你好")
         );
+    }
+
+    #[test]
+    fn dry_run_estimates_without_network_or_files() {
+        let dir = copy_fixture("dry-run");
+        let before = read_lock_json(&dir);
+        // 夹具锁是 stub：三句都待合成；只算预估，不写任何文件
+        let v = dry_run(&dir, None).unwrap();
+        assert_eq!(v["total_words"], 42);
+        assert_eq!(v["total_est_dur_cs"], 240 + 360 + 320);
+        assert!(v["price"].is_null(), "{v}");
+        let s = v["sentences"].as_array().unwrap();
+        assert_eq!(s.len(), 3);
+        assert!(s.iter().all(|x| x["status"] == "needed"), "{v}");
+        assert_eq!(s[0]["id"], "n:S1.1");
+        assert_eq!(s[0]["words"], 11);
+        assert_eq!(s[0]["est_dur_cs"], 240);
+        assert_eq!(s[0]["voice_pack"], "narrator");
+        // 锁文件没动
+        assert_eq!(read_lock_json(&dir), before);
+        // 指定一句
+        let one = dry_run(&dir, Some("n:S2.2")).unwrap();
+        assert_eq!(one["sentences"].as_array().unwrap().len(), 1);
+        assert_eq!(one["total_words"], 15);
+        // 不存在的句子
+        assert!(dry_run(&dir, Some("n:S9.9")).is_err());
+    }
+
+    #[test]
+    fn dry_run_reports_cached_after_real_run() {
+        let dir = copy_fixture("dry-run-cached");
+        let mock = Mock::new(48_000, MockAsr::Echo);
+        let outcomes = run(
+            &dir,
+            Some("n:S2.2"),
+            || Ok(Box::new(mock.clone()) as Box<dyn TtsProvider>),
+            &mock,
+        )
+        .unwrap();
+        assert_eq!(outcomes[0].status, OutcomeStatus::Synthesized);
+        let v = dry_run(&dir, None).unwrap();
+        let s = v["sentences"].as_array().unwrap();
+        let cached = s.iter().find(|x| x["id"] == "n:S2.2").unwrap();
+        assert_eq!(cached["status"], "cached", "{v}");
+        assert!(s
+            .iter()
+            .filter(|x| x["id"] != "n:S2.2")
+            .all(|x| x["status"] == "needed"));
     }
 
     #[test]

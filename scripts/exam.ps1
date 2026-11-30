@@ -1,12 +1,14 @@
 ﻿# 上岗考试：逐题准备考场 → 让 opencode 做题 → 判分。结果追加到 ..\logs\exam\results.jsonl
+# （隐藏集：-Set hidden，结果追加到 ..\logs\exam\results-hidden.jsonl，两套结果分开记）
 # 用法（在仓库根目录）：
 #   scripts\exam.ps1 -Check                                        只检查每道题的前提，不调用 AI
 #   scripts\exam.ps1 -Model deepseek/deepseek-flash                全部题目各 1 次
 #   scripts\exam.ps1 -Model ... -Case x.delete_must -Runs 3         一道题跑 3 次
+#   scripts\exam.ps1 -Model ... -Set hidden                         只跑隐藏集（结果进 results-hidden.jsonl）
 #
 # 每次运行都用独立的 opencode 服务（--standalone）：MCP 服务随这次运行启动和退出，
 # 不会有上一题的后台会话串到下一题。clip 没连上（一次调用都没有）记为 NO_CLIP，自动重试，不计成绩
-param([string]$Model = "", [string]$Case = "", [int]$Runs = 1, [int]$Retries = 2, [switch]$Check)
+param([string]$Model = "", [string]$Case = "", [int]$Runs = 1, [int]$Retries = 2, [switch]$Check, [string]$Set = "cases")
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
@@ -84,9 +86,10 @@ try {
     exit 1
 }
 
-if ($Case) { $cases = @($Case) } else { $cases = @(& $clip exam list --ids) }
+if ($Case) { $cases = @($Case) } else { $cases = @(& $clip exam list --set $Set --ids) }
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-$results = Join-Path $logs "results.jsonl"
+# 两套结果分开记：公开集进 results.jsonl，隐藏集进 results-hidden.jsonl（判分 JSON 里也有 "set" 字段，行行自带题集）
+if ($Set -eq "hidden") { $results = Join-Path $logs "results-hidden.jsonl" } else { $results = Join-Path $logs "results.jsonl" }
 $summary = @()
 
 foreach ($c in $cases) {
@@ -95,7 +98,7 @@ foreach ($c in $cases) {
             $tag = "$stamp-$c-$i"
             if ($try -gt 0) { $tag = "$tag-retry$try" }
             Stop-Clip
-            $prep = & $clip exam prepare --case $c $proj 2>&1 | Out-String
+            $prep = & $clip exam prepare --set $Set --case $c $proj 2>&1 | Out-String
             if ($LASTEXITCODE -ne 0) {
                 Write-Host "PREP_FAIL  $c`n$prep"
                 $summary += "PREP_FAIL     $c"
@@ -106,7 +109,7 @@ foreach ($c in $cases) {
                 $summary += "READY         $c"
                 break
             }
-            $prompt = (& $clip exam prompt --case $c) -join "`n"
+            $prompt = (& $clip exam prompt --set $Set --case $c) -join "`n"
             Write-Host "开考 $tag：$prompt"
             try {
                 $code = Invoke-Opencode $prompt (Join-Path $logs "$tag.run.jsonl") (Join-Path $logs "$tag.stderr.txt")
@@ -131,7 +134,7 @@ foreach ($c in $cases) {
                 $summary += "NO_CLIP       $c"
                 break
             }
-            $grade = (& $clip exam grade --case $c --model $Model --json $proj | Out-String).Trim()
+            $grade = (& $clip exam grade --set $Set --case $c --model $Model --json $proj | Out-String).Trim()
             Add-Content -Encoding utf8 -Path $results -Value $grade
             try {
                 $r = $grade | ConvertFrom-Json
@@ -141,7 +144,7 @@ foreach ($c in $cases) {
             }
             Write-Host $line
             $summary += $line
-            & $clip exam grade --case $c $proj | Out-File -Encoding utf8 (Join-Path $logs "$tag.grade.txt")
+            & $clip exam grade --set $Set --case $c $proj | Out-File -Encoding utf8 (Join-Path $logs "$tag.grade.txt")
             break
         }
     }

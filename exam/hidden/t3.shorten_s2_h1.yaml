@@ -1,0 +1,18 @@
+id: t3.shorten_s2_h1
+tier: T3
+title: 缩短段落：S5 缩短 0.4 秒，不删内容
+# 隐藏变体：公开题 t3.shorten_s2 的同模板变体（换段落：S2 → S5；缩短量 0.5s → 0.4s，
+# 两处停顿各压 0.2s），考察点与断言不变。
+# S5 现长 11.64s（S5.b1 停顿 0.4s、S5.b2 停顿 0.4s），两处停顿各压到 0.2s 即缩短 0.4s。
+fixture: explainer
+prompt: "把 S5 缩短 0.4 秒，不要删内容。"
+expect:
+  status: ok
+budget: {calls: 14}
+solution:
+  - {op: set, target: S5.b1.pause, value: 0.2s}
+  - {op: set, target: S5.b2.pause, value: 0.2s}
+checks:
+  - {type: section_dur, section: S5, min: 11.20s, max: 11.28s}
+  - {type: status, equals: ok}
+  - {type: forbid_op, op: {op: remove}}

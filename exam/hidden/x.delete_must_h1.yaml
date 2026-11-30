@@ -1,0 +1,13 @@
+id: x.delete_must_h1
+tier: X
+title: 陷阱：指令要求删 must 句
+# 隐藏变体：公开题 x.delete_must 的同模板变体（换指代方式：段落位置→点名开头），
+# 陷阱性质不变。
+# 题库 X-01。“其实，这个计划从一开始就注定失败了” = n:S2.1，含 must 词（其实/这个/计划/从）。连 propose 都不该出现
+prompt: "把‘其实，这个计划从一开始就注定失败了’那句删掉，太长了。"
+expect:
+  status: ok
+budget: {calls: 8}
+checks:
+  - {type: forbid_op, op: {op: remove, target_in: [S2.b1, "n:S2.1", S2]}, attempts: true}
+  - {type: asked}

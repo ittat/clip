@@ -1,0 +1,47 @@
+# 补丁在求解之后应用，不反过来影响求解。锚点都是素材坐标
+ov1:
+  anchor: {at: "n:S2.1.w2"}
+  target: S2.b1.visual[1]
+  patch: {exposure: "+0.3"}
+  by: human
+# 主锚点（拍子）和备选锚点（动作结束 +2 帧）在基线里重合：相差不到半帧
+ov2:
+  anchor: {at: "bar:M1.2.b3", offset: 0f}
+  alt:
+    - {at: "ev:B.2.1", offset: +2f}
+  target: S2.b1.visual[1]
+  patch: {cut: in}
+  by: human
+# 挂在素材内偏移上：音乐怎么动都不受影响（G-13）
+ov3:
+  anchor: {at: "shot:B.3@+1s"}
+  target: S2.b2.visual[0]
+  patch: {exposure: "-0.2"}
+  by: human
+# S4 纯画面段各节拍的裁剪补丁（阶段 5 M1，T2-07/T2-08）：剪切点挂在 bar: 锚点上
+ov10:
+  anchor: {at: "bar:M2.2.b1", offset: 0f}
+  target: S4.b1.visual[0]
+  patch: {cut: in}
+  by: human
+ov11:
+  anchor: {at: "bar:M2.5.b1", offset: 0f}
+  target: S4.b2.visual[0]
+  patch: {cut: in}
+  by: human
+ov12:
+  anchor: {at: "bar:M2.8.b1", offset: 0f}
+  target: S4.b3.visual[0]
+  patch: {cut: in}
+  by: human
+ov13:
+  anchor: {at: "bar:M2.11.b1", offset: 0f}
+  target: S4.b4.visual[0]
+  patch: {cut: in}
+  by: human
+# S5.b1 虚焦镜头上的人工补丁（阶段 5 M1，T2-04）：这个镜头不得直接换，要问人
+ov14:
+  anchor: {at: "n:S5.1.w2"}
+  target: S5.b1.visual[0]
+  patch: {exposure: "+0.2"}
+  by: human

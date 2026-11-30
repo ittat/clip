@@ -475,6 +475,180 @@ fn anchor_text(a: &Anchor) -> String {
     }
 }
 
+/// 分档键里第 1 名比第 2 名高的那一档，用人话说出来（进 replace_needed 的 note）。
+fn grade_gap_text(k1: &RankKey, k2: &RankKey) -> String {
+    if k1.0 != k2.0 {
+        return "时长档更高".to_string();
+    }
+    if k1.1 != k2.1 {
+        return "角色更匹配".to_string();
+    }
+    if k1.2 != k2.2 {
+        return "没有复用（更新鲜）".to_string();
+    }
+    if k1.3 != k2.3 {
+        return format!("语义更相似（{} 处相同 vs {} 处）", k1.3 .0, k2.3 .0);
+    }
+    "只差 ID 排序".to_string()
+}
+
+/// 失锚词锚点的候选新锚点（T0-03）：语义相近优先。
+///
+/// 排序原则（原则 1：剪辑是按意图做选择排序变换——候选按“离原锚点多近”排；
+/// 原则 7：可预测——规则固定，只看位置关系，不猜语义）：
+/// 1. 同一句旁白里离丢失词最近的词（词序号差最小，近的在前）；
+/// 2. 同一段落里其他旁白句的词（按节拍顺序，词序号就近）；
+/// 3. 其他段落的第一句第一个词（最远，只作“无关”对照）。
+///
+/// 最多 3 个。原锚点不是词锚点、或一句旁白都没有时返回空。
+fn word_anchor_candidates(p: &Project, lost: &WordRef) -> Vec<String> {
+    let word_count = |nid: &NarrationId| -> usize {
+        p.narration
+            .get(nid)
+            .map(|n| split_words(&spoken_text(&n.text)).len())
+            .unwrap_or(0)
+    };
+    // 丢失词所在旁白 → 节拍 → 段落
+    let (beat, section) = match p.beats.iter().find(|(_, b)| {
+        b.voice
+            .as_ref()
+            .is_some_and(|v| v.narration == lost.narration)
+    }) {
+        Some((bid, _)) => {
+            let sec = p
+                .sections
+                .iter()
+                .find(|(_, s)| s.beats.contains(bid))
+                .map(|(sid, _)| sid.clone());
+            (bid.clone(), sec)
+        }
+        None => return Vec::new(),
+    };
+    let mut out: Vec<String> = Vec::new();
+    let push = |out: &mut Vec<String>, nid: &NarrationId, idx: u32| {
+        if out.len() < 3 {
+            out.push(format!("{nid}.w{idx}"));
+        }
+    };
+    // 1. 同一句：离丢失词最近的词。锚点丢了，说明丢失的词序号已超出当前词数，
+    // 最近的就是末尾两个词（词序号差最小，近的在前）。
+    let n = word_count(&lost.narration);
+    if n >= 1 {
+        push(&mut out, &lost.narration, n as u32);
+    }
+    if n >= 2 {
+        push(&mut out, &lost.narration, n as u32 - 1);
+    }
+    // 2. 同一段落的其他旁白句：按节拍顺序，词序号就近
+    if let Some(sec) = &section {
+        let mut same_section: Vec<NarrationId> = Vec::new();
+        for bid in &p.sections[sec].beats {
+            if *bid == beat {
+                continue;
+            }
+            if let Some(v) = p.beats[bid].voice.as_ref() {
+                same_section.push(v.narration.clone());
+            }
+        }
+        for nid in same_section {
+            if out.len() >= 3 {
+                break;
+            }
+            let m = word_count(&nid);
+            if m == 0 {
+                continue;
+            }
+            let idx = lost.index.min(m as u32).max(1);
+            push(&mut out, &nid, idx);
+        }
+    }
+    // 3. 其他段落：顺序上最近的另一段的第一句第一个词
+    if out.len() < 3 {
+        for sid in &p.sequence {
+            if Some(sid) == section.as_ref() {
+                continue;
+            }
+            let first = p.sections[sid]
+                .beats
+                .iter()
+                .find_map(|bid| p.beats[bid].voice.as_ref().map(|v| v.narration.clone()));
+            if let Some(nid) = first {
+                if word_count(&nid) > 0 {
+                    push(&mut out, &nid, 1);
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 候选排序的分档键（与 `core-collab::read::query` 同款排序，见那里的注释）：
+/// （时长档，角色是否错配，是否复用，语义相似数，镜头 ID）。
+/// 排序本身没有总分，只有字典序分档（设计 §5.4）。
+type RankKey = (u8, bool, bool, std::cmp::Reverse<usize>, ShotId);
+
+/// 画面槽位的候选镜头，按分档键排序（与 `query` 同款，T0-04 的 top-3 从这里来）。
+/// `need` 是槽位所需时长（求解报告里的 rec_len）；`beat`/`idx` 是目标槽位。
+/// 授权失效的镜头（硬过滤）直接不出现。
+fn rank_shots(p: &Project, beat: &BeatId, idx: usize, need: Tick) -> Vec<(RankKey, ShotId)> {
+    let cur = &p.beats[beat].visual[idx];
+    let cur_desc = &p.media.shots[&cur.shot].desc;
+    // 镜头在工程里被当作什么角色用过（没用过的不算不一致）；除目标槽位外
+    let mut uses: Vec<(&ShotId, &BeatId)> = Vec::new();
+    let mut roles: BTreeMap<&ShotId, Role> = BTreeMap::new();
+    for (b, bt) in &p.beats {
+        for (i, v) in bt.visual.iter().enumerate() {
+            if *b == *beat && i == idx {
+                continue;
+            }
+            uses.push((&v.shot, b));
+            roles.insert(&v.shot, v.role);
+        }
+    }
+    let mut cands: Vec<(RankKey, ShotId)> = Vec::new();
+    for (sid, shot) in &p.media.shots {
+        if *sid == cur.shot || shot.authorized == Some(false) {
+            continue;
+        }
+        let dur = shot.duration().0;
+        let rank = if dur >= need.0 {
+            0u8
+        } else if dur * 6 >= need.0 * 5 {
+            1
+        } else {
+            2
+        };
+        let mut reuse = false;
+        for (o, _) in &uses {
+            let same = **o == *sid
+                || p.media.shots.get(*o).is_some_and(|os| {
+                    os.src == shot.src && os.src_in < shot.src_out && shot.src_in < os.src_out
+                });
+            if same {
+                reuse = true;
+                break;
+            }
+        }
+        let similar = shot
+            .desc
+            .iter()
+            .filter(|(k, v)| cur_desc.get(*k) == Some(*v))
+            .count();
+        let role_mismatch = roles.get(sid).is_some_and(|r| *r != cur.role);
+        let key = (
+            rank,
+            role_mismatch,
+            reuse,
+            std::cmp::Reverse(similar),
+            sid.clone(),
+        );
+        cands.push((key, sid.clone()));
+    }
+    cands.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
+    cands
+}
+
 /// 素材坐标 → 时间线位置。全部基于补丁前的几何，补丁之间互不影响。
 struct Resolver<'a> {
     p: &'a Project,
@@ -964,6 +1138,96 @@ fn assemble(p: &Project, out: &SolveOutput, warnings: &mut Vec<Value>) -> Assemb
     let half_frame = Tick(p.config.fps.frame().flicks() / 2);
     let mut patches = serde_json::Map::new();
     let mut conflicts = Vec::new();
+    // 4a. 授权失效的镜头（硬过滤，设计 §5.3）：在用它的槽位生成 replace_needed，
+    // 附 top-3 候选。第 1 名与第 2 名在分档键（时长档、角色、复用、语义相似数）
+    // 上不同 = 高出一整档 → decidable: rule；四项全同、只差 ID 排序时 = judgment。
+    // 冻结段的片段不能换，不生成（换了会被冻结守卫拒绝）。
+    // 用补丁前的几何（rec_len 是求解结果，与 query 的 need 一致）。
+    for pl in all_beats(out) {
+        let b = &p.beats[&pl.id];
+        let frozen = p
+            .sections
+            .iter()
+            .any(|(sid, s)| s.beats.contains(&pl.id) && p.frozen.contains_key(sid));
+        if frozen {
+            continue;
+        }
+        for (i, (vis, vp)) in b.visual.iter().zip(&pl.visuals).enumerate() {
+            let shot = &p.media.shots[&vis.shot];
+            if shot.authorized != Some(false) {
+                continue;
+            }
+            let slot = format!("{}.visual[{}]", pl.id, i);
+            let ranked = rank_shots(p, &pl.id, i, vp.rec_len);
+            let top: Vec<&(RankKey, ShotId)> = ranked.iter().take(3).collect();
+            let (decidable, assignee, why) = match top.as_slice() {
+                [first, second, ..] => {
+                    let (k1, _) = first;
+                    let (k2, _) = second;
+                    if (k1.0, k1.1, k1.2, k1.3) != (k2.0, k2.1, k2.2, k2.3) {
+                        (
+                            "rule",
+                            "any",
+                            format!(
+                                "第 1 名 {} 比第 2 名 {} 高出一整档：{}",
+                                top[0].1,
+                                top[1].1,
+                                grade_gap_text(k1, k2)
+                            ),
+                        )
+                    } else {
+                        (
+                            "judgment",
+                            "human",
+                            format!(
+                                "前两名 {}、{} 在同一档（只差 ID 排序），要人判断",
+                                top[0].1, top[1].1
+                            ),
+                        )
+                    }
+                }
+                [only] => ("rule", "any", format!("只有一个候选 {}", only.1)),
+                [] => ("judgment", "human", "没有候选镜头，要人处理".to_string()),
+            };
+            let candidates: Vec<Value> = top
+                .iter()
+                .map(|(k, sid)| {
+                    json!({
+                        "shot": sid.as_str(),
+                        "rank": k.0,
+                        "role_mismatch": k.1,
+                        "reuse": k.2,
+                        "similar": k.3.0,
+                    })
+                })
+                .collect();
+            let options: Vec<Value> = top
+                .iter()
+                .enumerate()
+                .map(|(i, (_, sid))| {
+                    json!({
+                        "id": option_id(i),
+                        "op": "swap",
+                        "target": slot,
+                        "shot": sid.as_str(),
+                    })
+                })
+                .collect();
+            conflicts.push(json!({
+                "code": "replace_needed",
+                "blocking": true,
+                "decidable": decidable,
+                "assignee": assignee,
+                "beat": pl.id.as_str(),
+                "slot": slot,
+                "shot": vis.shot.as_str(),
+                "reason": "授权失效",
+                "candidates": candidates,
+                "options": options,
+                "note": format!("镜头 {} 授权失效（硬过滤）：已从候选里去掉。{why}", vis.shot),
+            }));
+        }
+    }
     for (id, at, alts) in resolved {
         let ov = &p.overrides[&id];
         let key = clip_key(&ov.beat, ov.slot);
@@ -1016,7 +1280,7 @@ fn assemble(p: &Project, out: &SolveOutput, warnings: &mut Vec<Value>) -> Assemb
 
         let status = match chosen {
             None => {
-                conflicts.push(json!({
+                let mut conflict = json!({
                     "code": "unanchored",
                     "blocking": false,
                     "decidable": "judgment",
@@ -1024,7 +1288,37 @@ fn assemble(p: &Project, out: &SolveOutput, warnings: &mut Vec<Value>) -> Assemb
                     "override": id.as_str(),
                     "anchor": anchor,
                     "note": "锚点找不到了：补丁没有应用，也没有丢弃",
-                }));
+                });
+                // 词锚点失锚：给出候选新锚点（语义相近优先，见 word_anchor_candidates）。
+                // 丢弃也列出来，但人的补丁不能由 AI 丢——选了会被规则禁止。
+                if let Anchor::Word(w) = &ov.anchor.at {
+                    let cands = word_anchor_candidates(p, w);
+                    if !cands.is_empty() {
+                        let mut options: Vec<Value> = Vec::new();
+                        for (i, a) in cands.iter().enumerate() {
+                            let mut o = json!({
+                                "id": option_id(i),
+                                "op": "follow",
+                                "anchor": a,
+                            });
+                            if ov.anchor.offset != Tick::ZERO {
+                                o["offset"] = json!(format_duration(ov.anchor.offset));
+                            }
+                            options.push(o);
+                        }
+                        options.push(json!({
+                            "id": option_id(cands.len()),
+                            "op": "remove",
+                            "target": id.as_str(),
+                        }));
+                        conflict["options"] = Value::Array(options);
+                        conflict["note"] = json!(
+                            "锚点找不到了：补丁没有应用，也没有丢弃。\
+                             候选新锚点按离原锚点远近排；丢弃只能由人做"
+                        );
+                    }
+                }
+                conflicts.push(conflict);
                 "unanchored"
             }
             Some(x) => match clips.iter_mut().find(|c| c.id == key) {
@@ -1711,6 +2005,25 @@ fn report(
         if let Some(m) = sec.as_object_mut() {
             m.insert("hash".to_string(), json!(hash));
         }
+        // 响度检查：该段内同时有旁白与带电平音乐的节拍，人声-音乐差取最小值
+        // （人声按 0dB 计，差值 = 0 - level；原则 3：系统能算的由编译器统一算；
+        // 原则 9：检查结果随求解报告落盘、可复现）。
+        // 没有这样的节拍时不写该键（不编一个假数）；电平不进区哈希——
+        // 改电平不改求解结果（时长/几何），不应触发求解器版本锁的“区变了”。
+        let loudness_db = z
+            .beats
+            .iter()
+            .filter_map(|pl| {
+                let b = &p.beats[&pl.id];
+                match (&b.voice, &b.music) {
+                    (Some(_), Some(mu)) => mu.level.map(|l| -l),
+                    _ => None,
+                }
+            })
+            .min();
+        if let (Some(db), Some(m)) = (loudness_db, sec.as_object_mut()) {
+            m.insert("loudness_db".to_string(), json!(db));
+        }
         hashes.insert(z.id.clone(), hash);
         sections.insert(z.id.to_string(), sec);
     }
@@ -2342,6 +2655,151 @@ mod tests {
         assert_eq!(patch_status(&r, "ov2"), "unanchored");
         assert_eq!(patch_status(&r, "ov1"), "applied");
         assert_eq!(patch_status(&r, "ov3"), "applied");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn explainer_copy(tag: &str) -> std::path::PathBuf {
+        let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../golden/fixtures/explainer");
+        let dir = std::env::temp_dir().join(format!("clip-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        copy_fixture_dir(&from, &dir);
+        dir
+    }
+
+    fn conflict<'a>(r: &'a Value, code: &str) -> Option<&'a Value> {
+        r["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["code"] == code)
+    }
+
+    #[test]
+    fn unanchored_word_patch_lists_candidates() {
+        // T0-03：n:S5.1 缩成 1 个字，ov14 的词锚点 n:S5.1.w2 丢了。
+        // 候选按离原锚点远近排：同句末尾词 → 同段下一句 → 其他段第一句；
+        // 丢弃列出来，但只能由人做。
+        let dir = explainer_copy("unanchored-candidates");
+        let path = dir.join("narration.yaml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let text = text.replace(
+            "\"n:S5.1\": {text: \"停工的第三个月，车间重新亮灯。\", voice: narrator}",
+            "\"n:S5.1\": {text: \"停。\", voice: narrator}",
+        );
+        assert!(text.contains("\"n:S5.1\": {text: \"停。\""));
+        std::fs::write(&path, text).unwrap();
+        let r = report_of(&compile(&SourceSet::read_dir(&dir).unwrap()).unwrap());
+        assert_eq!(patch_status(&r, "ov14"), "unanchored");
+        let c = conflict(&r, "unanchored").expect("应有 unanchored 冲突");
+        assert_eq!(c["override"], "ov14");
+        assert_eq!(c["decidable"], "judgment");
+        let opts: Vec<&str> = c["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| {
+                o["anchor"]
+                    .as_str()
+                    .unwrap_or(o["op"].as_str().unwrap_or("?"))
+            })
+            .collect();
+        assert_eq!(
+            opts,
+            vec!["n:S5.1.w1", "n:S5.2.w2", "n:S1.1.w1", "remove"],
+            "候选顺序：同句 → 同段 → 其他段，末尾是丢弃：{}",
+            c["options"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loudness_db_in_section_report() {
+        // T1-04：响度检查只算同时有旁白与带电平音乐的节拍，取段内最小值；
+        // 没有这样的数据时不写该键（不编假数）；未设电平的音乐不参与。
+        let dir = explainer_copy("loudness-report");
+        let path = dir.join("content.yaml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let text = text
+            .replacen(
+                "    voice: {narration: \"n:S3.1\", fit: rigid}\n",
+                "    voice: {narration: \"n:S3.1\", fit: rigid}\n    music: {cue: M2, fit: bars, level: 0dB}\n",
+                1,
+            )
+            .replacen(
+                "    voice: {narration: \"n:S3.2\", fit: rigid}\n",
+                "    voice: {narration: \"n:S3.2\", fit: rigid}\n    music: {cue: M2, fit: bars, level: 0dB}\n",
+                1,
+            );
+        assert_eq!(text.matches("level: 0dB").count(), 2);
+        std::fs::write(&path, text).unwrap();
+        let r = report_of(&compile(&SourceSet::read_dir(&dir).unwrap()).unwrap());
+        assert_eq!(r["sections"]["S3"]["loudness_db"], json!(0));
+        // S2 有音乐但没设电平：不写该键
+        assert!(r["sections"]["S2"]["loudness_db"].is_null());
+        // 只把 S3.b1 降到 -12dB：S3.b2 仍是 0dB，最小值还是 0
+        let text = std::fs::read_to_string(&path).unwrap();
+        let text = text.replacen("level: 0dB", "level: -12dB", 1);
+        std::fs::write(&path, text).unwrap();
+        let r = report_of(&compile(&SourceSet::read_dir(&dir).unwrap()).unwrap());
+        assert_eq!(r["sections"]["S3"]["loudness_db"], json!(0));
+        // 两处都降到 -12dB：差值 12
+        let text = std::fs::read_to_string(&path).unwrap();
+        let text = text.replace("level: 0dB", "level: -12dB");
+        std::fs::write(&path, text).unwrap();
+        let r = report_of(&compile(&SourceSet::read_dir(&dir).unwrap()).unwrap());
+        assert_eq!(r["sections"]["S3"]["loudness_db"], json!(12));
+        // S4.b1 加电平但没有旁白：差值只属于“旁白+音乐”的节拍，S4 仍不写该键
+        let text = std::fs::read_to_string(&path).unwrap();
+        let text = text.replacen(
+            "    music: {cue: M2, fit: bars}\n",
+            "    music: {cue: M2, fit: bars, level: -12dB}\n",
+            1,
+        );
+        std::fs::write(&path, text).unwrap();
+        let r = report_of(&compile(&SourceSet::read_dir(&dir).unwrap()).unwrap());
+        assert!(r["sections"]["S4"]["loudness_db"].is_null());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_needed_for_unauthorized_shot() {
+        // T0-04：shot:B.5 授权失效，S3.b1 在用它 → replace_needed，附 top-3。
+        // B.11 未被复用、语义最贴近，是第 1 名；B.8 同分但已被复用，
+        // 高出一整档（复用档）→ decidable: rule。
+        let dir = explainer_copy("replace-needed");
+        let path = dir.join("media/index.yaml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let text = text.replace(
+            "\"shot:B.5\": {src: media/b.mp4, in: 26s, out: 30s, desc: {景别: 近, 主体: 工人, 动作: 操作, 环境: 车间}, focus: 0.35}",
+            "\"shot:B.5\": {src: media/b.mp4, in: 26s, out: 30s, desc: {景别: 近, 主体: 工人, 动作: 操作, 环境: 车间}, focus: 0.35, authorized: false}",
+        );
+        assert!(text.contains("authorized: false"));
+        std::fs::write(&path, text).unwrap();
+        let r = report_of(&compile(&SourceSet::read_dir(&dir).unwrap()).unwrap());
+        let c = conflict(&r, "replace_needed").expect("应有 replace_needed 冲突");
+        assert_eq!(c["slot"], "S3.b1.visual[0]");
+        assert_eq!(c["shot"], "shot:B.5");
+        assert_eq!(c["blocking"], true);
+        assert_eq!(c["decidable"], "rule");
+        let cands: Vec<&str> = c["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["shot"].as_str().unwrap())
+            .collect();
+        assert_eq!(cands, vec!["shot:B.11", "shot:B.8", "shot:B.10"]);
+        assert!(
+            !cands.contains(&"shot:B.5"),
+            "授权失效的镜头不能出现在候选里：{cands:?}"
+        );
+        let opts: Vec<&str> = c["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["shot"].as_str().unwrap())
+            .collect();
+        assert_eq!(opts, cands);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

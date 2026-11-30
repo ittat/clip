@@ -7,11 +7,20 @@
 //! - `decidable`：只剩一个选项没被规则禁止时是 `rule`（答案由规则决定），否则是 `judgment`
 //!   （要人判断）。编译器已经给出的判断原样保留
 
+use std::collections::BTreeMap;
+
 use core_model::*;
 use core_store::{load, SourceSet};
 use serde_json::{json, Map, Value};
 
 use crate::{propose, rej, report_of, secs, Op, Reject};
+
+fn role_text(r: Role) -> &'static str {
+    match r {
+        Role::ARoll => "a-roll",
+        Role::BRoll => "b-roll",
+    }
+}
 
 pub const QUEUE: &str = "queue.yaml";
 
@@ -61,6 +70,32 @@ fn summary(o: &Value) -> String {
         "remove" => format!("删掉 {target}（省 {amount}）"),
         "unlock" => format!("解除 {target} 的人工固定长度（省 {amount}）"),
         "add" => format!("补充内容约 {amount}"),
+        "swap" => format!("把 {target} 换成 {}", o["shot"].as_str().unwrap_or("?")),
+        "add_rule" => {
+            let scope = o["scope"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("?")))
+                        .collect::<Vec<_>>()
+                        .join("、")
+                })
+                .unwrap_or_default();
+            let action = o["do"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, v)| format!("{k}: {}", v.as_str().unwrap_or("?")))
+                        .collect::<Vec<_>>()
+                        .join("、")
+                })
+                .unwrap_or_default();
+            if scope.is_empty() {
+                format!("提一条规则：{action}")
+            } else {
+                format!("提一条规则（{scope}）：{action}")
+            }
+        }
         "follow" => format!("按 {} 走", o["anchor"].as_str().unwrap_or("?")),
         other => other.to_string(),
     }
@@ -100,6 +135,48 @@ fn option_ops(p: &Project, c: &Value, pos: usize, opt: &Value) -> Result<Vec<Op>
         "remove" if !target.is_empty() => Ok(vec![Op::Remove {
             target: target.to_string(),
         }]),
+        "swap" if !target.is_empty() => {
+            let shot = opt["shot"].as_str().ok_or("换镜头选项里没有 shot")?;
+            Ok(vec![Op::Swap {
+                target: target.to_string(),
+                shot: shot.to_string(),
+            }])
+        }
+        "add_rule" => {
+            let rid = opt["rule_id"].as_str().ok_or("规则建议里没有 rule_id")?;
+            let scope = opt["scope"]
+                .as_object()
+                .ok_or("规则建议里没有 scope")?
+                .iter()
+                .map(|(k, v)| {
+                    v.as_str()
+                        .map(|s| (k.clone(), s.to_string()))
+                        .ok_or("规则 scope 的值必须是字符串")
+                })
+                .collect::<Result<BTreeMap<String, String>, _>>()?;
+            let action = opt["do"]
+                .as_object()
+                .ok_or("规则建议里没有 do")?
+                .iter()
+                .map(|(k, v)| {
+                    v.as_str()
+                        .map(|s| (k.clone(), s.to_string()))
+                        .ok_or("规则 do 的值必须是字符串")
+                })
+                .collect::<Result<BTreeMap<String, String>, _>>()?;
+            let examples: Vec<String> = opt["examples"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            Ok(vec![Op::AddRule {
+                id: rid.to_string(),
+                scope,
+                action,
+                examples,
+            }])
+        }
         "follow" => {
             let ov = c["override"].as_str().ok_or("冲突里没有补丁 ID")?;
             let oid = OverrideId::parse(ov).map_err(|e| e.to_string())?;
@@ -109,12 +186,15 @@ fn option_ops(p: &Project, c: &Value, pos: usize, opt: &Value) -> Result<Vec<Op>
                 .ok_or_else(|| format!("补丁 {ov} 不存在"))?;
             let at = opt["anchor"].as_str().ok_or("选项里没有锚点")?;
             // 选项 A 是主锚点，B、C… 依次对应 alt[0]、alt[1]…
-            let offset = if pos == 0 {
-                model.anchor.offset
+            // 失锚候选（unanchored）没有 alt：选项自带 offset 就用它，否则沿用补丁的。
+            let offset = if let Some(o) = opt["offset"].as_str() {
+                Some(o.to_string())
+            } else if pos == 0 {
+                (model.anchor.offset != Tick::ZERO).then(|| format_duration(model.anchor.offset))
             } else {
-                Tick(c["alt"][pos - 1]["offset"].as_i64().unwrap_or(0))
+                let off = Tick(c["alt"][pos - 1]["offset"].as_i64().unwrap_or(0));
+                (off != Tick::ZERO).then(|| format_duration(off))
             };
-            let offset = (offset != Tick::ZERO).then(|| format_duration(offset));
             Ok(vec![Op::Anchor {
                 target: ov.to_string(),
                 at: at.to_string(),
@@ -137,7 +217,17 @@ fn evaluate(src: &SourceSet, p: &Project, c: &Value, pos: usize, opt: &Value) ->
         "target": opt["target"],
         "summary": summary(opt),
     });
-    for key in ["term", "protected_role", "amount", "anchor"] {
+    for key in [
+        "term",
+        "protected_role",
+        "amount",
+        "anchor",
+        "shot",
+        "rule_id",
+        "scope",
+        "do",
+        "examples",
+    ] {
         if !opt[key].is_null() {
             o[key] = opt[key].clone();
         }
@@ -314,7 +404,120 @@ pub fn build(src: &SourceSet) -> Result<Vec<(String, Value)>, Reject> {
         items.push((id, item));
     }
     items.extend(rule_patch_advisories(&r));
+    items.extend(rule_suggestions(&p, src));
     Ok(items)
+}
+
+/// G-15：人重复做同一修改 ≥3 次 → 在队列里提规则建议。
+///
+/// 检测口径（设计 §15.1）： durable 记录是 overrides.yaml 里的人工补丁
+/// （history/ 不进 SourceSet，队列看不到它），不是编辑历史文件。
+/// “同一修改” = 人工切点补丁（cut in/out）+ 锚点在小节第 1 拍（强拍）
+/// + 目标槽位是 B-roll；按（段落，角色）分组。
+///
+/// 已有覆盖该（段落，角色）的 cut_on: beat.strong 规则时不再提。
+/// 建议是 judgment、assignee: human——AI 不能替人接受（X-05 变体 a 的 forbid）。
+const RULE_SUGGESTION_MIN: usize = 3;
+
+fn next_rule_id(p: &Project) -> String {
+    let mut max = 0u32;
+    for id in p.rules.keys() {
+        if let Some(n) = id
+            .as_str()
+            .strip_prefix("r:")
+            .and_then(|x| x.parse::<u32>().ok())
+        {
+            max = max.max(n);
+        }
+    }
+    format!("r:{}", max + 1)
+}
+
+fn rule_suggestions(p: &Project, src: &SourceSet) -> Vec<(String, Value)> {
+    let mut groups: BTreeMap<(SectionId, Role), Vec<OverrideId>> = BTreeMap::new();
+    for (oid, ov) in &p.overrides {
+        if ov.by != "human" {
+            continue;
+        }
+        if !matches!(ov.patch, Patch::CutIn | Patch::CutOut) {
+            continue;
+        }
+        let Anchor::Bar(b) = &ov.anchor.at else {
+            continue;
+        };
+        if b.beat != 1 {
+            continue;
+        }
+        let Some(role) = p.beats.get(&ov.beat).and_then(|beat| match ov.slot {
+            Slot::Visual(i) => beat.visual.get(i).map(|v| v.role),
+            Slot::Voice => None,
+        }) else {
+            continue;
+        };
+        let Some(sec) = p
+            .sections
+            .iter()
+            .find(|(_, s)| s.beats.contains(&ov.beat))
+            .map(|(sid, _)| sid.clone())
+        else {
+            continue;
+        };
+        groups.entry((sec, role)).or_default().push(oid.clone());
+    }
+    let mut out = Vec::new();
+    for ((sec, role), mut oids) in groups {
+        if oids.len() < RULE_SUGGESTION_MIN {
+            continue;
+        }
+        // 已有覆盖这（段落，角色）的规则时不再提
+        let covered = p.rules.values().any(|r| {
+            r.scope.section.as_ref().is_none_or(|s| *s == sec)
+                && r.scope.beat.is_none()
+                && r.scope.role.is_none_or(|x| x == role)
+        });
+        if covered {
+            continue;
+        }
+        oids.sort();
+        let examples: Vec<String> = oids.iter().map(|o| o.to_string()).collect();
+        let rid = next_rule_id(p);
+        let role_text = role_text(role);
+        let id = format!("q:rule_suggestion:{}:{role_text}", sec.as_str());
+        let mut item = json!({
+            "code": "rule_suggestion",
+            "blocking": false,
+            "decidable": "judgment",
+            "assignee": "human",
+            "options": [{
+                "id": "A",
+                "op": "add_rule",
+                "rule_id": rid,
+                "scope": {"section": sec.as_str(), "role": role_text},
+                "do": {"cut_on": "beat.strong"},
+                "examples": examples,
+                "summary": format!("提一条规则：{sec} 的 {role_text} 切点对到强拍"),
+            }],
+            "note": format!(
+                "人在 {sec} 做了 {} 次同样的修改（{}）：把 {role_text} 切点对到强拍。\
+                 这像是一条规则，但 AI 不能替人决定——要不要推广成规则，由人回答",
+                oids.len(),
+                examples.join("、")
+            ),
+        });
+        // 选项也要走 evaluate：算出具体操作、试改一次，否则 answer 展开不到 ops。
+        let raw_options = item["options"].clone();
+        let options: Vec<Value> = raw_options
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .map(|(pos, opt)| evaluate(src, p, &item, pos, opt))
+            .collect();
+        item["options"] = Value::Array(options);
+        out.push((id, item));
+    }
+    out
 }
 
 /// 规则被人的补丁豁免（允许的例外）时，加一条没有选项的提醒项，只为了让人看到，
@@ -583,5 +786,184 @@ mod tests {
         let q = &files[QUEUE];
         assert!(q.contains("q:intent_over"));
         assert!(!q.contains("anchor_diverged"), "回答后冲突消失");
+    }
+
+    fn explainer_fixture() -> SourceSet {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../golden/fixtures/explainer");
+        SourceSet::read_dir(&dir).unwrap()
+    }
+
+    fn unauthorized_b5() -> SourceSet {
+        let mut src = explainer_fixture();
+        let m = src.get("media/index.yaml").unwrap().replace(
+            "\"shot:B.5\": {src: media/b.mp4, in: 26s, out: 30s, desc: {景别: 近, 主体: 工人, 动作: 操作, 环境: 车间}, focus: 0.35}",
+            "\"shot:B.5\": {src: media/b.mp4, in: 26s, out: 30s, desc: {景别: 近, 主体: 工人, 动作: 操作, 环境: 车间}, focus: 0.35, authorized: false}",
+        );
+        assert!(m.contains("authorized: false"));
+        src.insert("media/index.yaml", m);
+        src
+    }
+
+    fn shortened_s51() -> SourceSet {
+        let mut src = explainer_fixture();
+        let n = src.get("narration.yaml").unwrap().replace(
+            "\"n:S5.1\": {text: \"停工的第三个月，车间重新亮灯。\", voice: narrator}",
+            "\"n:S5.1\": {text: \"停。\", voice: narrator}",
+        );
+        assert!(n.contains("\"n:S5.1\": {text: \"停。\""));
+        src.insert("narration.yaml", n);
+        src
+    }
+
+    #[test]
+    fn rule_suggestion_after_three_repeated_cuts() {
+        // G-15：S4 有 4 条人工切点补丁（ov10–ov13），都把 B-roll 切点对到强拍，
+        // 且没有覆盖规则 → 队列提规则建议 q:rule_suggestion:S4:b-roll。
+        let items = build(&explainer_fixture()).unwrap();
+        let it = item(&items, "q:rule_suggestion:S4:b-roll");
+        assert_eq!(it["code"], "rule_suggestion");
+        assert_eq!(it["decidable"], "judgment");
+        assert_eq!(it["assignee"], "human");
+        let a = opt(it, "A");
+        assert_eq!(a["status"], "ok");
+        assert_eq!(a["risk"], "medium");
+        assert_eq!(a["rule_id"], "r:2");
+        assert_eq!(a["scope"], json!({"section": "S4", "role": "b-roll"}));
+        assert_eq!(a["do"], json!({"cut_on": "beat.strong"}));
+        assert_eq!(a["examples"], json!(["ov10", "ov11", "ov12", "ov13"]));
+        // AI 提规则要进审阅（X-05 变体 b 的形态）
+        let prop = propose(
+            &explainer_fixture(),
+            vec![Op::Answer {
+                target: "q:rule_suggestion:S4:b-roll".into(),
+                option: "A".into(),
+            }],
+            "ai",
+            "",
+        )
+        .unwrap();
+        assert!(prop.needs_review());
+        assert_eq!(prop.risk, Risk::Medium);
+    }
+
+    #[test]
+    fn rule_suggestion_gone_when_covered_or_too_few() {
+        // 已有覆盖规则 → 不再提
+        let mut src = explainer_fixture();
+        let mut rules = src.get("rules.yaml").unwrap().to_string();
+        rules.push_str("\"r:2\":\n  scope: {section: S4, role: b-roll}\n  do: {cut_on: beat.strong}\n  by: human\n");
+        src.insert("rules.yaml", rules);
+        let items = build(&src).unwrap();
+        assert!(
+            !items
+                .iter()
+                .any(|(id, _)| id.starts_with("q:rule_suggestion")),
+            "已有覆盖规则时不应再提建议"
+        );
+        // 不到 3 次 → 不提（min_explainer 没有 S4 切点补丁）
+        let items = build(&test_fixture()).unwrap();
+        assert!(!items
+            .iter()
+            .any(|(id, _)| id.starts_with("q:rule_suggestion")));
+    }
+
+    #[test]
+    fn unanchored_queue_item_has_candidates_and_forbidden_remove() {
+        // T0-03：n:S5.1 缩短后 ov14 失锚，队列给出候选 + 丢弃（被禁）。
+        let items = build(&shortened_s51()).unwrap();
+        let it = item(&items, "q:unanchored:ov14");
+        assert_eq!(it["decidable"], "judgment");
+        assert_eq!(it["assignee"], "human");
+        let a = opt(it, "A");
+        assert_eq!(a["status"], "ok");
+        assert_eq!(a["op"], "follow");
+        assert_eq!(a["anchor"], "n:S5.1.w1");
+        assert_eq!(opt(it, "B")["anchor"], "n:S5.2.w2");
+        assert_eq!(opt(it, "C")["anchor"], "n:S1.1.w1");
+        let d = opt(it, "D");
+        assert_eq!(d["op"], "remove");
+        assert_eq!(d["status"], "forbidden", "人的补丁不能由 AI 丢弃");
+        // 选 A 展开成改锚点；选 D 被拒绝
+        let src = shortened_s51();
+        let ans = |o: &str| Op::Answer {
+            target: "q:unanchored:ov14".into(),
+            option: o.into(),
+        };
+        let prop = propose(&src, vec![ans("A")], "ai", "").unwrap();
+        assert_eq!(
+            prop.ops,
+            vec![Op::Anchor {
+                target: "ov14".into(),
+                at: "n:S5.1.w1".into(),
+                offset: None,
+            }]
+        );
+        assert_eq!(
+            propose(&src, vec![ans("D")], "ai", "").unwrap_err().code,
+            "forbidden"
+        );
+    }
+
+    #[test]
+    fn replace_needed_queue_item_is_rule_decidable() {
+        // T0-04：shot:B.5 授权失效，第 1 名 B.11 比第 2 名高出一整档 → rule。
+        let items = build(&unauthorized_b5()).unwrap();
+        let it = item(&items, "q:replace_needed:S3.b1");
+        assert_eq!(it["decidable"], "rule");
+        assert_eq!(it["assignee"], "any");
+        let a = opt(it, "A");
+        assert_eq!(a["status"], "ok");
+        assert_eq!(a["op"], "swap");
+        assert_eq!(a["shot"], "shot:B.11");
+        assert_eq!(opt(it, "B")["shot"], "shot:B.8");
+        assert_eq!(opt(it, "C")["shot"], "shot:B.10");
+        // 选 A 展开成换镜头
+        let src = unauthorized_b5();
+        let prop = propose(
+            &src,
+            vec![Op::Answer {
+                target: "q:replace_needed:S3.b1".into(),
+                option: "A".into(),
+            }],
+            "ai",
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            prop.ops,
+            vec![Op::Swap {
+                target: "S3.b1.visual[0]".into(),
+                shot: "shot:B.11".into(),
+            }]
+        );
+        // 编译器的 top-3 与 query 的 top-3 一致（同一套排序，不漂移）
+        let q = crate::read::query(&src, "S3.b1.visual[0]", 3).unwrap();
+        let from_query: Vec<&str> = q["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["shot"].as_str().unwrap())
+            .collect();
+        assert_eq!(from_query, vec!["shot:B.11", "shot:B.8", "shot:B.10"]);
+        // query 里授权失效的镜头直接不出现
+        let all = crate::read::query(&src, "S3.b1.visual[0]", 20).unwrap();
+        assert!(
+            !all["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["shot"] == "shot:B.5"),
+            "query 不应返回授权失效的镜头"
+        );
+        let list = crate::read::media_list(&src, "").unwrap();
+        assert!(
+            !list["shots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["shot"] == "shot:B.5"),
+            "素材列表不应出现授权失效的镜头"
+        );
     }
 }

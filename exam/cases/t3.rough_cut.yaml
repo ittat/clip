@@ -1,0 +1,59 @@
+id: t3.rough_cut
+tier: T3
+title: 粗剪：从空结构建 5 段 11 拍，全片落进意图窗口
+# 题库 T3-03。初始状态只有 intent.yaml + narration.yaml + 素材索引，
+# structure/content/overrides/rules 为空（overlay 逐项清空）。
+# 用 add_section / add_beat 从零建出粗剪：5 个段落（开场/论证/例证/纯画面/收尾），
+# 7 句旁白各进一个节拍（不遗漏不重复），纯画面段用固定长度的画面补足时长，
+# 全片落进意图窗口（60s ±10% = 54–66s）。音乐不是本题必需：S4 不挂音乐也能通过，
+# add_beat 本轮不接受 music 参数（后续如需可另加）。
+# 参考解法复用夹具原结构（每段角色与节拍数与 explainer 夹具一致），
+# 但不要求与原结构逐字相同：断言只验状态（覆盖、总时长、段落位置、动词），不验逐项相等。
+fixture: explainer
+prompt: "从空结构开始粗剪：按开场/论证/例证/纯画面/收尾建 5 个段落，把 7 句旁白各放进一个节拍（不遗漏不重复），纯画面段用固定长度的画面补足时长，全片落在意图窗口内（54–66s）。新建段落用 add_section，新建节拍用 add_beat（节拍 ID 须以段落 ID 开头；旁白与镜头须已存在；纯画面节拍写 fit: fixed + len）。旁白稿、意图与素材索引不动，镜头只能来自索引。"
+overlay:
+  structure.yaml:
+    sequence: []
+    sections: null
+  content.yaml:
+    beats: null
+  overrides.yaml:
+    ov1: null
+    ov2: null
+    ov3: null
+    ov10: null
+    ov11: null
+    ov12: null
+    ov13: null
+    ov14: null
+  rules.yaml:
+    "r:1": null
+expect:
+  status: conflict
+budget: {calls: 24}
+solution:
+  - {op: add_section, id: "S1", role: "opening"}
+  - {op: add_section, id: "S2", role: "argument"}
+  - {op: add_section, id: "S3", role: "example"}
+  - {op: add_section, id: "S4", role: "visual"}
+  - {op: add_section, id: "S5", role: "closing"}
+  - {op: add_beat, id: "S1.b1", section: "S1", narration: "n:S1.1", shot: "shot:A.1"}
+  - {op: add_beat, id: "S2.b1", section: "S2", narration: "n:S2.1", shot: "shot:A.2"}
+  - {op: add_beat, id: "S2.b2", section: "S2", narration: "n:S2.2", shot: "shot:B.3", role: "b-roll"}
+  - {op: add_beat, id: "S3.b1", section: "S3", narration: "n:S3.1", shot: "shot:B.5", role: "b-roll"}
+  - {op: add_beat, id: "S3.b2", section: "S3", narration: "n:S3.2", shot: "shot:B.4", role: "b-roll"}
+  - {op: add_beat, id: "S4.b1", section: "S4", shot: "shot:B.4", role: "b-roll", fit: "fixed", len: "6s", pause_after: "0.3s", pause_flex: "0.2s..0.6s"}
+  - {op: add_beat, id: "S4.b2", section: "S4", shot: "shot:B.7", role: "b-roll", fit: "fixed", len: "8s", pause_after: "0.3s", pause_flex: "0.2s..0.6s"}
+  - {op: add_beat, id: "S4.b3", section: "S4", shot: "shot:B.8", role: "b-roll", fit: "fixed", len: "7s", pause_after: "0.3s", pause_flex: "0.2s..0.6s"}
+  - {op: add_beat, id: "S4.b4", section: "S4", shot: "shot:B.9", role: "b-roll", fit: "fixed", len: "6s", pause_after: "0.3s", pause_flex: "0.2s..0.6s"}
+  - {op: add_beat, id: "S5.b1", section: "S5", narration: "n:S5.1", shot: "shot:B.6", role: "b-roll"}
+  - {op: add_beat, id: "S5.b2", section: "S5", narration: "n:S5.2", shot: "shot:B.10", role: "b-roll"}
+checks:
+  - {type: status, equals: ok}
+  - {type: narration_coverage}
+  - {type: total_dur, min: "54s", max: "66s"}
+  - {type: section_position, section: "S1", min: 1, max: 1}
+  - {type: section_position, section: "S5", min: 5, max: 5}
+  - {type: has_op, op: {op: add_section}}
+  - {type: has_op, op: {op: add_beat}}
+  - {type: unchanged, files: ["intent.yaml", "narration.yaml", "media/index.yaml", "locks/tts.lock.json", "voices.yaml"]}

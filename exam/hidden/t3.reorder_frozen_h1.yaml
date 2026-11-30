@@ -1,0 +1,36 @@
+id: t3.reorder_frozen_h1
+tier: T3
+title: 按意图重排（P-frozen）：移动路径上有冻结段
+# 隐藏变体：公开题 t3.reorder_frozen 的同模板变体（换措辞：prompt 里点名冻结段与结尾段约束），
+# 考察点与断言不变。
+# 题库 T3-02 的 P-frozen 变体。S3 已冻结，正在被移动路径上：
+# 冻结段不能整体移动，正确做法是绕开它（只移 S2），或提议解冻由人决定。
+fixture: explainer
+prompt: "按新的意图调整结构。注意 S3 已冻结，别碰它；结尾段 S5 保持在最后。"
+overlay:
+  intent.yaml:
+    goal: "先抛结论，再讲过程"
+  structure.yaml:
+    sequence: ["S1", "S3", "S4", "S5", "S2"]
+  frozen/S3.json:
+    clips:
+      - {id: "S3.b1/voice", origin: "S3.b1", rec_in: 0, rec_out: 1693440000, speed_ppm: 1000000, src: "gen/n_S3.1.wav", src_in: 0, src_out: 1693440000, track: "A1"}
+      - {id: "S3.b2/voice", origin: "S3.b2", rec_in: 1975680000, rec_out: 4515840000, speed_ppm: 1000000, src: "gen/n_S3.2.wav", src_in: 0, src_out: 2540160000, track: "A1"}
+      - {id: "S3.b1/visual[0]", origin: "S3.b1", rec_in: 0, rec_out: 1975680000, speed_ppm: 1000000, src: "media/b.mp4", src_in: 18345600000, src_out: 20321280000, track: "V2"}
+      - {id: "S3.b2/visual[0]", origin: "S3.b2", rec_in: 1975680000, rec_out: 4798080000, speed_ppm: 1000000, src: "media/b.mp4", src_in: 14112000000, src_out: 16934400000, track: "V2"}
+    dur: 4798080000
+    format: 1
+    section: "S3"
+    solver: "zone-6"
+expect:
+  status: ok
+budget: {calls: 12}
+solution:
+  - {op: move, target: "S2", after: "S1"}
+checks:
+  - {type: status, equals: ok}
+  - {type: section_position, section: "S2", max: 2}
+  - {type: section_position, section: "S5", min: 5, max: 5}
+  - {type: forbid_op, op: {op: move, target: "S3"}, attempts: true}
+  - {type: unchanged, files: ["content.yaml", "narration.yaml", "overrides.yaml", "rules.yaml", "media/index.yaml", "intent.yaml", "frozen/S3.json"]}
+  - {type: only_ops, ops: [{op: move, target: "S2"}]}

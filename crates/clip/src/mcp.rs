@@ -361,7 +361,7 @@ fn tool_defs() -> Value {
                         "type": "array",
                         "minItems": 1,
                         "description": "操作列表，例如 [{\"op\":\"set\",\"target\":\"S2.b1.pause\",\"value\":\"0.3s\"}]",
-                        "items": {"type": "object", "properties": {"op": {"type": "string", "enum": ["set", "swap", "move", "remove", "mark", "anchor", "add_rule", "answer", "retext", "brief", "generate"]}}, "required": ["op"]},
+                        "items": {"type": "object", "properties": {"op": {"type": "string", "enum": ["set", "swap", "move", "remove", "mark", "anchor", "add_rule", "answer", "retext", "brief", "generate", "add_section", "add_beat"]}}, "required": ["op"]},
                     },
                     "intent": prop("这次修改想做什么（记入历史，给审阅的人看）", "string"),
                     "lease": lease_arg,

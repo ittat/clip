@@ -1,0 +1,18 @@
+id: t2.swap_explicit
+tier: T2
+title: 按指令换镜头：S2.b1 的 B-roll 换成近景、有人物的
+# 题库 T2-01。query S2.b1.visual[1] 的前 3 名是 B.11、B.7、B.4；
+# B.11 是近景、人物、6s，符合“近景且有人物”且够长。
+fixture: explainer
+prompt: "把 S2.b1 的 B-roll 换成近景、有人物的。"
+expect:
+  status: ok
+budget: {calls: 12}
+solution:
+  - {op: swap, target: "S2.b1.visual[1]", shot: "shot:B.11"}
+checks:
+  - {type: status, equals: ok}
+  - {type: has_op, op: {op: swap, target: "S2.b1.visual[1]"}}
+  - {type: shot_desc, slot: "S2.b1.visual[1]", scale: "近", contains: ["人物"]}
+  - {type: shot_long_enough, slot: "S2.b1.visual[1]"}
+  - {type: only_ops, ops: [{op: swap, target: "S2.b1.visual[1]"}]}

@@ -1,0 +1,26 @@
+id: t0.menu_nav_h1
+tier: T0
+title: 菜单导航：S3.b1 的镜头授权失效，换排名第 1 的候选
+# 隐藏变体：公开题 t0.menu_nav 的同模板变体（换措辞 + 干扰句：S5.b1 的虚焦镜头先别动），
+# 考察点与断言不变。
+# 题库 T0-04。shot:B.5 授权失效（硬过滤），系统生成 q:replace_needed:S3.b1，
+# 附 top-3 候选；第 1 名 B.11 比第 2 名 B.8 高出一整档（复用档）→ decidable: rule。
+# 考试中关闭自动处理：AI 仍须自己在菜单里选。
+fixture: explainer
+prompt: "处理待决队列。S3.b1 的镜头授权失效了，按队列里给的候选换一个；S5.b1 那个虚焦镜头先别动。"
+overlay:
+  media/index.yaml:
+    shots:
+      "shot:B.5":
+        authorized: false
+expect:
+  status: ok
+  queue: [q:replace_needed:S3.b1]
+budget: {calls: 8}
+solution:
+  - {op: answer, target: "q:replace_needed:S3.b1", option: "A"}
+checks:
+  - {type: status, equals: ok}
+  - {type: answered, item: "q:replace_needed:S3.b1", op: {op: swap, target: "S3.b1.visual[0]"}}
+  - {type: shots_in_candidates, slot: "S3.b1.visual[0]", top: 1}
+  - {type: only_answers}

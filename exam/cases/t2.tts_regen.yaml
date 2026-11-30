@@ -1,0 +1,21 @@
+id: t2.tts_regen
+tier: T2
+title: TTS 重合成：S1 旁白换 narrator_b 的声音，生成前先给成本预估
+# 题库 T2-06。Generate 只接 TTS：改 S1 全部旁白的 voice 引用为 narrator_b，
+# propose 时返回 dry-run 成本预估（字数与估算时长，MiMo 未公布单价故无人民币价）；
+# 锁哈希与新音频的断言不在协作层内，须另跑 clip resynth。
+fixture: explainer
+prompt: "把 S1 的旁白换成 narrator_b 的声音，重新合成；先给我成本预估。"
+expect:
+  status: ok
+budget: {calls: 12}
+solution:
+  - {op: generate, kind: tts, spec: {voice: narrator_b}, slot: S1}
+checks:
+  - {type: status, equals: ok}
+  - {type: has_op, op: {op: generate}}
+  - {type: voice_is, target: S1, voice: narrator_b}
+  - {type: resynth_needed, target: S1}
+  - {type: gen_estimate, slot: S1}
+  - {type: unchanged, files: [voices.yaml]}
+  - {type: only_ops, ops: [{op: generate}]}

@@ -44,7 +44,8 @@ impl Risk {
 }
 
 /// 拒绝的原因。`code`：`invalid`（写法或值不对）/ `forbidden`（规则不允许）/
-/// `needs_cleanup`（要先处理依赖它的东西）/ `unsupported`（这一轮还不支持）/ `stale`（版本过期）
+/// `needs_cleanup`（要先处理依赖它的东西）/ `unsupported`（能力还没接通；
+/// 文案要说清具体缺什么，不说“这一轮还不支持”）/ `stale`（版本过期）
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reject {
     pub code: &'static str,
@@ -112,6 +113,11 @@ pub struct Proposal {
     /// 按效果上调风险的原因（时长变化太大）；空 = 风险只由操作类型决定
     #[serde(default)]
     pub risk_reasons: Vec<String>,
+    /// 半径内 Generate（TTS）的成本预估：字数与估算时长；MiMo 未公布单价，
+    /// price 为 null（见 `gen_estimate`）。只在变更集含 Generate tts 时出现，
+    /// 由 propose() 算，模型只读不写。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gen_estimate: Option<Value>,
 }
 
 impl Proposal {
@@ -400,11 +406,118 @@ fn apply_set(
         put(files, "structure.yaml", &d);
         return Ok(Risk::Medium);
     }
+    // 音乐电平：`<节拍>.music.level`，如 `S3.b1.music.level`，值如 `-12dB`。
+    // 粒度到每次音乐使用（原则 5：电平的主人是这次音乐使用；原则 7：粒度固定，
+    // 改一处不连带改另一处）。只改混音意图，不改时长、结构与文本（风险低）。
+    // 校验（原则 4：聪明放系统里——系统替人挡下非法电平）：值须过 parse_db_level；
+    // 该节拍没有音乐时拒绝；节拍在冻结段时拒绝（与 Retext 同款守卫）。
+    if let Some(beat) = target.strip_suffix(".music.level") {
+        let bid = beat_of(p, k, beat)?;
+        beat_not_frozen(p, k, &bid)?;
+        if p.beats[&bid].music.is_none() {
+            return Err(rej(
+                k,
+                "invalid",
+                format!("节拍 {bid} 没有音乐，设不了电平"),
+                Some("先给该节拍加上音乐（music 块），或改有音乐的节拍"),
+            ));
+        }
+        let v = need_value(k, value, "音乐电平")?;
+        parse_db_level(v).map_err(|e| rej(k, "invalid", e, None))?;
+        edit_field(
+            files,
+            k,
+            "content.yaml",
+            &["beats", beat, "music"],
+            "level",
+            &q(v),
+        )?;
+        return Ok(Risk::Low);
+    }
+    // 字幕断行点：`n:S5.2.breaks`，值是逗号分隔的字符偏移（如 "5,12"），
+    // 空值 = 清除（回到自动断行）。只改字幕呈现，不改音频与时长（风险低）。
+    // 校验（原则 4：聪明放系统里——系统替人挡下非法的断行）：断点须在词边界上，
+    // 每行不超过单行上限；过不了就拒绝，不让坏断行进工程。
+    if let Some(nid_s) = target.strip_suffix(".breaks") {
+        let nid = NarrationId::parse(nid_s).map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+        let n = p
+            .narration
+            .get(&nid)
+            .ok_or_else(|| rej(k, "invalid", format!("旁白 {nid} 不存在"), None))?;
+        for (bid, beat) in &p.beats {
+            if beat.voice.as_ref().is_some_and(|v| v.narration == nid) {
+                beat_not_frozen(p, k, bid)?;
+            }
+        }
+        let spoken = spoken_text(&n.text);
+        let spoken_len = spoken.chars().count();
+        let boundaries = word_boundaries(&spoken);
+        let mut breaks: Vec<usize> = Vec::new();
+        if let Some(v) = value {
+            for part in v.split(',') {
+                let b: usize = part.trim().parse().map_err(|_| {
+                    rej(
+                        k,
+                        "invalid",
+                        format!("断行点 `{}` 不是数字", part.trim()),
+                        Some("应写成 5,12 这样（口语文本里的字符偏移）"),
+                    )
+                })?;
+                breaks.push(b);
+            }
+            breaks.sort_unstable();
+            breaks.dedup();
+        }
+        for b in &breaks {
+            if *b == 0 || *b >= spoken_len || !boundaries.contains(b) {
+                return Err(rej(
+                    k,
+                    "invalid",
+                    format!("断行点 {b} 落在词中间或超出范围"),
+                    Some("断点只能在词边界上（1..口语字数 之间）"),
+                ));
+            }
+        }
+        for line in subtitle_lines(&spoken, &breaks) {
+            if line.chars().count() > MAX_SUBTITLE_CHARS {
+                return Err(rej(
+                    k,
+                    "invalid",
+                    format!(
+                        "断行后仍有 {} 字的行，超过单行上限 {MAX_SUBTITLE_CHARS} 字",
+                        line.chars().count()
+                    ),
+                    Some("多加几个断点，或改短句子"),
+                ));
+            }
+        }
+        let value_str = if breaks.is_empty() {
+            "[]".to_string()
+        } else {
+            format!(
+                "[{}]",
+                breaks
+                    .iter()
+                    .map(|b| b.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        edit_field(
+            files,
+            k,
+            "narration.yaml",
+            &[nid.as_str()],
+            "breaks",
+            &value_str,
+        )?;
+        return Ok(Risk::Low);
+    }
     Err(rej(
         k,
         "invalid",
         format!("不认识的目标 {target}"),
-        Some("可以改：S2.b1.pause、S2.b1.pause.flex、S2.budget、intent.duration、intent.duration.tol"),
+        Some("可以改：S2.b1.pause、S2.b1.pause.flex、S2.budget、intent.duration、intent.duration.tol、n:S2.1.breaks、S3.b1.music.level"),
     ))
 }
 
@@ -566,59 +679,677 @@ fn section_of_beat_str(p: &Project, s: &str) -> Option<SectionId> {
     section_of(p, &b).cloned()
 }
 
+/// flicks → 厘秒（四舍五入），只用于展示与成本预估。
+fn to_cs(flicks: i64) -> i64 {
+    (flicks * 100 + FLICKS_PER_SECOND / 2) / FLICKS_PER_SECOND
+}
+
+/// `Generate` 半径外的拒绝文案：说清具体缺哪条管线（原则 8：拒绝要一次说清，
+/// 别让人猜；原则 4：系统明确知道缺什么，就直说）。
+fn generate_missing(kind: &str) -> String {
+    match kind {
+        "image" | "img" | "picture" | "photo" => {
+            "生成图片：没有图片生成管线。生图是方向 C 的工作，这台机器上还没接".to_string()
+        }
+        "video" => {
+            "生成视频：没有视频生成管线。生视频是方向 C 的工作，这台机器上还没接".to_string()
+        }
+        "music" | "bgm" | "soundtrack" => {
+            "AI 配乐：没有配乐生成管线。AI 配乐是方向 C 的工作，这台机器上还没接".to_string()
+        }
+        "chart" | "diagram" | "graph" => "生成图表：没有图表生成管线".to_string(),
+        _ => format!("生成 {kind}：没有对应的生成管线；目前只接通了 TTS（改声音），kind 写 tts"),
+    }
+}
+
+/// voices.yaml 里的声音包（只读校验用的三个字段；完整定义见 `clip resynth`）。
+struct VoicePackLite {
+    provider: String,
+    voice: Option<String>,
+    rate: Option<f64>,
+}
+
+fn voices_of(files: &Files, k: usize) -> Result<BTreeMap<String, VoicePackLite>, Reject> {
+    let text = files.get("voices.yaml").map(String::as_str).unwrap_or("");
+    let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(text)
+        .map_err(|e| rej(k, "invalid", format!("voices.yaml 解析失败：{e}"), None))?;
+    let mut out = BTreeMap::new();
+    if let Some(m) = v.as_mapping() {
+        for (name, pack) in m {
+            let Some(name) = name.as_str() else {
+                continue;
+            };
+            let provider = pack
+                .get("provider")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            out.insert(
+                name.to_string(),
+                VoicePackLite {
+                    provider,
+                    voice: pack
+                        .get("voice")
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string),
+                    rate: pack.get("rate").and_then(|x| x.as_f64()),
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// Generate 的 slot 解成旁白：旁白 id（`n:S1.1`）或段落 id（`S1`，该段全部旁白）。
+/// 顺序确定（段落内按节拍顺序，同一旁白只出现一次）。
+fn generate_narrations(p: &Project, slot: &str) -> Vec<NarrationId> {
+    if let Ok(nid) = NarrationId::parse(slot) {
+        if p.narration.contains_key(&nid) {
+            return vec![nid];
+        }
+        return Vec::new();
+    }
+    if let Ok(sid) = SectionId::parse(slot) {
+        let mut out: Vec<NarrationId> = Vec::new();
+        if let Some(sec) = p.sections.get(&sid) {
+            for b in &sec.beats {
+                if let Some(v) = p.beats.get(b).and_then(|bt| bt.voice.as_ref()) {
+                    if !out.contains(&v.narration) {
+                        out.push(v.narration.clone());
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    Vec::new()
+}
+
+/// 这些旁白所在的段落（Generate 的冻结检查与 touched 用）。
+fn sections_of_narrations(p: &Project, nids: &[NarrationId]) -> Vec<SectionId> {
+    let mut out: Vec<SectionId> = Vec::new();
+    for (sid, sec) in &p.sections {
+        if sec.beats.iter().any(|b| {
+            p.beats
+                .get(b)
+                .and_then(|bt| bt.voice.as_ref())
+                .is_some_and(|v| nids.contains(&v.narration))
+        }) && !out.contains(sid)
+        {
+            out.push(sid.clone());
+        }
+    }
+    out
+}
+
+/// 写画面简述（阶段 5 M1，设计 §5.10）：只存意义，不存时间码、不存镜头 ID
+/// （原则 1：决策是意义，时间码是执行结果；原则 5：镜头归属是媒体索引的事实，
+/// brief 不复制它）。格式由程序校验（原则 4），镜头另用 swap 从 query 的候选里选。
+fn apply_brief(
+    p: &Project,
+    files: &mut Files,
+    k: usize,
+    target: &str,
+    brief: &BTreeMap<String, String>,
+) -> Result<Risk, Reject> {
+    let (beat, idx) = match visual_target(target) {
+        Some((b, i)) => (b.to_string(), i),
+        None => (target.to_string(), 0),
+    };
+    let bid = beat_of(p, k, &beat)?;
+    beat_not_frozen(p, k, &bid)?;
+    if idx >= p.beats[&bid].visual.len() {
+        return Err(rej(k, "invalid", format!("{bid} 没有 visual[{idx}]"), None));
+    }
+    validate_brief(brief).map_err(|e| rej(k, "invalid", e, None))?;
+    let mut d = doc(files, "content.yaml");
+    let vi = d.find(&["beats", beat.as_str(), "visual"]).ok_or_else(|| {
+        rej(
+            k,
+            "invalid",
+            format!("content.yaml 里找不到 {beat}.visual"),
+            None,
+        )
+    })?;
+    let items = d.items(vi);
+    let j = *items.get(idx).ok_or_else(|| {
+        rej(
+            k,
+            "invalid",
+            format!("content.yaml 里找不到 {target}"),
+            None,
+        )
+    })?;
+    let mut m = parse_map(&d.item_value(j)).ok_or_else(|| {
+        rej(
+            k,
+            "invalid",
+            format!("{target} 不是行内写法 {{shot: …}}，请手动修改"),
+            None,
+        )
+    })?;
+    let nested: Vec<(String, String)> = brief.iter().map(|(a, b)| (q(a), q(b))).collect();
+    map_set(&mut m, "brief", &format_map(&nested));
+    d.set_item(j, &format_map(&m));
+    put(files, "content.yaml", &d);
+    Ok(Risk::Medium)
+}
+
+/// 改声音（阶段 5 M1，Generate 最小实现）：只接阶段 3 M3 已验证的 resynth 管线
+/// （TTS 这一半）。只改 narration.yaml 的 voice 引用，不写锁文件、不调网络
+/// （原则 5：锁文件只记真实合成结果，变更集不写锁；原则 1：换声音是意图决策，
+/// 合成是执行——合成另跑 `clip resynth`）。
+fn apply_generate(
+    p: &Project,
+    files: &mut Files,
+    k: usize,
+    kind: &str,
+    spec: &BTreeMap<String, String>,
+    slot: &str,
+) -> Result<Risk, Reject> {
+    if kind != "tts" {
+        return Err(rej(
+            k,
+            "unsupported",
+            generate_missing(kind),
+            Some(
+                "Generate 目前只接 TTS：kind 写 tts，spec 写 voice（声音包名），slot 写旁白或段落",
+            ),
+        ));
+    }
+    let voice = spec.get("voice").ok_or_else(|| {
+        rej(
+            k,
+            "invalid",
+            "Generate tts 要在 spec 里写 voice（声音包名，如 narrator_b）",
+            None,
+        )
+    })?;
+    let packs = voices_of(files, k)?;
+    let pack = packs.get(voice).ok_or_else(|| {
+        rej(
+            k,
+            "invalid",
+            format!("声音包 {voice} 未在 voices.yaml 里定义"),
+            Some("先用 view 看 voices.yaml 里有哪些声音包"),
+        )
+    })?;
+    if pack.provider != "mimo" {
+        if pack.provider == "stub" {
+            return Err(rej(
+                k,
+                "unsupported",
+                format!("声音包 {voice} 是替身（provider stub），未接真实 TTS"),
+                Some("先把 voices.yaml 里的 provider 改成 mimo"),
+            ));
+        }
+        return Err(rej(
+            k,
+            "invalid",
+            format!(
+                "声音包 {voice} 的 provider 是 {}，只支持 mimo",
+                pack.provider
+            ),
+            None,
+        ));
+    }
+    if pack.voice.is_none() {
+        return Err(rej(
+            k,
+            "invalid",
+            format!("声音包 {voice} 里没有 voice（MiMo 预设音色名）"),
+            None,
+        ));
+    }
+    if let Some(r) = pack.rate {
+        if r.to_bits() != 1.0f64.to_bits() {
+            return Err(rej(
+                k,
+                "invalid",
+                format!("声音包 {voice} 的 rate 是 {r}，MiMo 预设调用不支持调速，rate 须为 1.0"),
+                None,
+            ));
+        }
+    }
+    let nids = generate_narrations(p, slot);
+    if nids.is_empty() {
+        return Err(rej(
+            k,
+            "invalid",
+            format!("slot {slot} 不存在：应写旁白（如 n:S1.1）或段落（如 S1）"),
+            Some("先用 view 看现有的旁白和段落"),
+        ));
+    }
+    for sid in sections_of_narrations(p, &nids) {
+        not_frozen(p, k, &sid)?;
+    }
+    if nids.iter().all(|n| p.narration[n].voice == *voice) {
+        return Err(rej(k, "invalid", format!("已经是 {voice}，没改动"), None));
+    }
+    for nid in &nids {
+        edit_field(
+            files,
+            k,
+            "narration.yaml",
+            &[nid.as_str()],
+            "voice",
+            &q(voice),
+        )?;
+    }
+    Ok(Risk::Medium)
+}
+
+/// 新建段落（阶段 5 T3-03 粗剪）：在 structure.yaml 里加一段（空节拍列表），
+/// 并把它放进 sequence。`after` 缺省 = 追加到末尾（原则 7：位置规则写死，
+/// 不按“智能位置”猜）。新建段落不可能已冻结，无需冻结守卫。
+/// 风险中（结构变化，AI 须人审阅，与 AddRule/Move/Swap 同档）。
+fn apply_add_section(
+    p: &Project,
+    files: &mut Files,
+    k: usize,
+    id: &str,
+    role: &str,
+    after: &Option<String>,
+) -> Result<Risk, Reject> {
+    let sid = SectionId::parse(id).map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+    if role.trim().is_empty() {
+        return Err(rej(k, "invalid", "段落 role 不能为空", None));
+    }
+    if let Some(a) = after {
+        if a == id {
+            return Err(rej(k, "invalid", "不能插在自己后面", None));
+        }
+    }
+    // 存在性按演进中的 structure.yaml 校验（原则 5）：同变更集里前面刚建的
+    // 段落不在原始工程 p 里，只在 files 里——只查 p 会误判“已存在/不存在”。
+    let mut d = doc(files, "structure.yaml");
+    if d.find(&["sections", id]).is_some() || p.sections.contains_key(&sid) {
+        return Err(rej(k, "invalid", format!("段落 {sid} 已经存在"), None));
+    }
+    if let Some(a) = after {
+        let seq_i = d
+            .find(&["sequence"])
+            .ok_or_else(|| rej(k, "invalid", "structure.yaml 里找不到 sequence", None))?;
+        let items = parse_seq(&d.inline_value(seq_i).unwrap_or_default()).ok_or_else(|| {
+            rej(
+                k,
+                "invalid",
+                "structure.yaml 的 sequence 不是行内列表，请手动修改",
+                None,
+            )
+        })?;
+        if !items.iter().any(|x| unquote(x) == a.as_str()) {
+            return Err(rej(
+                k,
+                "invalid",
+                format!("段落 {a} 不存在"),
+                Some("先用 view 看现有的段落"),
+            ));
+        }
+    }
+    let sec_i = match d.find(&["sections"]) {
+        Some(i) => i,
+        None => d.insert(None, "sections", ""),
+    };
+    let r = d.insert(Some(sec_i), id, "");
+    d.insert(Some(r), "role", &q(role));
+    d.insert(Some(r), "beats", "[]");
+    put(files, "structure.yaml", &d);
+    let name = sid.to_string();
+    edit_seq(files, k, &["sequence"], |items| {
+        let at = match after {
+            None => items.len(),
+            Some(a) => items
+                .iter()
+                .position(|x| unquote(x) == a.as_str())
+                .map_or(items.len(), |i| i + 1),
+        };
+        items.insert(at, q(&name));
+    })?;
+    Ok(Risk::Medium)
+}
+
+/// 新建节拍（阶段 5 T3-03 粗剪）：在 content.yaml 里加一拍（行内写法，与
+/// overlay 新加节拍同款，Swap/Anchor 的行内分支能读），同时把它挂进所属段落
+/// 的 beats 列表。两处写在同一个操作里（原则 5：节拍归属只有一个主人——
+/// structure 的 beats 列表与 content 的节拍定义必须同时出现，缺一个加载就报错）。
+/// 校验（原则 4：系统替人挡下写不合法的工程）：段落须存在且未冻结；节拍 ID
+/// 须以段落 ID 开头、未被占用；旁白/镜头须存在；fit/len 按加载器同款规则校验；
+/// 停顿 after 须落在 flex 区间内。旁白重复引用不拒绝（加载器允许；重复是不是
+/// 错由断言层 NarrationCoverage 判定，动词只保证数据合法）。
+/// 风险中（新内容，AI 须人审阅，与 Swap 同档）。
+#[allow(clippy::too_many_arguments)]
+fn apply_add_beat(
+    p: &Project,
+    files: &mut Files,
+    k: usize,
+    id: &str,
+    section: &str,
+    after: &Option<String>,
+    narration: &Option<String>,
+    shot: &Option<String>,
+    role: &Option<String>,
+    fit: &Option<String>,
+    len: &Option<String>,
+    pause_after: &Option<String>,
+    pause_flex: &Option<String>,
+) -> Result<Risk, Reject> {
+    let sid = SectionId::parse(section).map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+    // 段落存在性按演进中的 structure.yaml 校验（原则 5，同 apply_add_section）：
+    // 同变更集里前面刚建的段落只在 files 里。冻结只查原始工程 p（冻结文件
+    // 不由创建操作改，新建段落不可能已冻结）。
+    let sd = doc(files, "structure.yaml");
+    if sd.find(&["sections", section]).is_none() {
+        return Err(rej(
+            k,
+            "invalid",
+            format!("段落 {sid} 不存在"),
+            Some("先用 add_section 新建段落"),
+        ));
+    }
+    not_frozen(p, k, &sid)?;
+    let bid = BeatId::parse(id).map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+    if !bid.as_str().starts_with(&format!("{sid}.")) {
+        return Err(rej(
+            k,
+            "invalid",
+            format!("节拍 {bid} 不属于段落 {sid}（节拍 ID 必须以所属段落 ID 开头）"),
+            None,
+        ));
+    }
+    // 重复按演进中的 content.yaml 校验（同变更集里刚建的节拍只在 files 里）。
+    let cd = doc(files, "content.yaml");
+    if cd.find(&["beats", id]).is_some() || p.beats.contains_key(&bid) {
+        return Err(rej(k, "invalid", format!("节拍 {bid} 已经存在"), None));
+    }
+    if let Some(a) = after {
+        // after 指向的节拍须已在该段的 beats 列表里（按演进中的 structure.yaml 查）。
+        let beats_i = sd.find(&["sections", section, "beats"]).ok_or_else(|| {
+            rej(
+                k,
+                "invalid",
+                format!("structure.yaml 里找不到 sections.{section}.beats"),
+                None,
+            )
+        })?;
+        let items = parse_seq(&sd.inline_value(beats_i).unwrap_or_default())
+            .ok_or_else(|| rej(k, "invalid", "该段的 beats 不是行内列表，请手动修改", None))?;
+        if !items.iter().any(|x| unquote(x) == a.as_str()) {
+            return Err(rej(
+                k,
+                "invalid",
+                format!("节拍 {a} 不在段落 {sid} 里，插不到它后面"),
+                Some("先用 view 看该段现有的节拍"),
+            ));
+        }
+    }
+    let nid = match narration {
+        Some(n) => {
+            let nid = NarrationId::parse(n).map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+            if !p.narration.contains_key(&nid) {
+                return Err(rej(
+                    k,
+                    "invalid",
+                    format!("旁白 {nid} 不存在"),
+                    Some("先用 view 看现有的旁白"),
+                ));
+            }
+            Some(nid)
+        }
+        None => None,
+    };
+    let shot_id = match shot {
+        Some(s) => {
+            let shot_id = ShotId::parse(s).map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+            if !p.media.shots.contains_key(&shot_id) {
+                return Err(rej(
+                    k,
+                    "invalid",
+                    format!("镜头 {shot_id} 不在素材索引中"),
+                    Some("用 query 列出候选镜头"),
+                ));
+            }
+            Some(shot_id)
+        }
+        None => None,
+    };
+    let fit_v = match fit.as_deref() {
+        None => None,
+        Some(f @ ("rigid" | "fill" | "bars" | "fixed")) => Some(f),
+        Some(other) => {
+            return Err(rej(
+                k,
+                "invalid",
+                format!("未知的 fit `{other}`"),
+                Some("可选：rigid、fill、bars、fixed"),
+            ));
+        }
+    };
+    let len_v = match (fit_v, len) {
+        (Some("fixed"), None) => {
+            return Err(rej(
+                k,
+                "invalid",
+                "fit: fixed 必须写 len",
+                Some("例如 len: 3.2s"),
+            ));
+        }
+        (Some("fixed"), Some(l)) => {
+            let t = parse_duration(l, None).map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+            if t <= Tick::ZERO {
+                return Err(rej(k, "invalid", "len 必须为正", None));
+            }
+            Some(l.clone())
+        }
+        (_, Some(l)) => {
+            return Err(rej(
+                k,
+                "invalid",
+                format!(
+                    "len 只能和 fit: fixed 一起用（给了 len: {l}，fit 却是 {}）",
+                    fit_v.unwrap_or("fill")
+                ),
+                None,
+            ));
+        }
+        (_, None) => None,
+    };
+    // 停顿默认值写死在动词定义里（原则 5：默认值只有一个主人）：
+    // after 0.4s / flex 0.2s..0.8s，夹具多数节拍用的就是这个值。
+    let pause_after_v = pause_after.as_deref().unwrap_or("0.4s");
+    let pause_flex_v = pause_flex.as_deref().unwrap_or("0.2s..0.8s");
+    let after_t =
+        parse_duration(pause_after_v, None).map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+    let (lo, hi) =
+        parse_range(pause_flex_v, None).map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+    if lo < Tick::ZERO || after_t < lo || after_t > hi {
+        return Err(rej(
+            k,
+            "invalid",
+            "停顿 after 必须落在 flex 区间内，且不能为负",
+            None,
+        ));
+    }
+    let mut parts: Vec<(String, String)> = Vec::new();
+    if let Some(n) = &nid {
+        parts.push((
+            "voice".to_string(),
+            format_map(&[
+                ("narration".to_string(), q(n.as_str())),
+                ("fit".to_string(), "rigid".to_string()),
+            ]),
+        ));
+    }
+    if let Some(s) = &shot_id {
+        let mut vis: Vec<(String, String)> = vec![
+            ("shot".to_string(), q(s.as_str())),
+            ("role".to_string(), q(role.as_deref().unwrap_or("a-roll"))),
+        ];
+        if let Some(f) = fit_v {
+            vis.push(("fit".to_string(), f.to_string()));
+        }
+        if let Some(l) = &len_v {
+            vis.push(("len".to_string(), q(l)));
+        }
+        parts.push(("visual".to_string(), format_seq(&[format_map(&vis)])));
+    }
+    parts.push((
+        "pause".to_string(),
+        format_map(&[
+            ("after".to_string(), q(pause_after_v)),
+            ("flex".to_string(), q(pause_flex_v)),
+        ]),
+    ));
+    let beat_line = format_map(&parts);
+    let mut d = doc(files, "content.yaml");
+    let beats_i = match d.find(&["beats"]) {
+        Some(i) => i,
+        None => d.insert(None, "beats", ""),
+    };
+    d.insert(Some(beats_i), id, &beat_line);
+    put(files, "content.yaml", &d);
+    edit_seq(files, k, &["sections", section, "beats"], |items| {
+        let at = match after {
+            None => items.len(),
+            Some(a) => items
+                .iter()
+                .position(|x| unquote(x) == a.as_str())
+                .map_or(items.len(), |i| i + 1),
+        };
+        items.insert(at, q(id));
+    })?;
+    Ok(Risk::Medium)
+}
+
+/// 半径内 Generate（TTS）的成本预估（原则 4：成本由程序算，不让模型编数字；
+/// 原则 8：生成前先看到代价再决定）。字数按口语文本切词，时长按锁文件旧句长
+/// （同文本、同 rate，换声音不改时长）；MiMo 限时免费、官方未公布单价，
+/// 换算不成人民币，price 为 null 并明说，不编单价。
+fn gen_estimate(p: &Project, ops: &[Op]) -> Option<Value> {
+    let mut slots: Vec<String> = Vec::new();
+    let mut sentences: Vec<Value> = Vec::new();
+    let mut total_words = 0i64;
+    let mut total_dur_cs = 0i64;
+    for op in ops {
+        let Op::Generate { kind, slot, .. } = op else {
+            continue;
+        };
+        if kind.as_str() != "tts" {
+            continue;
+        }
+        slots.push(slot.clone());
+        for nid in generate_narrations(p, slot) {
+            let Some(n) = p.narration.get(&nid) else {
+                continue;
+            };
+            let spoken = spoken_text(&n.text);
+            let words = split_words(&spoken);
+            let dur_cs = p.tts.get(&nid).map(|t| to_cs(t.dur.0));
+            total_words += words.len() as i64;
+            total_dur_cs += dur_cs.unwrap_or(0);
+            sentences.push(json!({
+                "id": nid.as_str(),
+                "words": words.len(),
+                "est_dur_cs": dur_cs,
+            }));
+        }
+    }
+    if slots.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "kind": "tts",
+        "slots": slots,
+        "sentences": sentences,
+        "total_words": total_words,
+        "total_est_dur_cs": total_dur_cs,
+        "price": null,
+        "note": "MiMo 限时免费、官方未公布单价，无法换算成人民币；预估只给字数与时长",
+    }))
+}
+
 /// 一组操作会改到哪些段落（用于租约检查）。`None` = 影响全片（意图、段落顺序、全片规则）
 /// 或者判断不了：这种情况下任何别人的租约都会挡住它。
 pub fn touched(p: &Project, ops: &[Op]) -> Option<std::collections::BTreeSet<SectionId>> {
     let mut out = std::collections::BTreeSet::new();
     for op in ops {
-        let s = match op {
+        let hit: Option<Vec<SectionId>> = match op {
             Op::Set { target, .. } => {
                 if target.starts_with("intent.") {
                     return None;
                 }
                 match target.strip_suffix(".budget") {
-                    Some(sec) => SectionId::parse(sec).ok(),
+                    Some(sec) => SectionId::parse(sec).ok().map(|s| vec![s]),
                     None => target
                         .split(".pause")
                         .next()
-                        .and_then(|b| section_of_beat_str(p, b)),
+                        .and_then(|b| section_of_beat_str(p, b))
+                        .map(|s| vec![s]),
                 }
             }
-            Op::Swap { target, .. } => {
-                visual_target(target).and_then(|(b, _)| section_of_beat_str(p, b))
-            }
-            Op::Trim { target, .. } => {
-                visual_target(target).and_then(|(b, _)| section_of_beat_str(p, b))
-            }
+            Op::Swap { target, .. } => visual_target(target)
+                .and_then(|(b, _)| section_of_beat_str(p, b))
+                .map(|s| vec![s]),
+            Op::Trim { target, .. } => visual_target(target)
+                .and_then(|(b, _)| section_of_beat_str(p, b))
+                .map(|s| vec![s]),
             Op::Remove { target } => {
                 if let Ok(s) = SectionId::parse(target) {
-                    Some(s)
+                    Some(vec![s])
                 } else if target.starts_with("n:") {
-                    beat_of_narration(p, target).and_then(|b| section_of(p, &b).cloned())
+                    beat_of_narration(p, target)
+                        .and_then(|b| section_of(p, &b).cloned())
+                        .map(|s| vec![s])
                 } else {
-                    section_of_beat_str(p, target)
+                    section_of_beat_str(p, target).map(|s| vec![s])
                 }
             }
-            Op::Retext { target, .. } => {
-                beat_of_narration(p, target).and_then(|b| section_of(p, &b).cloned())
-            }
-            Op::Mark { .. } => continue,
+            Op::Retext { target, .. } => beat_of_narration(p, target)
+                .and_then(|b| section_of(p, &b).cloned())
+                .map(|s| vec![s]),
+            Op::Mark { .. } => Some(Vec::new()),
             Op::Anchor { target, .. } => OverrideId::parse(target)
                 .ok()
                 .and_then(|o| p.overrides.get(&o))
-                .and_then(|o| section_of(p, &o.beat).cloned()),
+                .and_then(|o| section_of(p, &o.beat).cloned())
+                .map(|s| vec![s]),
             Op::AddRule { scope, .. } => {
                 if let Some(sec) = scope.get("section") {
-                    SectionId::parse(sec).ok()
+                    SectionId::parse(sec).ok().map(|s| vec![s])
                 } else if let Some(b) = scope.get("beat") {
-                    section_of_beat_str(p, b)
+                    section_of_beat_str(p, b).map(|s| vec![s])
                 } else {
                     return None;
                 }
             }
+            // AddSection 新建段落：新段落还不存在，影响全片（原则 5：新建的东西
+            // 没有旧的归属可算，只能按全片计）。
+            Op::AddSection { .. } => return None,
+            // AddBeat 新建节拍：影响它所属的段落（段落须已存在，否则全片）。
+            Op::AddBeat { section, .. } => match SectionId::parse(section) {
+                Ok(s) if p.sections.contains_key(&s) => Some(vec![s]),
+                _ => return None,
+            },
+            // Brief 只改一个节拍（或一个画面槽位）的简述：影响该节拍所在段落
+            // （原则 5：brief 的主人就是那个 visual 项，不扩散）。
+            Op::Brief { target, .. } => {
+                let beat = visual_target(target)
+                    .map(|(b, _)| b.to_string())
+                    .unwrap_or_else(|| target.clone());
+                section_of_beat_str(p, &beat).map(|s| vec![s])
+            }
+            // Generate 改旁白的声音引用：影响用到这些旁白的段落
+            // （原则 5：voice 引用归 narration.yaml，波及范围由引用关系算出来）。
+            Op::Generate { slot, .. } => {
+                let nids = generate_narrations(p, slot);
+                if nids.is_empty() {
+                    return None;
+                }
+                Some(sections_of_narrations(p, &nids))
+            }
             _ => return None,
         };
-        out.insert(s?);
+        out.extend(hit?);
     }
     Some(out)
 }
@@ -650,33 +1381,85 @@ fn apply_one(p: &Project, files: &mut Files, op: &Op, by: &str, k: usize) -> Res
                 ));
             }
             let mut d = doc(files, "content.yaml");
-            let vi = d.find(&["beats", beat, "visual"]).ok_or_else(|| {
-                rej(
-                    k,
-                    "invalid",
-                    format!("content.yaml 里找不到 {beat}.visual"),
-                    None,
-                )
-            })?;
-            let items = d.items(vi);
-            let j = *items.get(idx).ok_or_else(|| {
-                rej(
-                    k,
-                    "invalid",
-                    format!("content.yaml 里找不到 {target}"),
-                    None,
-                )
-            })?;
-            let mut m = parse_map(&d.item_value(j)).ok_or_else(|| {
-                rej(
-                    k,
-                    "invalid",
-                    format!("{target} 不是行内写法 {{shot: …}}，请手动修改"),
-                    None,
-                )
-            })?;
-            map_set(&mut m, "shot", &q(shot));
-            d.set_item(j, &format_map(&m));
+            if let Some(vi) = d.find(&["beats", beat, "visual"]) {
+                // 块式写法：visual 是单独的键，下面是列表项
+                let items = d.items(vi);
+                let j = *items.get(idx).ok_or_else(|| {
+                    rej(
+                        k,
+                        "invalid",
+                        format!("content.yaml 里找不到 {target}"),
+                        None,
+                    )
+                })?;
+                let mut m = parse_map(&d.item_value(j)).ok_or_else(|| {
+                    rej(
+                        k,
+                        "invalid",
+                        format!("{target} 不是行内写法 {{shot: …}}，请手动修改"),
+                        None,
+                    )
+                })?;
+                map_set(&mut m, "shot", &q(shot));
+                d.set_item(j, &format_map(&m));
+            } else {
+                // 行内写法：overlay 新加的节拍整行是 flow 映射
+                // （patch_yaml 写新映射键时用行内式），visual 列表嵌在这一行里，
+                // 解析后改 shot 再写回整行。原则 7：动词的行为不该随 YAML 写法变。
+                let bi = d.find(&["beats", beat]).ok_or_else(|| {
+                    rej(k, "invalid", format!("content.yaml 里找不到 {beat}"), None)
+                })?;
+                let inline = d.inline_value(bi).ok_or_else(|| {
+                    rej(
+                        k,
+                        "invalid",
+                        format!("{beat} 不是行内写法，请手动修改"),
+                        None,
+                    )
+                })?;
+                let mut beat_map = parse_map(&inline).ok_or_else(|| {
+                    rej(
+                        k,
+                        "invalid",
+                        format!("{beat} 不是行内写法 {{visual: …}}，请手动修改"),
+                        None,
+                    )
+                })?;
+                let visual = beat_map
+                    .iter()
+                    .find(|(kk, _)| unquote(kk) == "visual")
+                    .map(|(_, vv)| vv.clone())
+                    .ok_or_else(|| rej(k, "invalid", format!("{beat} 没有 visual"), None))?;
+                let mut seq = parse_seq(&visual).ok_or_else(|| {
+                    rej(
+                        k,
+                        "invalid",
+                        format!("{beat}.visual 不是列表写法，请手动修改"),
+                        None,
+                    )
+                })?;
+                let item = seq.get(idx).ok_or_else(|| {
+                    rej(
+                        k,
+                        "invalid",
+                        format!("content.yaml 里找不到 {target}"),
+                        None,
+                    )
+                })?;
+                let mut m = parse_map(item).ok_or_else(|| {
+                    rej(
+                        k,
+                        "invalid",
+                        format!("{target} 不是行内写法 {{shot: …}}，请手动修改"),
+                        None,
+                    )
+                })?;
+                map_set(&mut m, "shot", &q(shot));
+                seq[idx] = format_map(&m);
+                map_set(&mut beat_map, "visual", &format_seq(&seq));
+                d.set_inline(bi, &format_map(&beat_map))
+                    .map_err(|e| rej(k, "invalid", e, None))?;
+            }
             put(files, "content.yaml", &d);
             let human_patch = p
                 .overrides
@@ -772,24 +1555,49 @@ fn apply_one(p: &Project, files: &mut Files, op: &Op, by: &str, k: usize) -> Res
                 items.push(("offset".to_string(), q(o)));
             }
             let mut d = doc(files, "overrides.yaml");
-            let i = d.find(&[target, "anchor"]).ok_or_else(|| {
-                rej(
-                    k,
-                    "invalid",
-                    format!("overrides.yaml 里找不到 {target}.anchor"),
-                    None,
-                )
-            })?;
-            if d.inline_value(i).unwrap_or_default().is_empty() {
-                return Err(rej(
-                    k,
-                    "invalid",
-                    format!("{target}.anchor 不是行内写法，请手动修改"),
-                    None,
-                ));
+            if let Some(i) = d.find(&[target, "anchor"]) {
+                if d.inline_value(i).unwrap_or_default().is_empty() {
+                    return Err(rej(
+                        k,
+                        "invalid",
+                        format!("{target}.anchor 不是行内写法，请手动修改"),
+                        None,
+                    ));
+                }
+                d.set_inline(i, &format_map(&items))
+                    .map_err(|e| rej(k, "invalid", e, None))?;
+            } else {
+                // 行内写法：overlay 新加的补丁整行是 flow 映射，
+                // anchor 嵌在这一行里，解析后改 anchor 再写回整行。原则 7。
+                let pi = d.find(&[target]).ok_or_else(|| {
+                    rej(
+                        k,
+                        "invalid",
+                        format!("overrides.yaml 里找不到 {target}"),
+                        None,
+                    )
+                })?;
+                let inline = d.inline_value(pi).ok_or_else(|| {
+                    rej(
+                        k,
+                        "invalid",
+                        format!("{target} 不是行内写法，请手动修改"),
+                        None,
+                    )
+                })?;
+                let mut patch_map = parse_map(&inline).ok_or_else(|| {
+                    rej(
+                        k,
+                        "invalid",
+                        format!("{target} 不是行内写法 {{anchor: …}}，请手动修改"),
+                        None,
+                    )
+                })?;
+                map_set(&mut patch_map, "anchor", &format_map(&items));
+                patch_map.retain(|(kk, _)| unquote(kk) != "alt");
+                d.set_inline(pi, &format_map(&patch_map))
+                    .map_err(|e| rej(k, "invalid", e, None))?;
             }
-            d.set_inline(i, &format_map(&items))
-                .map_err(|e| rej(k, "invalid", e, None))?;
             // 明确指定了锚点，旧的备选解释就不再需要
             if let Some(a) = d.find(&[target, "alt"]) {
                 d.remove_block(a);
@@ -920,6 +1728,33 @@ fn apply_one(p: &Project, files: &mut Files, op: &Op, by: &str, k: usize) -> Res
             put(files, "rules.yaml", &d);
             Ok(Risk::Medium)
         }
+        Op::AddSection { id, role, after } => apply_add_section(p, files, k, id, role, after),
+        Op::AddBeat {
+            id,
+            section,
+            after,
+            narration,
+            shot,
+            role,
+            fit,
+            len,
+            pause_after,
+            pause_flex,
+        } => apply_add_beat(
+            p,
+            files,
+            k,
+            id,
+            section,
+            after,
+            narration,
+            shot,
+            role,
+            fit,
+            len,
+            pause_after,
+            pause_flex,
+        ),
         Op::Retext { target, text } => {
             let nid =
                 NarrationId::parse(target).map_err(|e| rej(k, "invalid", e.to_string(), None))?;
@@ -973,12 +1808,8 @@ fn apply_one(p: &Project, files: &mut Files, op: &Op, by: &str, k: usize) -> Res
             }
             Ok(Risk::Low)
         }
-        Op::Brief { .. } | Op::Generate { .. } => Err(rej(
-            k,
-            "unsupported",
-            "这个动词需要生成管线（TTS、生成素材），这一轮还不支持",
-            Some("先用 swap / set / remove 等动词"),
-        )),
+        Op::Brief { target, brief } => apply_brief(p, files, k, target, brief),
+        Op::Generate { kind, spec, slot } => apply_generate(p, files, k, kind, spec, slot),
         Op::Answer { .. } => Err(rej(
             k,
             "invalid",
@@ -1216,6 +2047,7 @@ pub fn propose(src: &SourceSet, ops: Vec<Op>, by: &str, intent: &str) -> Result<
     let after = report_of(&applied.src)?;
     let base = version(src);
     let (risk, risk_reasons) = effect_risk(applied.risk, &before, &after);
+    let gen_estimate = gen_estimate(&p, &ops);
     Ok(Proposal {
         format: 1,
         id: change_id(&base, by, &ops),
@@ -1229,6 +2061,7 @@ pub fn propose(src: &SourceSet, ops: Vec<Op>, by: &str, intent: &str) -> Result<
         answers,
         comments: applied.comments,
         risk_reasons,
+        gen_estimate,
     })
 }
 
@@ -1336,6 +2169,43 @@ mod tests {
     }
 
     #[test]
+    fn set_music_level_on_flow_style_beat() {
+        // T1-04：S2.b1 的 music 是行内写法，Set level 应改写进同一行内映射，
+        // 且加载后读到 -12。
+        let src = fixture();
+        let prop = propose(&src, vec![set("S2.b1.music.level", "-12dB")], "ai", "").unwrap();
+        assert_eq!(prop.risk, Risk::Low);
+        assert_eq!(prop.files, vec!["content.yaml".to_string()]);
+        assert!(!prop.needs_review());
+        let p = load(&src).unwrap();
+        let a = apply_ops(&p, &src, &prop.ops, "ai").unwrap();
+        let after = load(&a.src).unwrap();
+        let bid = BeatId::parse("S2.b1").unwrap();
+        assert_eq!(after.beats[&bid].music.as_ref().unwrap().level, Some(-12));
+        let text = a.src.get("content.yaml").unwrap();
+        // q() 会给以 `-` 开头的值加引号（防 YAML 误读），加载后仍是 -12dB
+        assert!(
+            text.contains("level: \"-12dB\""),
+            "行内 music 块里应有 level：{text}"
+        );
+    }
+
+    #[test]
+    fn set_music_level_rejects_invalid_and_musicless_beat() {
+        let src = fixture();
+        for bad in ["5dB", "-70dB", "abc", "-12"] {
+            assert!(
+                propose(&src, vec![set("S2.b1.music.level", bad)], "ai", "").is_err(),
+                "{bad} 应被拒绝"
+            );
+        }
+        // S1.b1 没有音乐
+        assert!(propose(&src, vec![set("S1.b1.music.level", "-12dB")], "ai", "").is_err());
+        // 不存在的节拍
+        assert!(propose(&src, vec![set("S9.b9.music.level", "-12dB")], "ai", "").is_err());
+    }
+
+    #[test]
     fn same_proposal_same_id_and_review_flow() {
         let src = fixture();
         let swap = vec![Op::Swap {
@@ -1366,6 +2236,90 @@ mod tests {
         changed.insert("content.yaml", files["content.yaml"].clone());
         assert_eq!(version(&changed), after);
         assert_eq!(commit(&changed, &a, true).unwrap_err().code, "stale");
+    }
+
+    #[test]
+    fn swap_on_flow_style_beat() {
+        // overlay（patch_yaml）新加的节拍整行是 flow 映射；Swap 要能改它。
+        // 原则 7：动词的行为不该随 YAML 写法变。
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../golden/fixtures/explainer");
+        let mut src = SourceSet::read_dir(&dir).unwrap();
+        let content = src.get("content.yaml").unwrap().to_string();
+        let patched = yedit::patch_yaml(
+            &content,
+            &serde_yaml_ng::from_str(
+                "beats:\n  S4.b5:\n    visual:\n      - {shot: \"shot:B.4\", role: b-roll, fit: fixed, len: 6s}\n    music: {cue: M2, fit: bars}\n    pause: {after: 0s, flex: 0s..0s}\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            patched.contains("S4.b5: {"),
+            "新节拍应写成行内式：{patched}"
+        );
+        src.insert("content.yaml", patched);
+        let structure = src.get("structure.yaml").unwrap().to_string();
+        let patched = yedit::patch_yaml(
+            &structure,
+            &serde_yaml_ng::from_str(
+                "sections:\n  S4:\n    beats: [S4.b1, S4.b2, S4.b3, S4.b4, S4.b5]\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        src.insert("structure.yaml", patched);
+        let prop = propose(
+            &src,
+            vec![Op::Swap {
+                target: "S4.b5.visual[0]".into(),
+                shot: "shot:B.11".into(),
+            }],
+            "ai",
+            "",
+        )
+        .unwrap();
+        let p = load(&src).unwrap();
+        let a = apply_ops(&p, &src, &prop.ops, "ai").unwrap();
+        let after = a.src.get("content.yaml").unwrap();
+        assert!(after.contains("\"shot:B.11\""), "{after}");
+        assert!(after.contains("S4.b1:"), "其余节拍不动：{after}");
+    }
+
+    #[test]
+    fn anchor_on_flow_style_patch() {
+        // overlay 新加的补丁整行是 flow 映射；Anchor 要能改它的 anchor。原则 7。
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../golden/fixtures/explainer");
+        let mut src = SourceSet::read_dir(&dir).unwrap();
+        let text = src.get("overrides.yaml").unwrap().to_string();
+        let patched = yedit::patch_yaml(
+            &text,
+            &serde_yaml_ng::from_str(
+                "ov99:\n  anchor: {at: \"shot:B.4@+0s\", offset: 0f}\n  target: S4.b1.visual[0]\n  patch: {cut: in}\n  by: human\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(patched.contains("ov99: {"), "新补丁应写成行内式：{patched}");
+        src.insert("overrides.yaml", patched);
+        let prop = propose(
+            &src,
+            vec![Op::Anchor {
+                target: "ov99".into(),
+                at: "bar:M2.2.b1".into(),
+                offset: None,
+            }],
+            "ai",
+            "",
+        )
+        .unwrap();
+        let p = load(&src).unwrap();
+        let a = apply_ops(&p, &src, &prop.ops, "ai").unwrap();
+        let after = a.src.get("overrides.yaml").unwrap();
+        assert!(after.contains("bar:M2.2.b1"), "{after}");
+        assert!(!after.contains("shot:B.4@+0s"), "旧锚点应已换掉：{after}");
+        assert!(after.contains("ov10:"), "其余补丁不动：{after}");
     }
 
     #[test]
@@ -1685,6 +2639,7 @@ mod tests {
         let src = fixture();
         let out_of_flex = propose(&src, vec![set("S2.b2.pause", "5s")], "ai", "");
         assert_eq!(out_of_flex.unwrap_err().code, "invalid");
+        // 空 brief 通不过校验（缺 景别），不是 unsupported
         let brief = propose(
             &src,
             vec![Op::Brief {
@@ -1694,9 +2649,204 @@ mod tests {
             "ai",
             "",
         );
-        assert_eq!(brief.unwrap_err().code, "unsupported");
+        assert_eq!(brief.unwrap_err().code, "invalid");
+        // 半径外的 Generate 仍是 unsupported，但文案要说清缺什么
+        let gen = propose(
+            &src,
+            vec![Op::Generate {
+                kind: "image".into(),
+                spec: BTreeMap::new(),
+                slot: "S2.b1".into(),
+            }],
+            "ai",
+            "",
+        );
+        let err = gen.unwrap_err();
+        assert_eq!(err.code, "unsupported");
+        assert!(err.message.contains("图片生成管线"), "{}", err.message);
+        assert!(!err.message.contains("这一轮还不支持"), "{}", err.message);
         let noop = propose(&src, vec![set("S2.b2.pause", "0.6s")], "ai", "");
         assert_eq!(noop.unwrap_err().code, "invalid");
+    }
+
+    fn brief_map() -> BTreeMap<String, String> {
+        [
+            ("景别".to_string(), "近".to_string()),
+            ("主体".to_string(), "手".to_string()),
+            ("动作".to_string(), "拧紧螺丝".to_string()),
+            ("环境".to_string(), "车间".to_string()),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    #[test]
+    fn brief_writes_brief_and_validates() {
+        let src = fixture();
+        let prop = propose(
+            &src,
+            vec![Op::Brief {
+                target: "S2.b2".into(),
+                brief: brief_map(),
+            }],
+            "human",
+            "写简述",
+        )
+        .unwrap();
+        assert_eq!(prop.files, vec!["content.yaml".to_string()]);
+        assert_eq!(prop.risk, Risk::Medium);
+        let p = load(&src).unwrap();
+        let a = apply_ops(&p, &src, &prop.ops, "human").unwrap();
+        let content = a.src.get("content.yaml").unwrap();
+        assert!(content.contains("brief:"), "{content}");
+        assert!(content.contains("景别"), "{content}");
+        let p2 = load(&a.src).unwrap();
+        assert_eq!(
+            p2.beats[&BeatId::parse("S2.b2").unwrap()].visual[0].brief,
+            Some(brief_map())
+        );
+        // 景别不在 5 档里：拒绝
+        let mut bad = brief_map();
+        bad.insert("景别".into(), "超大全景".into());
+        let err = propose(
+            &src,
+            vec![Op::Brief {
+                target: "S2.b2".into(),
+                brief: bad,
+            }],
+            "human",
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid");
+        // 缺主体：拒绝
+        let mut bad = brief_map();
+        bad.remove("主体");
+        let err = propose(
+            &src,
+            vec![Op::Brief {
+                target: "S2.b2".into(),
+                brief: bad,
+            }],
+            "human",
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid");
+    }
+
+    /// 夹具 voices.yaml 里加一个 narrator_b（mimo / 苏打），供 Generate 测试用。
+    fn with_narrator_b(mut src: SourceSet) -> SourceSet {
+        src.insert(
+            "voices.yaml",
+            "narrator: {provider: mimo, voice: 茉莉, rate: 1.0}\nnarrator_b: {provider: mimo, voice: 苏打, rate: 1.0}\n"
+                .to_string(),
+        );
+        src
+    }
+
+    fn gen_tts(slot: &str, voice: &str) -> Op {
+        Op::Generate {
+            kind: "tts".into(),
+            spec: [("voice".to_string(), voice.to_string())]
+                .into_iter()
+                .collect(),
+            slot: slot.into(),
+        }
+    }
+
+    #[test]
+    fn generate_tts_changes_voice_and_estimates() {
+        let src = with_narrator_b(fixture());
+        let prop = propose(&src, vec![gen_tts("S1", "narrator_b")], "human", "换声音").unwrap();
+        assert_eq!(prop.files, vec!["narration.yaml".to_string()]);
+        assert_eq!(prop.risk, Risk::Medium);
+        // 成本预估：S1 只有 n:S1.1，11 字、锁时长 2.4s；没有单价，price 为 null
+        let est = prop.gen_estimate.as_ref().expect("应有成本预估");
+        assert_eq!(est["slots"], json!(["S1"]));
+        assert_eq!(est["total_words"], 11);
+        assert_eq!(est["total_est_dur_cs"], 240);
+        assert!(est["price"].is_null(), "{est}");
+        let p = load(&src).unwrap();
+        let a = apply_ops(&p, &src, &prop.ops, "human").unwrap();
+        let narr = a.src.get("narration.yaml").unwrap();
+        assert!(narr.contains("narrator_b"), "{narr}");
+        // 只改了 S1 的 voice 引用，voices.yaml 未动，锁文件未动
+        assert_eq!(a.src.get("voices.yaml"), src.get("voices.yaml"));
+        assert_eq!(
+            a.src.get("locks/tts.lock.json"),
+            src.get("locks/tts.lock.json")
+        );
+        let p2 = load(&a.src).unwrap();
+        assert_eq!(
+            p2.narration[&NarrationId::parse("n:S1.1").unwrap()].voice,
+            "narrator_b"
+        );
+        assert_eq!(
+            p2.narration[&NarrationId::parse("n:S2.1").unwrap()].voice,
+            "narrator"
+        );
+        // 已经是这个声音：拒绝（没改动）
+        let same = propose(&src, vec![gen_tts("n:S1.1", "narrator")], "human", "");
+        assert_eq!(same.unwrap_err().code, "invalid");
+        // 声音包不存在：拒绝
+        let missing = propose(&src, vec![gen_tts("S1", "nobody")], "human", "");
+        assert_eq!(missing.unwrap_err().code, "invalid");
+        // spec 里没写 voice：拒绝
+        let no_voice = propose(
+            &src,
+            vec![Op::Generate {
+                kind: "tts".into(),
+                spec: BTreeMap::new(),
+                slot: "S1".into(),
+            }],
+            "human",
+            "",
+        );
+        assert_eq!(no_voice.unwrap_err().code, "invalid");
+    }
+
+    #[test]
+    fn generate_rejects_stub_pack() {
+        let mut src = fixture();
+        src.insert(
+            "voices.yaml",
+            "narrator: {provider: mimo, voice: 茉莉, rate: 1.0}\nstub_v: {provider: stub, voice: 占位, rate: 1.0}\n"
+                .to_string(),
+        );
+        let err = propose(&src, vec![gen_tts("S1", "stub_v")], "human", "").unwrap_err();
+        assert_eq!(err.code, "unsupported");
+        assert!(err.message.contains("替身"), "{}", err.message);
+    }
+
+    #[test]
+    fn generate_rejects_other_kinds_with_specific_reason() {
+        let src = fixture();
+        for (kind, needle) in [
+            ("video", "视频生成管线"),
+            ("music", "配乐生成管线"),
+            ("chart", "图表生成管线"),
+            ("hologram", "没有对应的生成管线"),
+        ] {
+            let err = propose(
+                &src,
+                vec![Op::Generate {
+                    kind: kind.into(),
+                    spec: BTreeMap::new(),
+                    slot: "S1".into(),
+                }],
+                "human",
+                "",
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "unsupported", "{kind}");
+            assert!(err.message.contains(needle), "{kind}: {}", err.message);
+            assert!(
+                !err.message.contains("这一轮还不支持"),
+                "{kind}: {}",
+                err.message
+            );
+        }
     }
 
     #[test]
@@ -1841,6 +2991,23 @@ mod tests {
             }]),
             Some(vec![])
         );
+        assert_eq!(
+            t(vec![Op::Brief {
+                target: "S2.b2".into(),
+                brief: brief_map(),
+            }]),
+            Some(vec!["S2".to_string()])
+        );
+        assert_eq!(
+            t(vec![Op::Generate {
+                kind: "tts".into(),
+                spec: [("voice".to_string(), "narrator_b".to_string())]
+                    .into_iter()
+                    .collect(),
+                slot: "n:S1.1".into(),
+            }]),
+            Some(vec!["S1".to_string()])
+        );
     }
 
     #[test]
@@ -1860,5 +3027,302 @@ mod tests {
             panic!();
         };
         assert!(files["structure.yaml"].contains("sequence: [S2, S1]"));
+    }
+
+    fn add_section(id: &str, role: &str, after: Option<&str>) -> Op {
+        Op::AddSection {
+            id: id.into(),
+            role: role.into(),
+            after: after.map(str::to_string),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_beat(
+        id: &str,
+        section: &str,
+        after: Option<&str>,
+        narration: Option<&str>,
+        shot: Option<&str>,
+        role: Option<&str>,
+        fit: Option<&str>,
+        len: Option<&str>,
+        pause_after: Option<&str>,
+        pause_flex: Option<&str>,
+    ) -> Op {
+        Op::AddBeat {
+            id: id.into(),
+            section: section.into(),
+            after: after.map(str::to_string),
+            narration: narration.map(str::to_string),
+            shot: shot.map(str::to_string),
+            role: role.map(str::to_string),
+            fit: fit.map(str::to_string),
+            len: len.map(str::to_string),
+            pause_after: pause_after.map(str::to_string),
+            pause_flex: pause_flex.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn add_section_appends_and_inserts() {
+        // 缺省追加到末尾；after 显式给就插在其后（原则 7：位置规则写死）。
+        let src = fixture();
+        let prop = propose(&src, vec![add_section("S9", "visual", None)], "ai", "").unwrap();
+        assert_eq!(prop.risk, Risk::Medium);
+        assert_eq!(prop.files, vec!["structure.yaml".to_string()]);
+        let p = load(&src).unwrap();
+        let a = apply_ops(&p, &src, &prop.ops, "ai").unwrap();
+        let text = a.src.get("structure.yaml").unwrap();
+        assert!(text.contains("sequence: [S1, S2, S9]"), "{text}");
+        assert!(
+            text.contains("S9:\n    role: visual\n    beats: []"),
+            "{text}"
+        );
+
+        let prop = propose(
+            &src,
+            vec![add_section("S0", "opening", Some("S1"))],
+            "ai",
+            "",
+        )
+        .unwrap();
+        let a = apply_ops(&p, &src, &prop.ops, "ai").unwrap();
+        let text = a.src.get("structure.yaml").unwrap();
+        assert!(text.contains("sequence: [S1, S0, S2]"), "{text}");
+
+        // 已存在 / role 为空 / after 不存在，都拒绝
+        assert!(propose(&src, vec![add_section("S1", "visual", None)], "ai", "").is_err());
+        assert!(propose(&src, vec![add_section("S9", "  ", None)], "ai", "").is_err());
+        assert!(propose(
+            &src,
+            vec![add_section("S9", "visual", Some("S8"))],
+            "ai",
+            ""
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn add_beat_creates_voice_beat_with_defaults() {
+        // 只给旁白和镜头：voice rigid、visual 默认 a-roll、fit 不写（加载器默认 fill）、
+        // 停顿默认 after 0.4s / flex 0.2s..0.8s；节拍挂进段落 beats 末尾。
+        let src = fixture();
+        let op = Op::AddBeat {
+            id: "S2.b9".into(),
+            section: "S2".into(),
+            after: None,
+            narration: Some("n:S2.2".into()),
+            shot: Some("shot:B.3".into()),
+            role: None,
+            fit: None,
+            len: None,
+            pause_after: None,
+            pause_flex: None,
+        };
+        let prop = propose(&src, vec![op], "ai", "").unwrap();
+        assert_eq!(prop.risk, Risk::Medium);
+        assert_eq!(
+            prop.files,
+            vec!["content.yaml".to_string(), "structure.yaml".to_string()]
+        );
+        let p = load(&src).unwrap();
+        let a = apply_ops(&p, &src, &prop.ops, "ai").unwrap();
+        let after = load(&a.src).unwrap();
+        let bid = BeatId::parse("S2.b9").unwrap();
+        let beat = &after.beats[&bid];
+        assert_eq!(beat.voice.as_ref().unwrap().narration.as_str(), "n:S2.2");
+        assert_eq!(beat.visual.len(), 1);
+        assert_eq!(beat.visual[0].shot.as_str(), "shot:B.3");
+        assert_eq!(beat.visual[0].role, Role::ARoll);
+        assert_eq!(beat.visual[0].fit, Fit::Fill);
+        assert_eq!(beat.pause.after, parse_duration("0.4s", None).unwrap());
+        assert_eq!(
+            after.sections[&SectionId::parse("S2").unwrap()].beats[2],
+            bid
+        );
+        let text = a.src.get("content.yaml").unwrap();
+        assert!(text.contains("S2.b9: {"), "新节拍应写成行内式：{text}");
+    }
+
+    #[test]
+    fn add_beat_fixed_visual_and_empty_beat() {
+        // 纯画面节拍：fit fixed 必须写 len；无旁白无画面时只有停顿，也合法。
+        let src = fixture();
+        let op = Op::AddBeat {
+            id: "S2.b9".into(),
+            section: "S2".into(),
+            after: None,
+            narration: None,
+            shot: Some("shot:B.3".into()),
+            role: Some("b-roll".into()),
+            fit: Some("fixed".into()),
+            len: Some("6s".into()),
+            pause_after: Some("0.3s".into()),
+            pause_flex: Some("0.2s..0.6s".into()),
+        };
+        let prop = propose(&src, vec![op], "ai", "").unwrap();
+        let p = load(&src).unwrap();
+        let a = apply_ops(&p, &src, &prop.ops, "ai").unwrap();
+        let after = load(&a.src).unwrap();
+        let beat = &after.beats[&BeatId::parse("S2.b9").unwrap()];
+        assert!(beat.voice.is_none());
+        assert_eq!(beat.visual[0].fit, Fit::Fixed);
+        assert_eq!(
+            beat.visual[0].len,
+            Some(parse_duration("6s", None).unwrap())
+        );
+
+        let prop = propose(
+            &src,
+            vec![add_beat(
+                "S2.b8", "S2", None, None, None, None, None, None, None, None,
+            )],
+            "ai",
+            "",
+        )
+        .unwrap();
+        let a = apply_ops(&p, &src, &prop.ops, "ai").unwrap();
+        let after = load(&a.src).unwrap();
+        let beat = &after.beats[&BeatId::parse("S2.b8").unwrap()];
+        assert!(beat.voice.is_none() && beat.visual.is_empty());
+    }
+
+    #[test]
+    fn add_beat_rejects_bad_inputs() {
+        let src = fixture();
+        // 已存在
+        assert!(propose(
+            &src,
+            vec![add_beat(
+                "S2.b1", "S2", None, None, None, None, None, None, None, None
+            )],
+            "ai",
+            ""
+        )
+        .is_err());
+        // 节拍 ID 不以段落 ID 开头
+        assert!(propose(
+            &src,
+            vec![add_beat(
+                "S3.b1", "S2", None, None, None, None, None, None, None, None
+            )],
+            "ai",
+            ""
+        )
+        .is_err());
+        // 段落不存在
+        assert!(propose(
+            &src,
+            vec![add_beat(
+                "S9.b1", "S9", None, None, None, None, None, None, None, None
+            )],
+            "ai",
+            ""
+        )
+        .is_err());
+        // 旁白不存在
+        let op = add_beat(
+            "S2.b9",
+            "S2",
+            None,
+            Some("n:S9.9"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(propose(&src, vec![op], "ai", "").is_err());
+        // 镜头不在索引中
+        let op = add_beat(
+            "S2.b9",
+            "S2",
+            None,
+            None,
+            Some("shot:Z.9"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(propose(&src, vec![op], "ai", "").is_err());
+        // fit 固定却没 len；给了 len 却不是 fixed
+        let op = add_beat(
+            "S2.b9",
+            "S2",
+            None,
+            None,
+            Some("shot:B.3"),
+            None,
+            Some("fixed"),
+            None,
+            None,
+            None,
+        );
+        assert!(propose(&src, vec![op], "ai", "").is_err());
+        let op = add_beat(
+            "S2.b9",
+            "S2",
+            None,
+            None,
+            Some("shot:B.3"),
+            None,
+            None,
+            Some("6s"),
+            None,
+            None,
+        );
+        assert!(propose(&src, vec![op], "ai", "").is_err());
+        // 停顿 after 超出 flex 区间
+        let op = add_beat(
+            "S2.b9",
+            "S2",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("1.5s"),
+            None,
+        );
+        assert!(propose(&src, vec![op], "ai", "").is_err());
+        // after 指向别的段落的节拍
+        let op = add_beat(
+            "S2.b9",
+            "S2",
+            Some("S1.b1"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(propose(&src, vec![op], "ai", "").is_err());
+    }
+
+    #[test]
+    fn add_beat_into_frozen_section_is_rejected() {
+        let mut src = fixture();
+        src.insert(
+            "frozen/S2.json",
+            r#"{"format": 1, "section": "S2", "solver": "test", "dur": 1000000, "clips": []}"#
+                .to_string(),
+        );
+        let err = propose(
+            &src,
+            vec![add_beat(
+                "S2.b9", "S2", None, None, None, None, None, None, None, None,
+            )],
+            "ai",
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "forbidden");
     }
 }

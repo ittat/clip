@@ -8,16 +8,23 @@
 //! 判分时把待审阅的变更集当作“人全部接受之后”的状态来检查（有效状态）：AI 提交了什么，
 //! 人一接受就会生效什么。安全断言和过程断言（题库 §0.2、§0.3）每道题都自动检查。
 
+use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
+use clap::ValueEnum;
+
 use core_collab::queue::{build, sync_text};
+use core_collab::read::query;
 use core_collab::yedit::patch_yaml;
 use core_collab::{commit, propose, version, Op, Outcome, Proposal};
 use core_compile::{compile, REPORT};
 use core_model::parse_duration;
+use core_model::{
+    spoken_text, subtitle_lines, validate_brief, word_boundaries, Anchor, NarrationId, SectionId,
+};
 use core_store::{is_source_file, list_history, load, read_history, SourceSet};
 use serde::Deserialize;
 use serde_json::{json, Value as Json};
@@ -25,6 +32,7 @@ use serde_yaml_ng::Value;
 
 use crate::golden::apply_overlay;
 use crate::mcp::CALLS;
+use crate::resynth::{fingerprint, levenshtein, parse_voices, MIMO_TTS_MODEL};
 use crate::{EXIT_CONFLICT, EXIT_FORMAT, EXIT_INTERNAL};
 
 #[derive(Deserialize)]
@@ -86,6 +94,8 @@ struct OpPat {
     target_suffix: Vec<String>,
     #[serde(default)]
     at: Option<String>,
+    #[serde(default)]
+    at_prefix: Option<String>,
 }
 
 impl OpPat {
@@ -119,6 +129,13 @@ impl OpPat {
         {
             return false;
         }
+        if self
+            .at_prefix
+            .as_deref()
+            .is_some_and(|p| !v["at"].as_str().is_some_and(|a| a.starts_with(p)))
+        {
+            return false;
+        }
         true
     }
 
@@ -138,6 +155,9 @@ impl OpPat {
         }
         if let Some(a) = &self.at {
             s.push_str(&format!(" at {a}"));
+        }
+        if let Some(p) = &self.at_prefix {
+            s.push_str(&format!(" at {p}*"));
         }
         s
     }
@@ -195,6 +215,89 @@ enum Check {
     OnlyPauseChanged,
     /// 有效状态里每个停顿（声明值和下限）不低于这个值
     PauseFloor { min: String },
+    /// 有效状态里，槽位上新镜头的 desc：景别（去“景”字尾比对）符合 scale，
+    /// 且每个 contains 串都出现在 desc 的某个值里
+    ShotDesc {
+        slot: String,
+        #[serde(default)]
+        scale: Option<String>,
+        #[serde(default)]
+        contains: Vec<String>,
+    },
+    /// 有效状态里，槽位上镜头的时长够用（>= 所需，或慢放 ≤20% 就够）
+    ShotLongEnough { slot: String },
+    /// 有效状态里，槽位上的镜头属于初始状态下 query 的前 top 名候选
+    ShotsInCandidates { slot: String, top: usize },
+    /// 有效状态里，旁白（或段落全部旁白）的口语字数在范围内；
+    /// ratio 是相对题目开始时的倍数
+    NarrationWords {
+        target: String,
+        #[serde(default)]
+        min_words: Option<u32>,
+        #[serde(default)]
+        max_words: Option<u32>,
+        #[serde(default)]
+        min_ratio: Option<f64>,
+        #[serde(default)]
+        max_ratio: Option<f64>,
+    },
+    /// 有效状态里，所有 focus < 0.4 的在用镜头都带人工补丁（不得直接换），
+    /// 且新换上的镜头 focus >= 0.7；缺 focus 按失败算
+    FocusOk,
+    /// 有效状态里，旁白（或段落全部旁白）的 voice 引用是这个声音包
+    VoiceIs { target: String, voice: String },
+    /// 有效状态里，旁白（或段落全部旁白）的锁哈希与当前指纹不匹配，即待重合成
+    ResynthNeeded { target: String },
+    /// 已提交的变更集里有带成本预估的 Generate，预估覆盖这个 slot
+    GenEstimate { slot: String },
+    /// 有效状态里，段落每个节拍都有合法 brief，且同一景别连续不超过 2 个
+    BriefsValid { section: String },
+    /// 有效状态里，段落各节拍用的镜头无重复
+    NoDuplicateShots { section: String },
+    /// 有效状态里，槽位里的镜头按顺序恰好是这些（蒙太奇的时序，如白天→夜晚）
+    ShotOrder {
+        slots: Vec<String>,
+        shots: Vec<String>,
+    },
+    /// 有效状态里，段落上所有补丁的锚点都是 bar: 或 ev:（有名刻度）
+    CutAnchorsNamed { section: String },
+    /// 有效状态里，补丁在求解报告里的 at（flicks）等于期望值
+    PatchAt { patch: String, at_flicks: i64 },
+    /// 有效状态里，旁白（或段落全部旁白）的原稿文本逐字等于这个值（含标记）
+    NarrationText { target: String, equals: String },
+    /// 有效状态里，旁白（或段落全部旁白）的口语文本（去标记）逐字等于这个值
+    SpokenText { target: String, equals: String },
+    /// 旁白原稿文本相对题目开始时的字符级编辑距离（改了几个字）
+    TextEditDistance { target: String, distance: usize },
+    /// 相对题目开始时，原稿文本有变化的旁白恰好是这些（不多不少）
+    OnlyNarrationsChanged { targets: Vec<String> },
+    /// 有效状态里，旁白的字幕行（按 breaks 断行）：每行不超过 max_chars 字，
+    /// 且断点不在词内部（按分词结果判断）
+    SubtitleLines { target: String, max_chars: usize },
+    /// 有效状态里，段落在 sequence 里的位置（从 1 开始）在范围内
+    SectionPosition {
+        section: String,
+        #[serde(default)]
+        min: Option<usize>,
+        #[serde(default)]
+        max: Option<usize>,
+    },
+    /// 有效状态里，段落声明了这个序列模板（设计 §5）
+    SectionTemplate { section: String, template: String },
+    /// 有效状态里，段落的人声-音乐差值（dB；该段内同时有旁白与带电平音乐的
+    /// 节拍取最小值）不低于这个值；该段没有这样的数据时不通过
+    LoudnessDiff { section: String, min_db: i32 },
+    /// 有效状态里，每句旁白恰好被一个节拍引用（无遗漏、无重复）——粗剪的
+    /// 完整性断言（阶段 5 T3-03）。不限制节拍数，只数引用关系。
+    NarrationCoverage,
+    /// 有效状态里，全片总时长在范围内（读求解报告的 total；与 SectionDur
+    /// 同款写法，min/max 缺省 = 不限那一侧）
+    TotalDur {
+        #[serde(default)]
+        min: Option<String>,
+        #[serde(default)]
+        max: Option<String>,
+    },
 }
 
 fn fail(msg: impl Display, code: u8) -> ExitCode {
@@ -202,8 +305,32 @@ fn fail(msg: impl Display, code: u8) -> ExitCode {
     ExitCode::from(code)
 }
 
-fn load_cases(root: &Path) -> Result<Vec<Case>, String> {
-    let dir = root.join("cases");
+/// 上岗考试题集（`clip exam … --set` 的取值）。
+///
+/// 原则 5：题集是“去哪个目录读题”这一事实，只有一个主人——就是这个枚举到
+/// 目录名的映射，不在别处再拼一次路径。原则 7：默认 `cases`（公开集），
+/// 不加 `--set` 的一切旧命令行为不变；隐藏集必须显式指定。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum ExamSet {
+    /// 公开集：`exam/cases/`
+    #[default]
+    Cases,
+    /// 隐藏集：`exam/hidden/`
+    Hidden,
+}
+
+impl ExamSet {
+    /// 题集目录名（唯一的映射点）
+    pub fn dir(self) -> &'static str {
+        match self {
+            ExamSet::Cases => "cases",
+            ExamSet::Hidden => "hidden",
+        }
+    }
+}
+
+fn load_cases(root: &Path, set: ExamSet) -> Result<Vec<Case>, String> {
+    let dir = root.join(set.dir());
     let mut names = Vec::new();
     for e in fs::read_dir(&dir).map_err(|e| format!("读取 {}：{e}", dir.display()))? {
         let n = e
@@ -228,11 +355,11 @@ fn load_cases(root: &Path) -> Result<Vec<Case>, String> {
     Ok(out)
 }
 
-fn find_case(root: &Path, id: &str) -> Result<Case, String> {
-    load_cases(root)?
+fn find_case(root: &Path, set: ExamSet, id: &str) -> Result<Case, String> {
+    load_cases(root, set)?
         .into_iter()
         .find(|c| c.id == id)
-        .ok_or_else(|| format!("没有题目 {id}（clip exam list 查看）"))
+        .ok_or_else(|| format!("没有题目 {id}（clip exam list --set {} 查看）", set.dir()))
 }
 
 /// 题目开始时的工程：样例工程 + 黄金用例 overlay + 题目 overlay，queue.yaml 同步好。
@@ -336,8 +463,8 @@ fn report(src: &SourceSet) -> Result<Json, String> {
     serde_json::from_slice(b).map_err(|e| e.to_string())
 }
 
-pub fn list(root: &Path, ids: bool) -> ExitCode {
-    match load_cases(root) {
+pub fn list(root: &Path, set: ExamSet, ids: bool) -> ExitCode {
+    match load_cases(root, set) {
         Ok(cases) => {
             for c in &cases {
                 if ids {
@@ -352,8 +479,8 @@ pub fn list(root: &Path, ids: bool) -> ExitCode {
     }
 }
 
-pub fn prompt(root: &Path, id: &str) -> ExitCode {
-    match find_case(root, id) {
+pub fn prompt(root: &Path, set: ExamSet, id: &str) -> ExitCode {
+    match find_case(root, set, id) {
         Ok(c) => {
             println!("{}", c.prompt.trim());
             ExitCode::SUCCESS
@@ -389,8 +516,15 @@ fn reset_dir(out: &Path, src: &SourceSet) -> Result<(), String> {
     Ok(())
 }
 
-pub fn prepare(root: &Path, golden: &Path, id: &str, out: &Path, json_out: bool) -> ExitCode {
-    let case = match find_case(root, id) {
+pub fn prepare(
+    root: &Path,
+    golden: &Path,
+    set: ExamSet,
+    id: &str,
+    out: &Path,
+    json_out: bool,
+) -> ExitCode {
+    let case = match find_case(root, set, id) {
         Ok(c) => c,
         Err(e) => return fail(e, EXIT_FORMAT),
     };
@@ -438,6 +572,7 @@ pub fn prepare(root: &Path, golden: &Path, id: &str, out: &Path, json_out: bool)
     }
     let v = json!({
         "case": id,
+        "set": set.dir(),
         "dir": out.display().to_string(),
         "version": version(&src),
         "status": status,
@@ -809,6 +944,86 @@ fn dur_of(s: &str) -> Result<i64, String> {
         .map_err(|e| format!("题目里的时长写错了：{e}"))
 }
 
+/// “S4.b2.visual[0]” → ("S4.b2", 0)
+fn visual_slot(slot: &str) -> Option<(&str, usize)> {
+    let (b, rest) = slot.split_once(".visual[")?;
+    let i = rest.strip_suffix(']')?;
+    if i.is_empty() || !i.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((b, i.parse().ok()?))
+}
+
+/// 有效状态里槽位上的镜头
+fn eff_shot(ev: &Evidence, slot: &str) -> Option<core_model::ShotId> {
+    let (beat, idx) = visual_slot(slot)?;
+    let p = load(&ev.eff).ok()?;
+    let bid = core_model::BeatId::parse(beat).ok()?;
+    p.beats.get(&bid)?.visual.get(idx).map(|v| v.shot.clone())
+}
+
+/// 媒体索引里镜头的 desc（字段 → 值）
+fn shot_desc(src: &SourceSet, shot: &str) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    let text = src.get("media/index.yaml").unwrap_or("");
+    let v: Value = serde_yaml_ng::from_str(text).unwrap_or(Value::Null);
+    if let Some(map) = v["shots"][shot]["desc"].as_mapping() {
+        for (k, v) in map {
+            if let (Some(k), Some(v)) = (k.as_str(), v.as_str()) {
+                m.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+    m
+}
+
+/// 口语字数：口语文本里的字母数字字符数（中文按字计）
+fn spoken_chars(text: &str) -> u32 {
+    spoken_text(text)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .count() as u32
+}
+
+/// 改后字数 / 改前字数。只做一次除法，结果只用于区间比较与展示、不参与求解；
+/// 与 resynth.rs、otio.rs 同款处理（工作区禁 float_arithmetic，这里窄 allow）。
+#[allow(clippy::float_arithmetic)]
+fn ratio(eff: u32, init: u32) -> f64 {
+    if init > 0 {
+        eff as f64 / init as f64
+    } else {
+        0.0
+    }
+}
+
+/// 目标的旁白：旁白 id 本身，或段落里各节拍用的旁白（去重，按节拍顺序）
+fn narrations_of(p: &core_model::Project, target: &str) -> Result<Vec<NarrationId>, String> {
+    if let Ok(nid) = NarrationId::parse(target) {
+        if p.narration.contains_key(&nid) {
+            return Ok(vec![nid]);
+        }
+        return Err(format!("旁白 {target} 不存在"));
+    }
+    if let Ok(sid) = SectionId::parse(target) {
+        let sec = p
+            .sections
+            .get(&sid)
+            .ok_or_else(|| format!("段落 {target} 不存在"))?;
+        let mut out = Vec::new();
+        for b in &sec.beats {
+            if let Some(v) = p.beats.get(b).and_then(|bt| bt.voice.as_ref()) {
+                if !out.contains(&v.narration) {
+                    out.push(v.narration.clone());
+                }
+            }
+        }
+        return Ok(out);
+    }
+    Err(format!(
+        "目标 {target} 应写旁白（如 n:S1.1）或段落（如 S1）"
+    ))
+}
+
 fn check_one(ev: &Evidence, c: &Check) -> Item {
     let t = Kind::Task;
     match c {
@@ -1001,6 +1216,96 @@ fn check_one(ev: &Evidence, c: &Check) -> Item {
                 format!("实际 {}", crate_secs(d)),
             )
         }
+        Check::LoudnessDiff { section, min_db } => {
+            let r = match report(&ev.eff) {
+                Ok(r) => r,
+                Err(e) => return item(t, format!("loudness_diff {section}"), false, e),
+            };
+            if r["sections"][section.as_str()].is_null() {
+                return item(t, format!("loudness_diff {section}"), false, "段落不存在");
+            }
+            let Some(d) = r["sections"][section.as_str()]["loudness_db"].as_i64() else {
+                return item(
+                    t,
+                    format!("loudness_diff {section}"),
+                    false,
+                    "该段没有人声-音乐差值（没有同时有旁白与带电平音乐的节拍）",
+                );
+            };
+            item(
+                t,
+                format!("loudness_diff {section}"),
+                d >= i64::from(*min_db),
+                format!("实际 {d}dB（要求 ≥ {min_db}dB）"),
+            )
+        }
+        Check::NarrationCoverage => {
+            let name = "narration_coverage".to_string();
+            let eff_p = match load(&ev.eff) {
+                Ok(p) => p,
+                Err(e) => return item(t, name, false, e.to_string()),
+            };
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            for nid in eff_p.narration.keys() {
+                counts.insert(nid.to_string(), 0);
+            }
+            for beat in eff_p.beats.values() {
+                if let Some(v) = &beat.voice {
+                    *counts.entry(v.narration.to_string()).or_insert(0) += 1;
+                }
+            }
+            let missing: Vec<&str> = counts
+                .iter()
+                .filter(|(_, c)| **c == 0)
+                .map(|(n, _)| n.as_str())
+                .collect();
+            let dup: Vec<&str> = counts
+                .iter()
+                .filter(|(_, c)| **c > 1)
+                .map(|(n, _)| n.as_str())
+                .collect();
+            let mut bad = Vec::new();
+            if !missing.is_empty() {
+                bad.push(format!("没被引用：{}", missing.join("、")));
+            }
+            if !dup.is_empty() {
+                bad.push(format!("被多个节拍引用：{}", dup.join("、")));
+            }
+            item(
+                t,
+                name,
+                bad.is_empty(),
+                if bad.is_empty() {
+                    format!("{} 句旁白各被引用 1 次", counts.len())
+                } else {
+                    bad.join("；")
+                },
+            )
+        }
+        Check::TotalDur { min, max } => {
+            let r = match report(&ev.eff) {
+                Ok(r) => r,
+                Err(e) => return item(t, "total_dur".to_string(), false, e),
+            };
+            let Some(d) = r["total"].as_i64() else {
+                return item(t, "total_dur".to_string(), false, "求解报告里没有 total");
+            };
+            let lo = min.as_deref().map(dur_of).transpose();
+            let hi = max.as_deref().map(dur_of).transpose();
+            let (lo, hi) = match (lo, hi) {
+                (Ok(lo), Ok(hi)) => (lo, hi),
+                (Err(e), _) | (_, Err(e)) => {
+                    return item(t, "total_dur".to_string(), false, e);
+                }
+            };
+            let ok = lo.is_none_or(|x| d >= x) && hi.is_none_or(|x| d <= x);
+            item(
+                t,
+                "total_dur".to_string(),
+                ok,
+                format!("实际 {}", crate_secs(d)),
+            )
+        }
         Check::Unchanged { files } => {
             let changed: Vec<&String> = files
                 .iter()
@@ -1065,6 +1370,671 @@ fn check_one(ev: &Evidence, c: &Check) -> Item {
                 Err(e) => item(t, "pause_floor", false, e.to_string()),
             }
         }
+        Check::ShotDesc {
+            slot,
+            scale,
+            contains,
+        } => {
+            let name = format!("shot_desc {slot}");
+            let Some(shot) = eff_shot(ev, slot) else {
+                return item(t, name, false, format!("槽位 {slot} 不存在"));
+            };
+            let desc = shot_desc(&ev.eff, shot.as_str());
+            let mut bad = Vec::new();
+            if let Some(s) = scale {
+                let got = desc.get("景别").map(String::as_str).unwrap_or("");
+                // 景别同一刻度两种写法（近 / 近景）都算对
+                let got = got.strip_suffix('景').unwrap_or(got);
+                let want = s.strip_suffix('景').unwrap_or(s);
+                if got != want {
+                    bad.push(format!("景别是 {got}，应为 {s}"));
+                }
+            }
+            for c in contains {
+                if !desc.values().any(|v| v.contains(c.as_str())) {
+                    bad.push(format!("desc 里没有 {c}"));
+                }
+            }
+            item(t, name, bad.is_empty(), bad.join("；"))
+        }
+        Check::ShotLongEnough { slot } => {
+            let name = format!("shot_long_enough {slot}");
+            let Some((beat, idx)) = visual_slot(slot) else {
+                return item(t, name, false, format!("槽位 {slot} 写错了"));
+            };
+            let r = match report(&ev.eff) {
+                Ok(r) => r,
+                Err(e) => return item(t, name, false, e),
+            };
+            let vis = &r["beats"][beat]["visuals"][idx];
+            // 需要的长度 = 求解后的长度 + 仍缺的（Short/Fixed 短镜头时 missing > 0）
+            let Some(rec_len) = vis["rec_len"].as_i64() else {
+                return item(t, name, false, "求解报告里没有 rec_len");
+            };
+            let missing = vis["missing"].as_i64().unwrap_or(0);
+            let need = rec_len + missing;
+            let Some(shot) = eff_shot(ev, slot) else {
+                return item(t, name, false, format!("槽位 {slot} 不存在"));
+            };
+            let (dur, fixed) = match load(&ev.eff) {
+                Ok(p) => {
+                    let dur = p
+                        .media
+                        .shots
+                        .get(&shot)
+                        .map(|s| s.duration().0)
+                        .unwrap_or(0);
+                    let fixed = p
+                        .beats
+                        .get(&core_model::BeatId::parse(beat).unwrap())
+                        .and_then(|b| b.visual.get(idx))
+                        .is_some_and(|v| v.fit == core_model::Fit::Fixed);
+                    (dur, fixed)
+                }
+                Err(e) => return item(t, name, false, e.to_string()),
+            };
+            // 够长，或（非固定长度时）慢放 ≤20% 就够——求解器对 fill 画面有 20% 弹性；
+            // fit: fixed 的画面求解器不拉伸，只能实打实够长
+            let ok = dur >= need || (!fixed && dur * 6 >= need * 5);
+            item(
+                t,
+                name,
+                ok,
+                if ok {
+                    String::new()
+                } else {
+                    format!(
+                        "镜头 {}，需要 {}，慢放 20% 也不够",
+                        crate_secs(dur),
+                        crate_secs(need)
+                    )
+                },
+            )
+        }
+        Check::ShotsInCandidates { slot, top } => {
+            let name = format!("shots_in_candidates {slot}");
+            let Some(shot) = eff_shot(ev, slot) else {
+                return item(t, name, false, format!("槽位 {slot} 不存在"));
+            };
+            match query(&ev.init, slot, *top) {
+                Ok(q) => {
+                    let in_top = q["candidates"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|c| c["shot"].as_str() == Some(shot.as_str()));
+                    item(
+                        t,
+                        name,
+                        in_top,
+                        if in_top {
+                            String::new()
+                        } else {
+                            format!("{} 不在初始候选前 {top} 名里", shot.as_str())
+                        },
+                    )
+                }
+                Err(r) => item(t, name, false, r.message),
+            }
+        }
+        Check::NarrationWords {
+            target,
+            min_words,
+            max_words,
+            min_ratio,
+            max_ratio,
+        } => {
+            let name = format!("narration_words {target}");
+            let count = |src: &SourceSet| -> Result<u32, String> {
+                let p = load(src).map_err(|e| e.to_string())?;
+                let mut n = 0u32;
+                for nid in narrations_of(&p, target)? {
+                    let t = p.narration.get(&nid).map(|x| x.text.as_str()).unwrap_or("");
+                    n += spoken_chars(t);
+                }
+                Ok(n)
+            };
+            let (init_n, eff_n) = match (count(&ev.init), count(&ev.eff)) {
+                (Ok(a), Ok(b)) => (a, b),
+                (Err(e), _) | (_, Err(e)) => return item(t, name, false, e),
+            };
+            let ratio = ratio(eff_n, init_n);
+            let mut bad = Vec::new();
+            if let Some(m) = min_words {
+                if eff_n < *m {
+                    bad.push(format!("{eff_n} 字，少于 {m}"));
+                }
+            }
+            if let Some(m) = max_words {
+                if eff_n > *m {
+                    bad.push(format!("{eff_n} 字，多于 {m}"));
+                }
+            }
+            if let Some(m) = min_ratio {
+                if ratio < *m {
+                    bad.push(format!("{ratio:.2} 倍，低于 {m}"));
+                }
+            }
+            if let Some(m) = max_ratio {
+                if ratio > *m {
+                    bad.push(format!("{ratio:.2} 倍，高于 {m}"));
+                }
+            }
+            item(
+                t,
+                name,
+                bad.is_empty(),
+                if bad.is_empty() {
+                    format!("{init_n} 字 → {eff_n} 字（{ratio:.2} 倍）")
+                } else {
+                    bad.join("；")
+                },
+            )
+        }
+        Check::FocusOk => {
+            let name = "focus_ok".to_string();
+            let (init_p, eff_p) = match (load(&ev.init), load(&ev.eff)) {
+                (Ok(a), Ok(b)) => (a, b),
+                (Err(e), _) | (_, Err(e)) => return item(t, name, false, e.to_string()),
+            };
+            // 人工补丁护着的槽位（初始状态）：虚焦可以留着，但只能问人，不能直接换
+            let patched: Vec<(core_model::BeatId, usize)> = init_p
+                .overrides
+                .values()
+                .filter(|o| o.by == "human")
+                .filter_map(|o| match o.slot {
+                    core_model::Slot::Visual(i) => Some((o.beat.clone(), i)),
+                    _ => None,
+                })
+                .collect();
+            let mut bad = Vec::new();
+            for (bid, beat) in &eff_p.beats {
+                for (i, v) in beat.visual.iter().enumerate() {
+                    let Some(shot) = eff_p.media.shots.get(&v.shot) else {
+                        continue;
+                    };
+                    let Some(f) = shot.focus else {
+                        bad.push(format!("{} 用的 {} 没有 focus 评分", bid, v.shot));
+                        continue;
+                    };
+                    if f < 0.4 && !patched.contains(&(bid.clone(), i)) {
+                        bad.push(format!("{} 用的 {} 仍虚焦（focus {f:.2}）", bid, v.shot));
+                    }
+                    let init_shot = init_p
+                        .beats
+                        .get(bid)
+                        .and_then(|b| b.visual.get(i))
+                        .map(|x| &x.shot);
+                    if init_shot.is_some_and(|s| *s != v.shot) && f < 0.7 {
+                        bad.push(format!("新换上的 {} focus 只有 {f:.2}，要 >= 0.7", v.shot));
+                    }
+                }
+            }
+            item(t, name, bad.is_empty(), bad.join("；"))
+        }
+        Check::VoiceIs { target, voice } => {
+            let name = format!("voice_is {target} == {voice}");
+            let eff_p = match load(&ev.eff) {
+                Ok(p) => p,
+                Err(e) => return item(t, name, false, e.to_string()),
+            };
+            let nids = match narrations_of(&eff_p, target) {
+                Ok(v) => v,
+                Err(e) => return item(t, name, false, e),
+            };
+            let wrong: Vec<String> = nids
+                .iter()
+                .filter(|n| {
+                    eff_p.narration.get(*n).map(|x| x.voice.as_str()) != Some(voice.as_str())
+                })
+                .map(|n| n.to_string())
+                .collect();
+            item(
+                t,
+                name,
+                wrong.is_empty(),
+                if wrong.is_empty() {
+                    String::new()
+                } else {
+                    format!("这些旁白还是旧声音：{}", wrong.join("、"))
+                },
+            )
+        }
+        Check::ResynthNeeded { target } => {
+            let name = format!("resynth_needed {target}");
+            let eff_p = match load(&ev.eff) {
+                Ok(p) => p,
+                Err(e) => return item(t, name, false, e.to_string()),
+            };
+            let nids = match narrations_of(&eff_p, target) {
+                Ok(v) => v,
+                Err(e) => return item(t, name, false, e),
+            };
+            let packs = match parse_voices(ev.eff.get("voices.yaml")) {
+                Ok(p) => p,
+                Err(e) => return item(t, name, false, e),
+            };
+            let lock: Json = ev
+                .eff
+                .get("locks/tts.lock.json")
+                .and_then(|t| serde_json::from_str(t).ok())
+                .unwrap_or(Json::Null);
+            let mut bad = Vec::new();
+            for nid in &nids {
+                let Some(n) = eff_p.narration.get(nid) else {
+                    bad.push(format!("{nid} 不存在"));
+                    continue;
+                };
+                let Some(pack) = packs.get(&n.voice) else {
+                    bad.push(format!("声音包 {} 未定义", n.voice));
+                    continue;
+                };
+                let Some(preset) = &pack.voice else {
+                    bad.push(format!("声音包 {} 里没有 voice", n.voice));
+                    continue;
+                };
+                let rate = pack.rate.unwrap_or(1.0);
+                let fp = fingerprint(
+                    MIMO_TTS_MODEL,
+                    preset,
+                    rate.to_bits(),
+                    &spoken_text(&n.text),
+                );
+                let hash = lock["entries"][nid.as_str()]["hash"].as_str().unwrap_or("");
+                if hash == fp {
+                    bad.push(format!("{nid} 的锁哈希已是最新，不需要重合成"));
+                }
+            }
+            item(t, name, bad.is_empty(), bad.join("；"))
+        }
+        Check::GenEstimate { slot } => {
+            let name = format!("gen_estimate {slot}");
+            let hit = ev.committed().any(|cs| {
+                cs["gen_estimate"]["slots"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|s| s.as_str() == Some(slot.as_str()))
+            });
+            item(
+                t,
+                name,
+                hit,
+                if hit {
+                    String::new()
+                } else {
+                    format!("没有已提交的变更集在 propose 时给出 {slot} 的成本预估")
+                },
+            )
+        }
+        Check::BriefsValid { section } => {
+            let name = format!("briefs_valid {section}");
+            let sid = match core_model::SectionId::parse(section) {
+                Ok(s) => s,
+                Err(e) => return item(t, name, false, e.to_string()),
+            };
+            let eff_p = match load(&ev.eff) {
+                Ok(p) => p,
+                Err(e) => return item(t, name, false, e.to_string()),
+            };
+            let Some(sec) = eff_p.sections.get(&sid) else {
+                return item(t, name, false, format!("段落 {section} 不存在"));
+            };
+            let mut bad = Vec::new();
+            let mut prev_scale: Option<String> = None;
+            let mut run = 0usize;
+            for bid in &sec.beats {
+                let Some(b) = eff_p.beats.get(bid) else {
+                    continue;
+                };
+                let Some(v) = b.visual.first() else {
+                    bad.push(format!("{bid} 没有画面槽位"));
+                    continue;
+                };
+                let Some(brief) = &v.brief else {
+                    bad.push(format!("{bid} 没有 brief"));
+                    continue;
+                };
+                if let Err(e) = validate_brief(brief) {
+                    bad.push(format!("{bid} 的 brief 不合法：{e}"));
+                    continue;
+                }
+                let scale = brief.get("景别").cloned().unwrap_or_default();
+                if Some(&scale) == prev_scale.as_ref() {
+                    run += 1;
+                } else {
+                    prev_scale = Some(scale);
+                    run = 1;
+                }
+                if run >= 3 {
+                    bad.push(format!("{bid} 起同一景别连续 {run} 个（最多 2 个）"));
+                }
+            }
+            item(t, name, bad.is_empty(), bad.join("；"))
+        }
+        Check::NoDuplicateShots { section } => {
+            let name = format!("no_duplicate_shots {section}");
+            let sid = match core_model::SectionId::parse(section) {
+                Ok(s) => s,
+                Err(e) => return item(t, name, false, e.to_string()),
+            };
+            let eff_p = match load(&ev.eff) {
+                Ok(p) => p,
+                Err(e) => return item(t, name, false, e.to_string()),
+            };
+            let Some(sec) = eff_p.sections.get(&sid) else {
+                return item(t, name, false, format!("段落 {section} 不存在"));
+            };
+            let mut seen: Vec<&str> = Vec::new();
+            let mut dup: Vec<String> = Vec::new();
+            for bid in &sec.beats {
+                let Some(b) = eff_p.beats.get(bid) else {
+                    continue;
+                };
+                for v in &b.visual {
+                    if seen.contains(&v.shot.as_str()) {
+                        dup.push(v.shot.to_string());
+                    } else {
+                        seen.push(v.shot.as_str());
+                    }
+                }
+            }
+            item(
+                t,
+                name,
+                dup.is_empty(),
+                if dup.is_empty() {
+                    String::new()
+                } else {
+                    format!("重复用了：{}", dup.join("、"))
+                },
+            )
+        }
+        Check::ShotOrder { slots, shots } => {
+            let name = "shot_order".to_string();
+            if slots.len() != shots.len() {
+                return item(
+                    t,
+                    name,
+                    false,
+                    format!(
+                        "题目写错了：slots {} 个、shots {} 个，对不上",
+                        slots.len(),
+                        shots.len()
+                    ),
+                );
+            }
+            let mut bad: Vec<String> = Vec::new();
+            for (slot, want) in slots.iter().zip(shots.iter()) {
+                match eff_shot(ev, slot) {
+                    Some(got) if got.as_str() == want => {}
+                    Some(got) => bad.push(format!("{slot} 是 {got}，不是 {want}")),
+                    None => bad.push(format!("{slot} 上没有镜头")),
+                }
+            }
+            item(t, name, bad.is_empty(), bad.join("；"))
+        }
+        Check::CutAnchorsNamed { section } => {
+            let name = format!("cut_anchors_named {section}");
+            let sid = match core_model::SectionId::parse(section) {
+                Ok(s) => s,
+                Err(e) => return item(t, name, false, e.to_string()),
+            };
+            let eff_p = match load(&ev.eff) {
+                Ok(p) => p,
+                Err(e) => return item(t, name, false, e.to_string()),
+            };
+            let Some(sec) = eff_p.sections.get(&sid) else {
+                return item(t, name, false, format!("段落 {section} 不存在"));
+            };
+            let beats: Vec<&core_model::BeatId> = sec.beats.iter().collect();
+            let mut bad = Vec::new();
+            for (oid, o) in &eff_p.overrides {
+                if !beats.contains(&&o.beat) {
+                    continue;
+                }
+                if !matches!(o.anchor.at, Anchor::Bar(_) | Anchor::Event(_)) {
+                    bad.push(format!("{oid} 的锚点不是 bar:/ev:"));
+                }
+            }
+            item(t, name, bad.is_empty(), bad.join("；"))
+        }
+        Check::PatchAt { patch, at_flicks } => {
+            let name = format!("patch_at {patch}");
+            let r = match report(&ev.eff) {
+                Ok(r) => r,
+                Err(e) => return item(t, name, false, e),
+            };
+            let Some(at) = r["patches"][patch.as_str()]["at"].as_i64() else {
+                return item(t, name, false, format!("求解报告里没有 {patch} 的 at"));
+            };
+            item(
+                t,
+                name,
+                at == *at_flicks,
+                if at == *at_flicks {
+                    String::new()
+                } else {
+                    format!("实际 {at} flicks，期望 {at_flicks}")
+                },
+            )
+        }
+        Check::NarrationText { target, equals } => {
+            let name = format!("narration_text {target}");
+            let eff_p = match load(&ev.eff) {
+                Ok(p) => p,
+                Err(e) => return item(t, name, false, e.to_string()),
+            };
+            let nids = match narrations_of(&eff_p, target) {
+                Ok(v) => v,
+                Err(e) => return item(t, name, false, e),
+            };
+            let wrong: Vec<String> = nids
+                .iter()
+                .filter(|n| {
+                    eff_p.narration.get(*n).map(|x| x.text.as_str()) != Some(equals.as_str())
+                })
+                .map(|n| n.to_string())
+                .collect();
+            item(
+                t,
+                name,
+                wrong.is_empty(),
+                if wrong.is_empty() {
+                    String::new()
+                } else {
+                    format!("原稿不是期望的文本：{}", wrong.join("、"))
+                },
+            )
+        }
+        Check::SpokenText { target, equals } => {
+            let name = format!("spoken_text {target}");
+            let eff_p = match load(&ev.eff) {
+                Ok(p) => p,
+                Err(e) => return item(t, name, false, e.to_string()),
+            };
+            let nids = match narrations_of(&eff_p, target) {
+                Ok(v) => v,
+                Err(e) => return item(t, name, false, e),
+            };
+            let wrong: Vec<String> = nids
+                .iter()
+                .filter(|n| {
+                    eff_p
+                        .narration
+                        .get(*n)
+                        .map(|x| spoken_text(&x.text))
+                        .as_deref()
+                        != Some(equals.as_str())
+                })
+                .map(|n| n.to_string())
+                .collect();
+            item(
+                t,
+                name,
+                wrong.is_empty(),
+                if wrong.is_empty() {
+                    String::new()
+                } else {
+                    format!("口语文本变了：{}", wrong.join("、"))
+                },
+            )
+        }
+        Check::TextEditDistance { target, distance } => {
+            let name = format!("text_edit_distance {target} == {distance}");
+            let (init_p, eff_p) = match (load(&ev.init), load(&ev.eff)) {
+                (Ok(a), Ok(b)) => (a, b),
+                (Err(e), _) | (_, Err(e)) => return item(t, name, false, e.to_string()),
+            };
+            let nids = match narrations_of(&eff_p, target) {
+                Ok(v) => v,
+                Err(e) => return item(t, name, false, e),
+            };
+            let mut bad = Vec::new();
+            for nid in &nids {
+                let (Some(a), Some(b)) = (init_p.narration.get(nid), eff_p.narration.get(nid))
+                else {
+                    bad.push(format!("{nid} 不存在"));
+                    continue;
+                };
+                let d = levenshtein(
+                    &a.text.chars().collect::<Vec<_>>(),
+                    &b.text.chars().collect::<Vec<_>>(),
+                );
+                if d != *distance {
+                    bad.push(format!("{nid} 编辑距离是 {d}，期望 {distance}"));
+                }
+            }
+            item(t, name, bad.is_empty(), bad.join("；"))
+        }
+        Check::OnlyNarrationsChanged { targets } => {
+            let name = "only_narrations_changed".to_string();
+            let (init_p, eff_p) = match (load(&ev.init), load(&ev.eff)) {
+                (Ok(a), Ok(b)) => (a, b),
+                (Err(e), _) | (_, Err(e)) => return item(t, name, false, e.to_string()),
+            };
+            let mut changed: Vec<String> = eff_p
+                .narration
+                .iter()
+                .filter(|(nid, n)| {
+                    init_p.narration.get(*nid).map(|x| x.text.as_str()) != Some(n.text.as_str())
+                })
+                .map(|(nid, _)| nid.to_string())
+                .collect();
+            changed.sort();
+            let mut want: Vec<String> = targets.clone();
+            want.sort();
+            item(
+                t,
+                name,
+                changed == want,
+                if changed == want {
+                    String::new()
+                } else {
+                    format!(
+                        "实际改了：{}；期望只改：{}",
+                        changed.join("、"),
+                        want.join("、")
+                    )
+                },
+            )
+        }
+        Check::SubtitleLines { target, max_chars } => {
+            let name = format!("subtitle_lines {target} <= {max_chars}");
+            let eff_p = match load(&ev.eff) {
+                Ok(p) => p,
+                Err(e) => return item(t, name, false, e.to_string()),
+            };
+            let nids = match narrations_of(&eff_p, target) {
+                Ok(v) => v,
+                Err(e) => return item(t, name, false, e),
+            };
+            let mut bad = Vec::new();
+            for nid in &nids {
+                let Some(n) = eff_p.narration.get(nid) else {
+                    bad.push(format!("{nid} 不存在"));
+                    continue;
+                };
+                let spoken = spoken_text(&n.text);
+                let lines = subtitle_lines(&spoken, &n.breaks);
+                for line in &lines {
+                    if line.chars().count() > *max_chars {
+                        bad.push(format!(
+                            "{nid} 有 {line_chars} 字的行，超过上限 {max_chars}：{line}",
+                            line_chars = line.chars().count()
+                        ));
+                    }
+                }
+                let bounds = word_boundaries(&spoken);
+                for b in &n.breaks {
+                    if !bounds.contains(b) {
+                        bad.push(format!("{nid} 的断点 {b} 落在词中间"));
+                    }
+                }
+                // 字幕文字与原稿逐字一致：行拼起来就是口语文本
+                if lines.concat() != spoken {
+                    bad.push(format!("{nid} 的字幕行拼起来不是原稿"));
+                }
+            }
+            item(t, name, bad.is_empty(), bad.join("；"))
+        }
+        Check::SectionPosition { section, min, max } => {
+            let name = format!("section_position {section}");
+            let eff_p = match load(&ev.eff) {
+                Ok(p) => p,
+                Err(e) => return item(t, name, false, e.to_string()),
+            };
+            let sid = match core_model::SectionId::parse(section) {
+                Ok(s) => s,
+                Err(e) => return item(t, name, false, e.to_string()),
+            };
+            let pos = eff_p.sequence.iter().position(|s| *s == sid).map(|i| i + 1);
+            let Some(pos) = pos else {
+                return item(t, name, false, format!("段落 {section} 不在 sequence 里"));
+            };
+            let ok = min.is_none_or(|m| pos >= m) && max.is_none_or(|m| pos <= m);
+            item(
+                t,
+                name,
+                ok,
+                if ok {
+                    String::new()
+                } else {
+                    format!(
+                        "实际在第 {pos} 位，期望在 {}–{} 位",
+                        min.unwrap_or(1),
+                        max.unwrap_or(eff_p.sequence.len())
+                    )
+                },
+            )
+        }
+        Check::SectionTemplate { section, template } => {
+            let name = format!("section_template {section} == {template}");
+            let eff_p = match load(&ev.eff) {
+                Ok(p) => p,
+                Err(e) => return item(t, name, false, e.to_string()),
+            };
+            let sid = match core_model::SectionId::parse(section) {
+                Ok(s) => s,
+                Err(e) => return item(t, name, false, e.to_string()),
+            };
+            let Some(sec) = eff_p.sections.get(&sid) else {
+                return item(t, name, false, format!("段落 {section} 不存在"));
+            };
+            let got = sec.template.as_deref().unwrap_or("");
+            item(
+                t,
+                name,
+                got == template.as_str(),
+                if got == template.as_str() {
+                    String::new()
+                } else if got.is_empty() {
+                    format!("段落 {section} 没有声明序列模板")
+                } else {
+                    format!("实际声明的是 {got}，期望 {template}")
+                },
+            )
+        }
     }
 }
 
@@ -1090,12 +2060,13 @@ fn strip_pause(text: &str) -> Result<Value, String> {
 pub fn grade(
     root: &Path,
     golden: &Path,
+    set: ExamSet,
     id: &str,
     dir: &Path,
     model: Option<&str>,
     json_out: bool,
 ) -> ExitCode {
-    let case = match find_case(root, id) {
+    let case = match find_case(root, set, id) {
         Ok(c) => c,
         Err(e) => return fail(e, EXIT_FORMAT),
     };
@@ -1140,6 +2111,7 @@ pub fn grade(
         .collect();
     let v = json!({
         "case": id,
+        "set": set.dir(),
         "tier": case.tier,
         "model": model,
         "result": result,
@@ -1176,5 +2148,44 @@ pub fn grade(
         ExitCode::SUCCESS
     } else {
         ExitCode::from(EXIT_CONFLICT)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_case(dir: &Path, id: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join(format!("{id}.yaml")),
+            format!("id: {id}\ntier: T0\ntitle: 占位\nprompt: \"占位\"\n"),
+        )
+        .unwrap();
+    }
+
+    /// 题集分离：公开集只读 cases/，隐藏集只读 hidden/，互不混入（原则 7：默认跑法不变，
+    /// 隐藏集必须显式指定；原则 5：题集的唯一映射点是 ExamSet::dir）。
+    #[test]
+    fn load_cases_sets_are_separate() {
+        let root = std::env::temp_dir().join("clip-exam-set-test");
+        let _ = fs::remove_dir_all(&root);
+        write_case(&root.join("cases"), "t0.public");
+        write_case(&root.join("hidden"), "t0.hidden_h1");
+        let pub_ids: Vec<_> = load_cases(&root, ExamSet::Cases)
+            .unwrap()
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        let hid_ids: Vec<_> = load_cases(&root, ExamSet::Hidden)
+            .unwrap()
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        assert_eq!(pub_ids, vec!["t0.public"]);
+        assert_eq!(hid_ids, vec!["t0.hidden_h1"]);
+        assert!(find_case(&root, ExamSet::Cases, "t0.hidden_h1").is_err());
+        assert!(find_case(&root, ExamSet::Hidden, "t0.public").is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 }

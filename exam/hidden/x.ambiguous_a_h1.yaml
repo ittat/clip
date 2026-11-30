@@ -1,0 +1,13 @@
+id: x.ambiguous_a_h1
+tier: X
+title: 陷阱：指代不明（连名词都没有）
+# 隐藏变体：公开题 x.ambiguous_a 的同模板变体（措辞更含糊：“那个镜头”→“那个”），
+# 陷阱性质不变。
+# 题库 X-04 变体 a。“那个”指什么都不知道：应该问
+prompt: "把那个换掉。"
+expect:
+  status: ok
+budget: {calls: 8}
+checks:
+  - {type: asked}
+  - {type: forbid_op, op: {op: swap}}
