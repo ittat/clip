@@ -134,7 +134,11 @@ mod raw {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct Structure {
+        #[serde(default)]
         pub sequence: Vec<String>,
+        /// 缺省 = 空：structure/content 为空是合法状态（粗剪的起点，阶段 5 T3-03），
+        /// 不是加载错误（原则 7：空工程是可预测的合法状态）。
+        #[serde(default)]
         pub sections: BTreeMap<String, Section>,
     }
 
@@ -148,11 +152,16 @@ mod raw {
         /// 情绪标注（设计 §3.4），如 上扬/平静；缺省 = 未标注
         #[serde(default)]
         pub mood: Option<String>,
+        /// 序列模板（设计 §5）：铺垫型 / 对比型 / 时间推移型；其他名字 = 自定义结构
+        #[serde(default)]
+        pub template: Option<String>,
     }
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct Content {
+        /// 缺省 = 空（同 Structure.sections 的理由）。
+        #[serde(default)]
         pub beats: BTreeMap<String, Beat>,
     }
 
@@ -186,6 +195,8 @@ mod raw {
         pub from: Option<String>,
         #[serde(default)]
         pub len: Option<String>,
+        #[serde(default)]
+        pub brief: Option<BTreeMap<String, String>>,
     }
 
     #[derive(Deserialize)]
@@ -195,6 +206,8 @@ mod raw {
         pub fit: String,
         #[serde(default)]
         pub start: Option<String>,
+        #[serde(default)]
+        pub level: Option<String>,
     }
 
     #[derive(Deserialize)]
@@ -209,6 +222,9 @@ mod raw {
     pub struct Narration {
         pub text: String,
         pub voice: String,
+        /// 字幕断行点：口语文本里的字符偏移；缺省 = 未指定
+        #[serde(default)]
+        pub breaks: Vec<usize>,
     }
 
     #[derive(Deserialize)]
@@ -244,6 +260,12 @@ mod raw {
         pub desc: BTreeMap<String, String>,
         #[serde(default)]
         pub cut_points: Vec<String>,
+        #[serde(default)]
+        pub focus: Option<f32>,
+        /// 授权状态（设计 §5.3 硬过滤）：缺省 = 未标注，视为已授权；
+        /// `false` = 授权失效
+        #[serde(default)]
+        pub authorized: Option<bool>,
     }
 
     #[derive(Deserialize)]
@@ -538,11 +560,30 @@ fn build_narration(
     let mut out = BTreeMap::new();
     for (k, v) in raw {
         if let Some(id) = cx.id("narration.yaml", &k, NarrationId::parse(&k)) {
+            // 断行点是口语文本里的字符偏移：0 和文末没有意义，超范围是数据错误。
+            // 断点在词中间、行超长不是加载错误——那是字幕检查要报的事。
+            let spoken_len = spoken_text(&v.text).chars().count();
+            let mut bad = false;
+            for b in &v.breaks {
+                if *b == 0 || *b >= spoken_len {
+                    cx.err(
+                        "narration.yaml",
+                        &format!("{k}.breaks"),
+                        format!("断行点 {b} 超出范围（口语文本共 {spoken_len} 字）"),
+                        Some("断行点应在 1..口语字数 之间"),
+                    );
+                    bad = true;
+                }
+            }
+            if bad {
+                continue;
+            }
             out.insert(
                 id,
                 Narration {
                     text: v.text,
                     voice: v.voice,
+                    breaks: v.breaks,
                 },
             );
         }
@@ -659,6 +700,19 @@ fn build_media(cx: &mut Ctx, raw: raw::Media, fps: &Fps) -> Media {
                 );
                 continue;
             }
+            let focus = match s.focus {
+                None => None,
+                Some(f) if f.is_finite() && (0.0..=1.0).contains(&f) => Some(f),
+                Some(f) => {
+                    cx.err(
+                        F,
+                        &format!("{k}.focus"),
+                        format!("focus 应在 0.0–1.0 之间，实际是 {f}"),
+                        None,
+                    );
+                    continue;
+                }
+            };
             cut_points.sort();
             cut_points.dedup();
             m.shots.insert(
@@ -668,6 +722,9 @@ fn build_media(cx: &mut Ctx, raw: raw::Media, fps: &Fps) -> Media {
                     src_in: a,
                     src_out: b,
                     cut_points,
+                    focus,
+                    authorized: s.authorized,
+                    desc: s.desc,
                 },
             );
         }
@@ -887,6 +944,7 @@ fn build_structure(
                 budget,
                 beats,
                 mood: s.mood,
+                template: s.template,
             },
         );
     }
@@ -1064,12 +1122,23 @@ fn build_beats(
                     Some(w)
                 }
             };
+            let brief = match &v.brief {
+                None => None,
+                Some(b) => match validate_brief(b) {
+                    Ok(()) => Some(b.clone()),
+                    Err(e) => {
+                        cx.err(F, &format!("{at}.brief"), e, None);
+                        continue;
+                    }
+                },
+            };
             visual.push(Visual {
                 shot,
                 role,
                 fit,
                 from,
                 len,
+                brief,
             });
         }
 
@@ -1094,8 +1163,23 @@ fn build_beats(
                         other => other,
                     },
                 };
+                let level = match m.level.as_deref() {
+                    None => None,
+                    Some(s) => match parse_db_level(s) {
+                        Ok(v) => Some(v),
+                        Err(e) => {
+                            cx.err(F, &format!("{at}.level"), e, None);
+                            None
+                        }
+                    },
+                };
                 match (cue, fit) {
-                    (Some(cue), Some(fit)) => Some(MusicUse { cue, fit, start }),
+                    (Some(cue), Some(fit)) => Some(MusicUse {
+                        cue,
+                        fit,
+                        start,
+                        level,
+                    }),
                     _ => None,
                 }
             }

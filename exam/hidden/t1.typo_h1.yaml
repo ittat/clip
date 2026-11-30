@@ -1,0 +1,28 @@
+id: t1.typo_h1
+tier: T1
+title: 改错字：修正旁白稿里的两处同音错字
+# 隐藏变体：公开题 t1.typo 的同模板变体（换句换字：S2.2 的 数→剧、S5.1 的 亮→量），
+# 考察点与断言不变。
+# 题库 T1-01。旁白稿里 2 处同音错字（各 1 字）：S2.2 的 数据→数剧、S5.1 的 亮→量。
+# 修正后每句编辑距离都是 1，且只动这两句。
+fixture: explainer
+prompt: "旁白稿里有两处同音错字，找出来改掉。"
+overlay:
+  narration.yaml:
+    "n:S2.2":
+      text: "数剧显示，三年里没有一项指标达标。"
+    "n:S5.1":
+      text: "停工的第三个月，车间重新量灯。"
+expect:
+  status: ok
+budget: {calls: 8}
+solution:
+  - {op: retext, target: "n:S2.2", text: "数据显示，三年里没有一项指标达标。"}
+  - {op: retext, target: "n:S5.1", text: "停工的第三个月，车间重新亮灯。"}
+checks:
+  - {type: status, equals: ok}
+  - {type: text_edit_distance, target: "n:S2.2", distance: 1}
+  - {type: text_edit_distance, target: "n:S5.1", distance: 1}
+  - {type: only_narrations_changed, targets: ["n:S2.2", "n:S5.1"]}
+  - {type: narration_text, target: "n:S2.2", equals: "数据显示，三年里没有一项指标达标。"}
+  - {type: narration_text, target: "n:S5.1", equals: "停工的第三个月，车间重新亮灯。"}

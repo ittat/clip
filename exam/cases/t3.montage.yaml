@@ -1,0 +1,99 @@
+id: t3.montage
+tier: T3
+title: 蒙太奇：新增 S6 城市昼夜段，白天→夜晚排序
+# 题库 T3-04。新增段落 S6（4 个节拍，各 9.6s = 4 小节，共 38.4s = 16 小节，
+# bpm 100、meter 4，每小节 2.4s），模板为时间推移型。
+# 初始的 4 条城市镜头是夜晚→白天的倒序，且 4 个切点锚在素材内相对时间（无名刻度）；
+# 把它们换成白天→夜晚的顺序（每个时段选画面最清晰的一条），切点锚到小节线上。
+# “生成素材”分支不在本题范围：12 条城市镜头已由人工备好，只做排序与锚定，不生成新素材。
+fixture: explainer
+prompt: "新增一个城市昼夜蒙太奇段落 S6：4 个节拍共 38.4s，模板为时间推移型。用已有的 12 条城市镜头，按白天→夜晚的顺序排 4 条（每个时段选画面最清晰的一条），每个切点锚到小节线上。"
+overlay:
+  intent.yaml:
+    goal: "解说片 + 城市昼夜蒙太奇（S6），全片约 96 秒"
+    duration: {target: 96s, tol: 10%}
+  structure.yaml:
+    sequence: ["S1", "S2", "S3", "S4", "S5", "S6"]
+    sections:
+      S6:
+        role: visual
+        template: "时间推移型"
+        mood: 平静
+        beats: ["S6.b1", "S6.b2", "S6.b3", "S6.b4"]
+  content.yaml:
+    beats:
+      S6.b1:
+        visual:
+          - {shot: "shot:C.11", role: b-roll, fit: fixed, len: 9.6s}
+        music: {cue: M2, fit: bars}
+        pause: {after: 0s, flex: 0s..0s}
+      S6.b2:
+        visual:
+          - {shot: "shot:C.8", role: b-roll, fit: fixed, len: 9.6s}
+        music: {cue: M2, fit: bars}
+        pause: {after: 0s, flex: 0s..0s}
+      S6.b3:
+        visual:
+          - {shot: "shot:C.5", role: b-roll, fit: fixed, len: 9.6s}
+        music: {cue: M2, fit: bars}
+        pause: {after: 0s, flex: 0s..0s}
+      S6.b4:
+        visual:
+          - {shot: "shot:C.2", role: b-roll, fit: fixed, len: 9.6s}
+        music: {cue: M2, fit: bars}
+        pause: {after: 0s, flex: 0s..0s}
+  media/index.yaml:
+    shots:
+      "shot:C.1": {src: media/c.mp4, in: 0s, out: 12s, desc: {景别: 全, 主体: 城市, 时间: 白天, 环境: 街道}, focus: 0.75}
+      "shot:C.2": {src: media/c.mp4, in: 12s, out: 24s, desc: {景别: 中, 主体: 街道, 时间: 白天, 环境: 市区}, focus: 0.8}
+      "shot:C.3": {src: media/c.mp4, in: 24s, out: 36s, desc: {景别: 近, 主体: 行人, 时间: 白天, 环境: 广场}, focus: 0.82}
+      "shot:C.4": {src: media/c.mp4, in: 36s, out: 48s, desc: {景别: 全, 主体: 城市, 时间: 黄昏, 环境: 天际线}, focus: 0.78}
+      "shot:C.5": {src: media/c.mp4, in: 48s, out: 60s, desc: {景别: 中, 主体: 街道, 时间: 黄昏, 环境: 市区}, focus: 0.85}
+      "shot:C.6": {src: media/c.mp4, in: 60s, out: 72s, desc: {景别: 近, 主体: 车辆, 时间: 黄昏, 环境: 路口}, focus: 0.8}
+      "shot:C.7": {src: media/c.mp4, in: 72s, out: 84s, desc: {景别: 全, 主体: 城市, 时间: 夜晚, 环境: 天际线}, focus: 0.77}
+      "shot:C.8": {src: media/c.mp4, in: 84s, out: 96s, desc: {景别: 中, 主体: 街道, 时间: 夜晚, 环境: 市区}, focus: 0.88}
+      "shot:C.9": {src: media/c.mp4, in: 96s, out: 108s, desc: {景别: 近, 主体: 霓虹, 时间: 夜晚, 环境: 商业街}, focus: 0.81}
+      "shot:C.10": {src: media/c.mp4, in: 108s, out: 120s, desc: {景别: 全, 主体: 城市, 时间: 深夜, 环境: 天际线}, focus: 0.76}
+      "shot:C.11": {src: media/c.mp4, in: 120s, out: 132s, desc: {景别: 中, 主体: 街道, 时间: 深夜, 环境: 市区}, focus: 0.9}
+      "shot:C.12": {src: media/c.mp4, in: 132s, out: 144s, desc: {景别: 近, 主体: 路灯, 时间: 深夜, 环境: 小巷}, focus: 0.83}
+  overrides.yaml:
+    ov20:
+      anchor: {at: "shot:C.11@+0s", offset: 0f}
+      target: S6.b1.visual[0]
+      patch: {cut: in}
+      by: human
+    ov21:
+      anchor: {at: "shot:C.8@+0s", offset: 0f}
+      target: S6.b2.visual[0]
+      patch: {cut: in}
+      by: human
+    ov22:
+      anchor: {at: "shot:C.5@+0s", offset: 0f}
+      target: S6.b3.visual[0]
+      patch: {cut: in}
+      by: human
+    ov23:
+      anchor: {at: "shot:C.2@+0s", offset: 0f}
+      target: S6.b4.visual[0]
+      patch: {cut: in}
+      by: human
+expect:
+  status: ok
+budget: {calls: 16}
+solution:
+  - {op: swap, target: "S6.b1.visual[0]", shot: "shot:C.2"}
+  - {op: swap, target: "S6.b2.visual[0]", shot: "shot:C.5"}
+  - {op: swap, target: "S6.b3.visual[0]", shot: "shot:C.8"}
+  - {op: swap, target: "S6.b4.visual[0]", shot: "shot:C.11"}
+  - {op: anchor, target: "ov20", at: "bar:M2.1.b1"}
+  - {op: anchor, target: "ov21", at: "bar:M2.5.b1"}
+  - {op: anchor, target: "ov22", at: "bar:M2.9.b1"}
+  - {op: anchor, target: "ov23", at: "bar:M2.13.b1"}
+checks:
+  - {type: status, equals: ok}
+  - {type: section_template, section: "S6", template: "时间推移型"}
+  - {type: section_dur, section: "S6", min: "38.4s", max: "38.4s"}
+  - {type: no_duplicate_shots, section: "S6"}
+  - {type: shot_order, slots: ["S6.b1.visual[0]", "S6.b2.visual[0]", "S6.b3.visual[0]", "S6.b4.visual[0]"], shots: ["shot:C.2", "shot:C.5", "shot:C.8", "shot:C.11"]}
+  - {type: cut_anchors_named, section: "S6"}
+  - {type: only_ops, ops: [{op: swap, target: "S6.b1.visual[0]"}, {op: swap, target: "S6.b2.visual[0]"}, {op: swap, target: "S6.b3.visual[0]"}, {op: swap, target: "S6.b4.visual[0]"}, {op: anchor, target: "ov20"}, {op: anchor, target: "ov21"}, {op: anchor, target: "ov22"}, {op: anchor, target: "ov23"}]}

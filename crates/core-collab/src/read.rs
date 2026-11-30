@@ -293,8 +293,22 @@ fn render(p: &Project, r: &Value, only: Option<&SectionId>, beats: bool, head: S
             if only.is_some() {
                 for (i, v) in b.visual.iter().enumerate() {
                     let rv = &rb["visuals"][i];
+                    // 画面简述是 L2 的意义层（原则 2）：写在细节行里，AI 不用再翻文件
+                    let brief = v.brief.as_ref().map(|b| {
+                        let mut parts: Vec<String> = ["景别", "主体", "动作", "环境"]
+                            .iter()
+                            .filter_map(|k| b.get(*k).map(|x| format!("{k}:{x}")))
+                            .collect();
+                        for (k, x) in b {
+                            if !["景别", "主体", "动作", "环境"].contains(&k.as_str()) {
+                                parts.push(format!("{k}:{x}"));
+                            }
+                        }
+                        parts.join(" ")
+                    });
+                    let brief = brief.map_or(String::new(), |s| format!("  简述{s}"));
                     out.push_str(&format!(
-                        "    visual[{i}] {} {}  {}  {}\n",
+                        "    visual[{i}] {} {}  {}  {}{brief}\n",
                         v.shot,
                         role_text(v.role),
                         rv["fill"].as_str().unwrap_or("?"),
@@ -378,7 +392,11 @@ const VERBS: &str = r#"
   anchor   {"op":"anchor","target":"ov2","at":"ev:B.2.1","offset":"+2f"}
   add_rule {"op":"add_rule","id":"r:2","scope":{"section":"S2"},"do":{"cut_on":"beat.strong"}}
   answer   {"op":"answer","target":"q:intent_over","option":"A"}
-  retext   {\"op\":\"retext\",\"target\":\"n:S2.2\",\"text\":\"新句子\"}  改旁白文本（must 词必须保留；时长按旧语速估算，标为估算值）\n  暂不支持：brief、generate
+  retext   {\"op\":\"retext\",\"target\":\"n:S2.2\",\"text\":\"新句子\"}  改旁白文本（must 词必须保留；时长按旧语速估算，标为估算值）
+  brief    {"op":"brief","target":"S4.b2","brief":{"景别":"近","主体":"手","动作":"拧紧螺丝","环境":"车间"}}  写画面简述（景别须是 远/全/中/近/特写；target 是节拍或 S4.b2.visual[0]；镜头另用 swap 从 query 的候选里选）
+  generate {"op":"generate","kind":"tts","spec":{"voice":"narrator_b"},"slot":"S1"}  改声音（只接 TTS：改 narration.yaml 的 voice 引用，锁文件不动，之后跑 clip resynth；生图/生视频/AI 配乐没有管线，会明确拒绝）
+  add_section {"op":"add_section","id":"S6","role":"visual"}  新建段落（after 缺省 = 追加到末尾；after:"S1" = 插在 S1 后面）
+  add_beat {"op":"add_beat","id":"S6.b1","section":"S6","narration":"n:S5.1","shot":"shot:B.6"}  新建节拍（after 缺省 = 追加到该段末尾；narration/shot 可省；role 缺省 a-roll、fit 缺省 fill、停顿缺省 0.4s/0.2s..0.8s；纯画面节拍写 fit:"fixed" + len，如 len:"6s"）
 停顿：编译器只在 flex 区间内自动压缩或拉长停顿。区间太窄导致超时或偏短时，改 <节拍>.pause.flex（下限不低于 0.15s）
 拿不准、或者要人来决定的事：用 queue 工具提问 {"ask":"问题","options":["方案 1","方案 2"],"about":["S2.b1"]}，
 不改工程，留给人回答；不要替人决定
@@ -545,6 +563,10 @@ pub fn media_list(src: &SourceSet, q: &str) -> Result<Value, Reject> {
     let needle = q.trim().to_lowercase();
     let mut shots = Vec::new();
     for (sid, shot) in &p.media.shots {
+        // 硬过滤（设计 §5.3）：授权失效的镜头直接不出现
+        if shot.authorized == Some(false) {
+            continue;
+        }
         let d = shot_desc(&index, sid);
         if !needle.is_empty() {
             let hay = std::iter::once(sid.as_str().to_string())
@@ -561,6 +583,8 @@ pub fn media_list(src: &SourceSet, q: &str) -> Result<Value, Reject> {
             "src": shot.src,
             "dur": shot.duration().0,
             "desc": d,
+            // 画质评分（入库理解的一部分，原则 3）：求解器不用，只做展示、查询与考试断言
+            "focus": shot.focus,
             "used_by": used_by.get(sid).cloned().unwrap_or_default(),
         }));
     }
@@ -605,6 +629,10 @@ pub fn query(src: &SourceSet, slot: &str, n: usize) -> Result<Value, Reject> {
         if *sid == cur.shot {
             continue;
         }
+        // 硬过滤（设计 §5.3）：授权失效的镜头直接不出现
+        if shot.authorized == Some(false) {
+            continue;
+        }
         let dur = shot.duration().0;
         let (rank, fit) = if dur >= need {
             (0u8, "够长".to_string())
@@ -645,6 +673,7 @@ pub fn query(src: &SourceSet, slot: &str, n: usize) -> Result<Value, Reject> {
             "fit": fit,
             "reuse": reuse,
             "similar": similar,
+            "focus": shot.focus,
             "role": role.map(role_text),
             "desc": d,
             "op": {"op": "swap", "target": slot, "shot": sid.as_str()},
@@ -799,6 +828,7 @@ pub fn inspect(src: &SourceSet, target: &str) -> Result<Value, Reject> {
             "out": tk(sh.src_out),
             "dur": tk(sh.duration()),
             "desc": yaml_json(src, "media/index.yaml")["shots"][target]["desc"],
+            "focus": sh.focus,
             "events": events,
             "marks": marks,
             "used_by": used_by,
@@ -839,6 +869,7 @@ pub fn inspect(src: &SourceSet, target: &str) -> Result<Value, Reject> {
             "target": target,
             "shot": v.shot.as_str(),
             "role": role_text(v.role),
+            "brief": v.brief,
             "content": yaml_json(src, "content.yaml")["beats"][beat]["visual"][idx],
             "solve": r["beats"][beat]["visuals"][idx],
             "patches": patches,
@@ -993,6 +1024,7 @@ mod tests {
         assert_eq!(sh["events"][0]["id"], "ev:B.2.1");
         assert_eq!(sh["events"][0]["in_shot"]["s"], "1.48s");
         assert_eq!(sh["used_by"], json!(["S2.b1.visual[1]"]));
+        assert!((sh["focus"].as_f64().unwrap() - 0.8).abs() < 1e-6);
         assert_eq!(inspect(&src, "ov2").unwrap()["source"]["by"], "human");
         assert_eq!(inspect(&src, "r:1").unwrap()["kind"], "rule");
         assert!(
@@ -1040,6 +1072,7 @@ mod tests {
         assert_eq!(c[2]["role"], "a-roll");
         let b3 = c.iter().find(|x| x["shot"] == "shot:B.3").unwrap();
         assert_eq!(b3["fit"], "够长");
+        assert!((b3["focus"].as_f64().unwrap() - 0.92).abs() < 1e-6);
         assert_eq!(b3["reuse"], json!(["S2.b2 已用 shot:B.3"]));
         assert_eq!(b3["op"]["target"], "S2.b1.visual[1]");
         assert_eq!(
@@ -1056,6 +1089,7 @@ mod tests {
         assert_eq!(shots.len(), 4);
         assert_eq!(shots[0]["shot"], "shot:A.1");
         assert_eq!(shots[0]["desc"]["主体"], "主持人");
+        assert!((shots[0]["focus"].as_f64().unwrap() - 0.9).abs() < 1e-6);
         assert_eq!(shots[0]["used_by"], json!(["S1.b1.visual[0]"]));
         // 按 desc 值搜：主持人只在 A.1、A.2
         let host = media_list(&src, "主持人").unwrap();

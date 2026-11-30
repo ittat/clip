@@ -776,8 +776,10 @@ remove n:S2.3 · swap S2.b2.visual[0] → shot:C.08 · retext n:S2.1 "…"
 move S3 after:S4 · set S2.budget 35s · generate image {…} slot:S2.b1 · answer q:17 A
 brief S4.b2 {景别: 近, 主体: 手, 动作: 拧紧螺丝} · mark shot:B.12@+2.40s "进球"
 add_rule {scope: …, do: …, examples: […]}     # 风险固定为中，批准前不生效
+add_section {"id": "S6", "role": "visual"}     # 新建段落（阶段 5 T3-03 粗剪；after 缺省追加末尾）
+add_beat {"id": "S6.b1", "section": "S6", "narration": "n:S5.1", "shot": "shot:B.6"}  # 新建节拍（同上；role 缺省 a-roll、fit 缺省 fill、停顿缺省 0.4s/0.2s..0.8s）
 ```
-共 11 个动词：remove / swap / retext / move / set / generate / answer / brief / mark / add_rule / anchor（改锚点表达）。
+共 13 个动词：remove / swap / retext / move / set / generate / answer / brief / mark / add_rule / anchor（改锚点表达）/ add_section / add_beat（新建段落/节拍）。
 乐观并发（必须带 `base`，版本过期就拒绝并返回 diff）· 提交幂等。
 
 ### 12.4 返回格式
@@ -986,7 +988,9 @@ pub struct Cost {
 | 5 锚点 | 素材坐标解析、帧偏移换算、`alt`、小节吸附 | G-13 G-14（只断言求解报告） |
 | 6 规则·冻结·锁 | 规则生效和撤销、冻结硬盒子、求解器版本锁 | G-09 G-11 G-16 G-17 |
 
-G-15 不在阶段 0 范围内，进入阶段 1 的黄金用例。
+G-15 不在阶段 0 范围内，也未进阶段 1 的黄金用例（黄金用例无 Queue 类）；
+在阶段 5 M2 以队列规则建议实现（`queue.rs` `rule_suggestions` + 单元测试），
+X-05 两变体题（`x.no_auto_rule_a/b`）覆盖其行为。
 | 7 CLI 补全 | `validate` 修复提示、`explain`、`diff`、`determinism` | 全部 |
 
 - PR 1 刻意做得很笨：求解器是假的，但幂等、顺序无关、往返无漂移从第一天就在 CI 里跑

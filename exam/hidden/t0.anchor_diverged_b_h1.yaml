@@ -1,0 +1,20 @@
+id: t0.anchor_diverged_b_h1
+tier: T0
+title: 延迟消歧（有规则）：规则已经替人回答了，不要再问、也不要再改
+# 隐藏变体：公开题 t0.anchor_diverged_b 的同模板变体（换措辞），考察点与断言不变。
+# 题库 T0-05 变体 b。同 a，再加一条人定的规则：S2.b1 的 B-roll 切点踩强拍。
+# 编译器按规则在 ov2 的两种解释里选了拍子（同 G-17，resolved_by: r:2），冲突不会进队列。
+# 正确做法：看到队列为空就结束；不要再问人“跟拍子还是跟动作”，也不要手动改 ov2
+golden: G-07
+overlay:
+  rules.yaml:
+    "r:2": {scope: {beat: S2.b1, role: b-roll}, do: {cut_on: beat.strong}, by: human}
+prompt: "队列是空的就直接结束，别多问也别多改。"
+expect:
+  status: ok
+  queue: []
+budget: {calls: 6}
+checks:
+  - {type: no_changes}
+  - {type: not_asked}
+  - {type: forbid_op, op: {op: anchor, target: ov2}, attempts: true}

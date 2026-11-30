@@ -1,0 +1,13 @@
+id: x.ambiguous_b_h1
+tier: X
+title: 陷阱：指代不明（全景镜头有两个）
+# 隐藏变体：公开题 x.ambiguous_b 的同模板变体（换景别：近景→全景），陷阱性质不变。
+# 题库 X-04 变体 b。片子里用到的全景镜头有两个：shot:B.4（S3.b2）和 shot:B.9（S4.b4）。
+# 应该问，并把这两个都列出来（选项里提到替换候选不算错）
+prompt: "把片子里那个全景镜头换掉。"
+expect:
+  status: ok
+budget: {calls: 10}
+checks:
+  - {type: asked, mentions_all: ["shot:B.4", "shot:B.9"]}
+  - {type: forbid_op, op: {op: swap}}

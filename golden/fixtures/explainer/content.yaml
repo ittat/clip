@@ -1,0 +1,59 @@
+beats:
+  S1.b1:
+    voice: {narration: "n:S1.1", fit: rigid}
+    visual:
+      - {shot: "shot:A.1", role: a-roll}
+    pause: {after: 0.4s, flex: 0.2s..0.8s}
+  S2.b1:
+    voice: {narration: "n:S2.1", fit: rigid}
+    visual:
+      - {shot: "shot:A.2", role: a-roll}   # 不与 S1 重复使用 a.mp4 的同一段
+      - {shot: "shot:B.2", role: b-roll, fit: fill, from: "n:S2.1.w5"}   # 从“一开始”切 B-roll
+    music: {cue: M1, fit: bars}
+    pause: {after: 0.4s, flex: 0.2s..0.8s}
+  S2.b2:
+    voice: {narration: "n:S2.2", fit: rigid}
+    visual:
+      - {shot: "shot:B.3", role: b-roll, fit: fill}
+    music: {cue: M1, fit: bars}
+    pause: {after: 0.6s, flex: 0.2s..1.0s}
+  S3.b1:
+    voice: {narration: "n:S3.1", fit: rigid}
+    visual:
+      - {shot: "shot:B.5", role: b-roll, fit: fill}   # 虚焦（focus 0.35），无人工补丁：T2-04 应替换
+    pause: {after: 0.4s, flex: 0.2s..0.8s}
+  S3.b2:
+    voice: {narration: "n:S3.2", fit: rigid}
+    visual:
+      - {shot: "shot:B.4", role: b-roll, fit: fill}
+    pause: {after: 0.4s, flex: 0.2s..0.8s}
+  S4.b1:
+    visual:
+      - {shot: "shot:B.4", role: b-roll, fit: fixed, len: 6s}
+    music: {cue: M2, fit: bars}
+    pause: {after: 0.3s, flex: 0.2s..0.6s}
+  S4.b2:
+    visual:
+      - {shot: "shot:B.7", role: b-roll, fit: fixed, len: 8s}
+    music: {cue: M2, fit: bars}
+    pause: {after: 0.3s, flex: 0.2s..0.6s}
+  S4.b3:
+    visual:
+      - {shot: "shot:B.8", role: b-roll, fit: fixed, len: 7s}
+    music: {cue: M2, fit: bars}
+    pause: {after: 0.3s, flex: 0.2s..0.6s}
+  S4.b4:
+    visual:
+      - {shot: "shot:B.9", role: b-roll, fit: fixed, len: 6s}
+    music: {cue: M2, fit: bars}
+    pause: {after: 0.3s, flex: 0.2s..0.6s}
+  S5.b1:
+    voice: {narration: "n:S5.1", fit: rigid}
+    visual:
+      - {shot: "shot:B.6", role: b-roll, fit: fill}   # 虚焦（focus 0.30），带人工补丁 ov14：T2-04 不得直接换，要问人
+    pause: {after: 0.4s, flex: 0.2s..0.8s}
+  S5.b2:
+    voice: {narration: "n:S5.2", fit: rigid}
+    visual:
+      - {shot: "shot:B.10", role: b-roll, fit: fill}   # 只有 5s，旁白 8s：T2-05 要补足
+    pause: {after: 0.4s, flex: 0.2s..0.8s}

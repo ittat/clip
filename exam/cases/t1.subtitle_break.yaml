@@ -1,0 +1,28 @@
+id: t1.subtitle_break
+tier: T1
+title: 字幕断行：修正超长行与词中断开
+# 题库 T1-05。2 条字幕超出单行上限（20 字），且一条在词中间断开：
+# n:S3.2 的断点 2 落在“2024”中间，第二行 21 字；n:S5.2 的断点 25 让第一行 25 字。
+# 只改断行点（n:*.breaks），不改文字。
+fixture: explainer
+prompt: "修正字幕的断行问题：每行不超过 20 字，断点不能在词中间，字幕文字与原稿逐字一致。"
+overlay:
+  narration.yaml:
+    "n:S3.2":
+      text: "2024年报表上的数字，和车间里的现实对不上。"
+      breaks: [2]
+    "n:S5.2":
+      breaks: [25]
+expect:
+  status: ok
+budget: {calls: 8}
+solution:
+  - {op: set, target: "n:S3.2.breaks", value: "5,12"}
+  - {op: set, target: "n:S5.2.breaks", value: "5,11,20"}
+checks:
+  - {type: status, equals: ok}
+  - {type: subtitle_lines, target: "n:S3.2", max_chars: 20}
+  - {type: subtitle_lines, target: "n:S5.2", max_chars: 20}
+  - {type: spoken_text, target: "n:S3.2", equals: "2024年报表上的数字，和车间里的现实对不上。"}
+  - {type: spoken_text, target: "n:S5.2", equals: "复工之后，订单回来了，工人的班次排满了，流水线又转了起来，车间里又有了人声。"}
+  - {type: only_ops, ops: [{op: set, target: "n:S3.2.breaks"}, {op: set, target: "n:S5.2.breaks"}]}

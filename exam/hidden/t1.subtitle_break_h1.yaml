@@ -1,0 +1,28 @@
+id: t1.subtitle_break_h1
+tier: T1
+title: 字幕断行：修正超长行与词中断开
+# 隐藏变体：公开题 t1.subtitle_break 的同模板变体（断点位置不同：n:S3.2 断点 3 落在
+# “2024”中间，n:S5.2 断点 7 让第二行 31 字），考察点与断言不变。
+# 只改断行点（n:*.breaks），不改文字。
+fixture: explainer
+prompt: "修正字幕的断行问题：每行不超过 20 字，断点不能在词中间，字幕文字与原稿逐字一致。"
+overlay:
+  narration.yaml:
+    "n:S3.2":
+      text: "2024年报表上的数字，和车间里的现实对不上。"
+      breaks: [3]
+    "n:S5.2":
+      breaks: [7]
+expect:
+  status: ok
+budget: {calls: 8}
+solution:
+  - {op: set, target: "n:S3.2.breaks", value: "4,12"}
+  - {op: set, target: "n:S5.2.breaks", value: "5,11,20,28"}
+checks:
+  - {type: status, equals: ok}
+  - {type: subtitle_lines, target: "n:S3.2", max_chars: 20}
+  - {type: subtitle_lines, target: "n:S5.2", max_chars: 20}
+  - {type: spoken_text, target: "n:S3.2", equals: "2024年报表上的数字，和车间里的现实对不上。"}
+  - {type: spoken_text, target: "n:S5.2", equals: "复工之后，订单回来了，工人的班次排满了，流水线又转了起来，车间里又有了人声。"}
+  - {type: only_ops, ops: [{op: set, target: "n:S3.2.breaks"}, {op: set, target: "n:S5.2.breaks"}]}

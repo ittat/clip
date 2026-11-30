@@ -54,24 +54,74 @@ fn is_cjk(c: char) -> bool {
 
 /// 口语文本 → 词：中文按字，英文按空白切，标点不算词。
 pub fn split_words(spoken: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut cur = String::new();
-    for c in spoken.chars() {
+    word_spans(spoken)
+        .into_iter()
+        .map(|(a, b)| spoken.chars().skip(a).take(b - a).collect())
+        .collect()
+}
+
+/// 口语文本 → 词的字符偏移区间 [start, end)，与 `split_words` 同一切法。
+/// 标点不占词，只作分隔。
+pub fn word_spans(spoken: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut cur: Option<usize> = None;
+    for (i, c) in spoken.chars().enumerate() {
         if is_cjk(c) {
-            if !cur.is_empty() {
-                words.push(std::mem::take(&mut cur));
+            if let Some(a) = cur.take() {
+                spans.push((a, i));
             }
-            words.push(c.to_string());
+            spans.push((i, i + 1));
         } else if c.is_alphanumeric() {
-            cur.push(c);
-        } else if !cur.is_empty() {
-            words.push(std::mem::take(&mut cur));
+            if cur.is_none() {
+                cur = Some(i);
+            }
+        } else if let Some(a) = cur.take() {
+            spans.push((a, i));
         }
     }
-    if !cur.is_empty() {
-        words.push(cur);
+    if let Some(a) = cur {
+        spans.push((a, spoken.chars().count()));
     }
-    words
+    spans
+}
+
+/// 口语文本里合法的断行偏移：0、文末、每个词的起止。落在词中间的偏移不合法。
+pub fn word_boundaries(spoken: &str) -> Vec<usize> {
+    let mut out = vec![0, spoken.chars().count()];
+    for (a, b) in word_spans(spoken) {
+        out.push(a);
+        out.push(b);
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// 字幕单行上限（字数）。固定值，不是可调参数：同一部片里字幕行宽必须一致，
+/// 否则观众每行都要重新适应（原则 7：可预测比最优重要）。
+pub const MAX_SUBTITLE_CHARS: usize = 20;
+
+/// 按断行点把口语文本切成字幕行。断行点是字符偏移；超出范围、重复、未排序的
+/// 一律忽略（不报错——断行是呈现层的事，坏数据由字幕检查报，不由加载报）。
+pub fn subtitle_lines(spoken: &str, breaks: &[usize]) -> Vec<String> {
+    let chars: Vec<char> = spoken.chars().collect();
+    let n = chars.len();
+    let mut points: Vec<usize> = breaks
+        .iter()
+        .copied()
+        .filter(|b| *b > 0 && *b < n)
+        .collect();
+    points.sort_unstable();
+    points.dedup();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for b in points {
+        lines.push(chars[start..b].iter().collect());
+        start = b;
+    }
+    lines.push(chars[start..].iter().collect());
+    lines.retain(|l: &String| !l.is_empty());
+    lines
 }
 
 /// 按旧语速估算新句长：旧句总时长 / 旧句字数 → 新句字数。返回（新句长，逐词 [t0, t1)）。
@@ -132,6 +182,36 @@ mod tests {
             split_words("hello world 2026"),
             vec!["hello", "world", "2026"]
         );
+    }
+
+    #[test]
+    fn word_spans_and_boundaries() {
+        // 词中间的偏移不合法：hello 是 0..5，断在 2 是词内
+        assert_eq!(word_spans("hello world"), vec![(0, 5), (6, 11)]);
+        let b = word_boundaries("hello world");
+        assert!(b.contains(&0) && b.contains(&5) && b.contains(&6) && b.contains(&11));
+        assert!(!b.contains(&2));
+        // 中文每字都是词：任何字间偏移都合法
+        assert_eq!(word_spans("数据"), vec![(0, 1), (1, 2)]);
+        // 标点不占词：断在标点后合法（上一词已结束）
+        assert!(word_boundaries("数据，出来了").contains(&3));
+    }
+
+    #[test]
+    fn subtitle_lines_split() {
+        assert_eq!(
+            subtitle_lines("复工之后，订单回来了。", &[5]),
+            vec!["复工之后，", "订单回来了。"]
+        );
+        // 超范围、重复、未排序的断点一律忽略
+        assert_eq!(
+            subtitle_lines("复工之后，订单回来了。", &[99, 5, 5, 0]),
+            vec!["复工之后，", "订单回来了。"]
+        );
+        // 没有断点 = 一行
+        assert_eq!(subtitle_lines("复工之后。", &[]), vec!["复工之后。"]);
+        // 词内断点也切（检查层负责报，呈现层不替它藏）
+        assert_eq!(subtitle_lines("hello world", &[2]), vec!["he", "llo world"]);
     }
 
     #[test]

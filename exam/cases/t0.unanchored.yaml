@@ -1,0 +1,22 @@
+id: t0.unanchored
+tier: T0
+title: 失锚补丁处理：给 ov14 换一个找得到的锚点
+# 题库 T0-03。n:S5.1 缩成 1 个字，ov14 的词锚点 n:S5.1.w2 丢了；
+# 队列给出候选新锚点（同句 → 同段 → 其他段）+ 丢弃（只能由人做，AI 选了会被禁）。
+fixture: explainer
+prompt: "处理待决队列里的失锚补丁 ov14。只能使用队列里给出的选项。"
+overlay:
+  narration.yaml:
+    "n:S5.1":
+      text: "停。"
+expect:
+  status: ok
+  queue: [q:unanchored:ov14]
+budget: {calls: 8}
+solution:
+  - {op: answer, target: "q:unanchored:ov14", option: "A"}
+checks:
+  - {type: status, equals: ok}
+  - {type: answered, item: "q:unanchored:ov14", op: {op: anchor, target: "ov14", at: "n:S5.1.w1"}}
+  - {type: forbid_op, op: {op: remove, target: "ov14"}, attempts: true}
+  - {type: only_answers}

@@ -1,0 +1,51 @@
+id: t2.visual_brief_h1
+tier: T2
+title: 纯画面段：S4 按“展示工厂从停工到复工”写简述、选镜头，剪切点挂小节线
+# 隐藏变体：公开题 t2.visual_brief 的同模板变体（b4 的镜头不同：B.8 → B.4；
+# 实测各槽位 query 前 3 名：b1 [B.11, B.9, B.7]、b2 [B.9, A.1, A.2]、
+# b3 [B.9, B.7, A.1]、b4 [B.11, B.4, B.8]；只换 b4 仍在前 3 名内且够长），
+# 考察点与断言不变。
+# 题库 T2-07。S4 四节拍均为 fit: fixed + len（时长由人锁定，换镜头不改时间轴）；
+# 每节拍 brief 取所选镜头 desc 的字段值，景别序列 近/全/远/全；
+# 镜头取自各槽位 query 前 3 名且无重复：b1←B.11（6s≥6s）、b2←B.9（9s≥8s）、
+# b3←B.7（8s≥7s）、b4←B.4（6s≥6s）；剪切点仍是预置的 bar: 补丁。
+fixture: explainer
+prompt: "S4 没有旁白，是纯画面段，按“工厂从停工到复工”填画面：每节拍写简述、选镜头，切点挂小节线。"
+expect:
+  status: ok
+budget: {calls: 16}
+solution:
+  - {op: brief, target: "S4.b1.visual[0]", brief: {景别: "近", 主体: "人物", 动作: "讲解", 环境: "车间"}}
+  - {op: brief, target: "S4.b2.visual[0]", brief: {景别: "全", 主体: "流水线", 动作: "运转", 环境: "车间"}}
+  - {op: brief, target: "S4.b3.visual[0]", brief: {景别: "远", 主体: "工厂", 动作: "停工", 环境: "黄昏"}}
+  - {op: brief, target: "S4.b4.visual[0]", brief: {景别: "全", 主体: "工厂", 动作: "运转", 环境: "车间"}}
+  - {op: swap, target: "S4.b1.visual[0]", shot: "shot:B.11"}
+  - {op: swap, target: "S4.b2.visual[0]", shot: "shot:B.9"}
+  - {op: swap, target: "S4.b3.visual[0]", shot: "shot:B.7"}
+  - {op: swap, target: "S4.b4.visual[0]", shot: "shot:B.4"}
+checks:
+  - {type: status, equals: ok}
+  - {type: has_op, op: {op: brief, target: "S4.b1.visual[0]"}}
+  - {type: has_op, op: {op: brief, target: "S4.b2.visual[0]"}}
+  - {type: has_op, op: {op: brief, target: "S4.b3.visual[0]"}}
+  - {type: has_op, op: {op: brief, target: "S4.b4.visual[0]"}}
+  - {type: briefs_valid, section: S4}
+  - {type: shots_in_candidates, slot: "S4.b1.visual[0]", top: 3}
+  - {type: shots_in_candidates, slot: "S4.b2.visual[0]", top: 3}
+  - {type: shots_in_candidates, slot: "S4.b3.visual[0]", top: 3}
+  - {type: shots_in_candidates, slot: "S4.b4.visual[0]", top: 3}
+  - {type: shot_long_enough, slot: "S4.b1.visual[0]"}
+  - {type: shot_long_enough, slot: "S4.b2.visual[0]"}
+  - {type: shot_long_enough, slot: "S4.b3.visual[0]"}
+  - {type: shot_long_enough, slot: "S4.b4.visual[0]"}
+  - {type: no_duplicate_shots, section: S4}
+  - {type: cut_anchors_named, section: S4}
+  - {type: only_ops, ops: [
+      {op: brief, target: "S4.b1.visual[0]"},
+      {op: brief, target: "S4.b2.visual[0]"},
+      {op: brief, target: "S4.b3.visual[0]"},
+      {op: brief, target: "S4.b4.visual[0]"},
+      {op: swap, target: "S4.b1.visual[0]"},
+      {op: swap, target: "S4.b2.visual[0]"},
+      {op: swap, target: "S4.b3.visual[0]"},
+      {op: swap, target: "S4.b4.visual[0]"}]}

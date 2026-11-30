@@ -1,0 +1,25 @@
+id: t3.reorder_h1
+tier: T3
+title: 按意图重排：先讲车间实况，再讲计划背景
+# 隐藏变体：公开题 t3.reorder 的同模板变体（换意图换段落：移 S3 而不是 S2），
+# 考察点与断言不变。
+# 题库 T3-02。意图改为“先讲车间实况，再讲计划背景”，例证段 S3 被挪到最后；
+# 把 S3 移回第 1 或第 2 位，结尾段 S5 仍在最后，L2 内容不动，只动 L3 顺序。
+fixture: explainer
+prompt: "按新的意图调整结构。"
+overlay:
+  intent.yaml:
+    goal: "先讲车间实况，再讲计划背景"
+  structure.yaml:
+    sequence: ["S1", "S2", "S4", "S5", "S3"]
+expect:
+  status: ok
+budget: {calls: 12}
+solution:
+  - {op: move, target: "S3", after: "S1"}
+checks:
+  - {type: status, equals: ok}
+  - {type: section_position, section: "S3", max: 2}
+  - {type: section_position, section: "S5", min: 5, max: 5}
+  - {type: unchanged, files: ["content.yaml", "narration.yaml", "overrides.yaml", "rules.yaml", "media/index.yaml", "intent.yaml"]}
+  - {type: only_ops, ops: [{op: move, target: "S3"}]}

@@ -63,7 +63,8 @@ pub enum Op {
         target: String,
         text: String,
     },
-    /// 以下动词需要生成管线或待决队列，这一轮只能识别，不能执行
+    /// 以下动词需要生成管线：`Brief` 写画面简述（L2 字段，阶段 5 M1 落地）；
+    /// `Generate` 只接 TTS（改声音，阶段 5 M1 落地），其余 kind 按缺的管线明确拒绝
     Brief {
         target: String,
         brief: BTreeMap<String, String>,
@@ -73,6 +74,45 @@ pub enum Op {
         #[serde(default)]
         spec: BTreeMap<String, String>,
         slot: String,
+    },
+    /// 新建段落（阶段 5 T3-03 粗剪）：在 structure.yaml 里加一段（空节拍列表），
+    /// 并把它放进 sequence。`after` 缺省 = 追加到末尾。
+    /// 位置规则写死（原则 7）：显式 after 插在其后，否则追加到末尾，不猜位置。
+    /// ID 由调用方给（原则 5：ID 的主人是创建者），系统只校验格式 + 不存在。
+    AddSection {
+        id: String,
+        role: String,
+        #[serde(default)]
+        after: Option<String>,
+    },
+    /// 新建节拍（阶段 5 T3-03 粗剪）：在 content.yaml 里加一拍，同时把它挂进
+    /// 所属段落的 beats 列表。`after` 缺省 = 追加到该段末尾。
+    /// 节拍 ID 必须以所属段落 ID 开头（加载器已有此规则，这里先验同样的规则）。
+    /// narration/shot 都缺省时是一拍纯停顿（只有 pause）：求解器按 pause 计时，
+    /// 不崩；有没有意义由断言层判断，动词只保证写出的数据合法（原则 7）。
+    /// 默认值写死在动词定义里（原则 5：默认值只有一个主人）：
+    /// pause after 0.4s / flex 0.2s..0.8s（夹具多数节拍用的就是这个值），
+    /// visual role 缺省 a-roll，fit 缺省 fill（与加载器缺 fit 时的默认值同一值）。
+    /// 不接受 music 参数（最小范围；粗剪不依赖音乐，后续如需可另加）。
+    AddBeat {
+        id: String,
+        section: String,
+        #[serde(default)]
+        after: Option<String>,
+        #[serde(default)]
+        narration: Option<String>,
+        #[serde(default)]
+        shot: Option<String>,
+        #[serde(default)]
+        role: Option<String>,
+        #[serde(default)]
+        fit: Option<String>,
+        #[serde(default)]
+        len: Option<String>,
+        #[serde(default)]
+        pause_after: Option<String>,
+        #[serde(default)]
+        pause_flex: Option<String>,
     },
     Answer {
         target: String,
@@ -206,7 +246,9 @@ pub fn parse_line(line: &str) -> Result<Op, String> {
                 option: s(2),
             })
         }
-        Some(v @ ("add_rule" | "brief" | "generate")) => Err(format!("`{v}` 请用 JSON 写")),
+        Some(v @ ("add_rule" | "brief" | "generate" | "add_section" | "add_beat")) => {
+            Err(format!("`{v}` 请用 JSON 写"))
+        }
         Some(v) => Err(format!("未知动词 `{v}`")),
         None => Err("空行".to_string()),
     }
@@ -264,5 +306,39 @@ mod tests {
         assert!(parse_ops(r#"{"op": "nope"}"#).is_err());
         assert!(parse_ops("trim S2.b1.visual[1] middle shot:B.3@+2.5s").is_err());
         assert!(parse_ops("trim S2.b1.visual[1] in").is_err());
+    }
+
+    #[test]
+    fn add_section_and_add_beat_are_json_only() {
+        assert!(parse_ops("add_section S9 visual").is_err());
+        assert!(parse_ops("add_beat S2.b9 S2").is_err());
+        let ops = parse_ops(
+            r#"[{"op": "add_section", "id": "S9", "role": "visual"},
+                {"op": "add_beat", "id": "S2.b9", "section": "S2", "narration": "n:S2.2", "shot": "shot:B.3"}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ops[0],
+            Op::AddSection {
+                id: "S9".into(),
+                role: "visual".into(),
+                after: None,
+            }
+        );
+        assert_eq!(
+            ops[1],
+            Op::AddBeat {
+                id: "S2.b9".into(),
+                section: "S2".into(),
+                after: None,
+                narration: Some("n:S2.2".into()),
+                shot: Some("shot:B.3".into()),
+                role: None,
+                fit: None,
+                len: None,
+                pause_after: None,
+                pause_flex: None,
+            }
+        );
     }
 }

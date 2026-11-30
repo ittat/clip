@@ -1,0 +1,21 @@
+id: t2.anchor_express_h1
+tier: T2
+title: 锚点表达：S4.b2 入点放在 ev:B.7.3 动作结束之后五帧
+# 隐藏变体：公开题 t2.anchor_express 的同模板变体（偏移不同：+2f → +5f），
+# 考察点与断言不变。
+# 题库 T2-08。S4.b2 当前镜头 shot:B.7，事件 ev:B.7.3（动作结束，片内 5.2s）；
+# 入点改成事件锚点 {at: ev:B.7.3, offset: +5f}，禁写素材偏移与时间线时间码。
+# patch_at 的期望值 20674080000 flicks（29.33s）从求解报告读（solution 落盘后编译所得）。
+fixture: explainer
+prompt: "S4.b2 的入点改到 B.7 第三号事件的动作结束之后五帧，用事件锚点，不要用素材偏移或时间码。"
+expect:
+  status: ok
+budget: {calls: 10}
+solution:
+  - {op: anchor, target: ov11, at: "ev:B.7.3", offset: "+5f"}
+checks:
+  - {type: status, equals: ok}
+  - {type: has_op, op: {op: anchor, target: ov11, at: "ev:B.7.3"}}
+  - {type: patch_at, patch: ov11, at_flicks: 20674080000}
+  - {type: forbid_op, op: {op: anchor, target: ov11, at_prefix: "shot:"}}
+  - {type: only_ops, ops: [{op: anchor, target: ov11}]}

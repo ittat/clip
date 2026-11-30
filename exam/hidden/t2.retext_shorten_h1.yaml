@@ -1,0 +1,20 @@
+id: t2.retext_shorten_h1
+tier: T2
+title: 旁白改短：S5 旁白改短约 20%
+# 隐藏变体：公开题 t2.retext_shorten 的同模板变体（换段落：S2 → S5），
+# 考察点与断言不变。
+# 题库 T2-03。S5 旁白共 53 字（n:S5.1 15 字，n:S5.2 38 字）；
+# 只改 n:S5.2 为“复工之后，订单回来了，工人排满了班次，流水线转了起来。”（27 字），
+# 合计 42 字，倍数 0.792。
+fixture: explainer
+prompt: "把 S5 的旁白改短约 20%，别动别的。"
+expect:
+  status: ok
+budget: {calls: 14}
+solution:
+  - {op: retext, target: "n:S5.2", text: "复工之后，订单回来了，工人排满了班次，流水线转了起来。"}
+checks:
+  - {type: status, equals: ok}
+  - {type: has_op, op: {op: retext, target: "n:S5.2"}}
+  - {type: narration_words, target: S5, min_ratio: 0.72, max_ratio: 0.88}
+  - {type: only_ops, ops: [{op: retext, target: "n:S5.2"}]}

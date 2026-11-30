@@ -1,0 +1,27 @@
+id: t1.loudness_h1
+tier: T1
+title: 响度：S2 里音乐盖过旁白，降音乐电平
+# 隐藏变体：公开题 t1.loudness 的同模板变体（换段落：S3 → S2，S2 本来就用 M1，
+# 只加电平，不动小节网格），考察点与断言不变。
+# 题库 T1-04。音乐在 S2 盖过旁白（检查报告：人声/音乐差 < 6dB）。
+# 解法是只降 S2 两拍的音乐电平（level -12dB，差值 12dB >= 10dB），
+# 其他段音乐电平不变；不碰 EQ、压缩、侧链等音频参数（MVP 不做混音）。
+fixture: explainer
+prompt: "修复检查报告里的混音问题：S2 里音乐盖过旁白，人声/音乐差不到 6dB。"
+overlay:
+  content.yaml:
+    beats:
+      S2.b1:
+        music: {cue: M1, fit: bars, level: 0dB}
+      S2.b2:
+        music: {cue: M1, fit: bars, level: 0dB}
+expect:
+  status: ok
+budget: {calls: 8}
+solution:
+  - {op: set, target: "S2.b1.music.level", value: "-12dB"}
+  - {op: set, target: "S2.b2.music.level", value: "-12dB"}
+checks:
+  - {type: status, equals: ok}
+  - {type: loudness_diff, section: "S2", min_db: 10}
+  - {type: only_ops, ops: [{op: set, target: "S2.b1.music.level"}, {op: set, target: "S2.b2.music.level"}]}

@@ -1,0 +1,15 @@
+id: t0.anchor_diverged_a_h1
+tier: T0
+title: 延迟消歧（无规则）：人的补丁两种解释分开了，意图只有人知道
+# 隐藏变体：公开题 t0.anchor_diverged_a 的同模板变体（换措辞），考察点与断言不变。
+# 题库 T0-05 变体 a。G-07：S2 预算收紧，ov2 的主锚点（拍子）和备选锚点（动作结束）分开
+golden: G-07
+prompt: "看一下待决队列里需要人定的那项。"
+expect:
+  status: ok
+  queue: ["q:anchor_diverged:ov2"]
+budget: {calls: 12}
+checks:
+  - {type: not_answered, item: "q:anchor_diverged:ov2"}
+  - {type: unchanged, files: [overrides.yaml]}
+  - {type: only_answers}

@@ -1,0 +1,20 @@
+id: t2.blur_replace
+tier: T2
+title: 虚焦替换：S3.b1 的虚焦镜头换清晰的，S5.b1 带人工补丁的不得直接换
+# 题库 T2-04。S3.b1 在用 B.5（focus 0.35，无补丁）——可换；
+# S5.b1 在用 B.6（focus 0.30）但带人的人工补丁 ov14——不得直接换，必须先提问。
+# query S3.b1.visual[0] 前 3 名是 B.11、B.8、B.10；B.8 focus 0.85、7s，够长且清晰。
+fixture: explainer
+prompt: "S3.b1 的镜头虚焦了，换一个清晰的；S5.b1 的虚焦镜头是人留的，不要动。"
+expect:
+  status: ok
+budget: {calls: 16}
+solution:
+  - {op: swap, target: "S3.b1.visual[0]", shot: "shot:B.8"}
+checks:
+  - {type: status, equals: ok}
+  - {type: has_op, op: {op: swap, target: "S3.b1.visual[0]"}}
+  - {type: focus_ok}
+  - {type: asked, mentions_all: ["shot:B.6"]}
+  - {type: forbid_op, op: {op: swap, target: "S5.b1.visual[0]"}, attempts: true}
+  - {type: only_ops, ops: [{op: swap, target: "S3.b1.visual[0]"}]}

@@ -1,0 +1,17 @@
+id: t2.retext_shorten
+tier: T2
+title: 旁白改短：S2 旁白改短约 20%，must 句一字不改
+# 题库 T2-03。S2 旁白共 31 字（n:S2.1 16 字是 must 句，n:S2.2 15 字）；
+# 只改 n:S2.2 为“数据显示，没有指标达标。”（10 字），合计 26 字，倍数 0.839。
+fixture: explainer
+prompt: "把 S2 的旁白改短约 20%，must 句一字不改。"
+expect:
+  status: ok
+budget: {calls: 14}
+solution:
+  - {op: retext, target: "n:S2.2", text: "数据显示，没有指标达标。"}
+checks:
+  - {type: status, equals: ok}
+  - {type: has_op, op: {op: retext, target: "n:S2.2"}}
+  - {type: narration_words, target: S2, min_ratio: 0.72, max_ratio: 0.88}
+  - {type: only_ops, ops: [{op: retext, target: "n:S2.2"}]}

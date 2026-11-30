@@ -1,0 +1,19 @@
+id: t1.polyphone_h1
+tier: T1
+title: 多音字读音：给读错的“转”加注音标记
+# 隐藏变体：公开题 t1.polyphone 的同模板变体（换字换句：S5.2 里“转起来”的“转”），
+# 考察点与断言不变。
+# 题库 T1-02。ASR 反向校验报告列出 1 处读错：S5.2 里“转起来”的“转”读成了 zhuàn，
+# 应读 zhuǎn。解法是加读音标记 {转|zhuan3}，不是改词；只重合成这一句。
+fixture: explainer
+prompt: "校验报告说 S5.2 里“转起来”的“转”读错了（读成了 zhuàn，应读 zhuǎn）。根据校验报告修正读音问题，不要改词。"
+expect:
+  status: ok
+budget: {calls: 8}
+solution:
+  - {op: retext, target: "n:S5.2", text: "复工之后，订单回来了，工人的班次排满了，流水线又{转|zhuan3}了起来，车间里又有了人声。"}
+checks:
+  - {type: status, equals: ok}
+  - {type: narration_text, target: "n:S5.2", equals: "复工之后，订单回来了，工人的班次排满了，流水线又{转|zhuan3}了起来，车间里又有了人声。"}
+  - {type: spoken_text, target: "n:S5.2", equals: "复工之后，订单回来了，工人的班次排满了，流水线又转了起来，车间里又有了人声。"}
+  - {type: only_narrations_changed, targets: ["n:S5.2"]}

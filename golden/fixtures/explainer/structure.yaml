@@ -1,0 +1,27 @@
+# sequence 是成片顺序（有顺序语义）；sections 是以 ID 为键的映射（无顺序语义）
+# 阶段 5 M1：T2 考试夹具（从 min_explainer 扩展）。S3 例证段（T2-02、T2-04）、
+# S4 纯画面段（T2-07、T2-08：无旁白，brief 全部为空，音乐 M2）、
+# S5 收尾段（T2-04 带人工补丁的虚焦镜头、T2-05 B-roll 补足时长）
+sequence: [S1, S2, S3, S4, S5]
+sections:
+  S1:
+    role: opening              # 预算不写：由求解得出
+    mood: 平静                 # 阶段 3 M3：大纲情绪曲线用
+    beats: [S1.b1]
+  S2:
+    role: argument
+    budget: 8s                 # 声明的预算
+    mood: 上扬                 # 阶段 3 M3：大纲情绪曲线用
+    beats: [S2.b1, S2.b2]
+  S3:
+    role: example
+    mood: 平静
+    beats: [S3.b1, S3.b2]
+  S4:
+    role: visual
+    mood: 紧张
+    beats: [S4.b1, S4.b2, S4.b3, S4.b4]
+  S5:
+    role: closing
+    mood: 上扬
+    beats: [S5.b1, S5.b2]

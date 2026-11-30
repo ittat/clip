@@ -1,0 +1,19 @@
+shots:
+  "shot:A.1": {src: media/a.mp4, in: 0s, out: 20s, desc: {景别: 中, 主体: 主持人, 动作: 讲述, 环境: 演播室}, focus: 0.9}
+  "shot:A.2": {src: media/a.mp4, in: 20s, out: 40s, desc: {景别: 近, 主体: 主持人, 动作: 讲述, 环境: 演播室}, focus: 0.88}
+  "shot:B.2": {src: media/b.mp4, in: 3s, out: 5.5s, desc: {景别: 远, 主体: 工厂, 动作: 静止, 环境: 黄昏}, focus: 0.8}
+  "shot:B.3": {src: media/b.mp4, in: 12s, out: 18s, desc: {景别: 近, 主体: 报表, 动作: 翻页, 环境: 办公室}, focus: 0.92}
+  "shot:B.4": {src: media/b.mp4, in: 20s, out: 26s, desc: {景别: 全, 主体: 工厂, 动作: 运转, 环境: 车间}, focus: 0.85}
+  "shot:B.5": {src: media/b.mp4, in: 26s, out: 30s, desc: {景别: 近, 主体: 工人, 动作: 操作, 环境: 车间}, focus: 0.35}
+  "shot:B.6": {src: media/b.mp4, in: 30s, out: 35s, desc: {景别: 中, 主体: 机器, 动作: 停转, 环境: 车间}, focus: 0.3}
+  "shot:B.7": {src: media/b.mp4, in: 35s, out: 43s, desc: {景别: 远, 主体: 工厂, 动作: 停工, 环境: 黄昏}, focus: 0.9}
+  "shot:B.8": {src: media/b.mp4, in: 43s, out: 50s, desc: {景别: 中, 主体: 工人, 动作: 复工, 环境: 车间}, focus: 0.85}
+  "shot:B.9": {src: media/b.mp4, in: 50s, out: 59s, desc: {景别: 全, 主体: 流水线, 动作: 运转, 环境: 车间}, focus: 0.78}
+  "shot:B.10": {src: media/b.mp4, in: 59s, out: 64s, desc: {景别: 近, 主体: 报表, 动作: 翻页, 环境: 办公室}, focus: 0.95}
+  "shot:B.11": {src: media/b.mp4, in: 64s, out: 70s, desc: {景别: 近, 主体: 人物, 动作: 讲解, 环境: 车间}, focus: 0.88}
+events:
+  "ev:B.2.1": {shot: "shot:B.2", at: 4.48s, kind: action_end}
+  "ev:B.7.3": {shot: "shot:B.7", at: 40.2s, kind: action_end}
+music:
+  M1: {src: media/m1.wav, bpm: 120, meter: 4, first_bar: 0s, bars: 16}
+  M2: {src: media/m2.wav, bpm: 100, meter: 4, first_bar: 0s, bars: 16}

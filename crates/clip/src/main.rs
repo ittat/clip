@@ -177,6 +177,9 @@ enum Cmd {
         dir: PathBuf,
         /// 只合成这句旁白，例如 n:S2.2
         sentence: Option<String>,
+        /// 只算成本预估（字数与估算时长），不构造 provider、不调网络、不写文件
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long)]
         json: bool,
     },
@@ -220,6 +223,9 @@ enum ExamCmd {
     List {
         #[arg(long, default_value = "exam")]
         root: PathBuf,
+        /// 题集：cases（公开集，默认）或 hidden（隐藏集）
+        #[arg(long, value_enum, default_value = "cases")]
+        set: exam::ExamSet,
         /// 只输出题目 ID，一行一个
         #[arg(long)]
         ids: bool,
@@ -230,6 +236,9 @@ enum ExamCmd {
         case: String,
         #[arg(long, default_value = "exam")]
         root: PathBuf,
+        /// 题集：cases（公开集，默认）或 hidden（隐藏集）
+        #[arg(long, value_enum, default_value = "cases")]
+        set: exam::ExamSet,
     },
     /// 生成考场工程：清空目标目录后写入，并检查题目前提
     Prepare {
@@ -240,6 +249,9 @@ enum ExamCmd {
         root: PathBuf,
         #[arg(long, default_value = "golden")]
         golden: PathBuf,
+        /// 题集：cases（公开集，默认）或 hidden（隐藏集）
+        #[arg(long, value_enum, default_value = "cases")]
+        set: exam::ExamSet,
         #[arg(long)]
         json: bool,
     },
@@ -252,6 +264,9 @@ enum ExamCmd {
         root: PathBuf,
         #[arg(long, default_value = "golden")]
         golden: PathBuf,
+        /// 题集：cases（公开集，默认）或 hidden（隐藏集）
+        #[arg(long, value_enum, default_value = "cases")]
+        set: exam::ExamSet,
         /// 记进结果里的模型名
         #[arg(long)]
         model: Option<String>,
@@ -338,11 +353,11 @@ fn main() -> ExitCode {
             json,
         } => tools::queue_cmd(&dir, action.as_deref(), id.as_deref(), json),
         Cmd::Exam {
-            cmd: ExamCmd::List { root, ids },
-        } => exam::list(&root, ids),
+            cmd: ExamCmd::List { root, set, ids },
+        } => exam::list(&root, set, ids),
         Cmd::Exam {
-            cmd: ExamCmd::Prompt { case, root },
-        } => exam::prompt(&root, &case),
+            cmd: ExamCmd::Prompt { case, root, set },
+        } => exam::prompt(&root, set, &case),
         Cmd::Exam {
             cmd:
                 ExamCmd::Prepare {
@@ -350,9 +365,10 @@ fn main() -> ExitCode {
                     out,
                     root,
                     golden,
+                    set,
                     json,
                 },
-        } => exam::prepare(&root, &golden, &case, &out, json),
+        } => exam::prepare(&root, &golden, set, &case, &out, json),
         Cmd::Exam {
             cmd:
                 ExamCmd::Grade {
@@ -360,10 +376,11 @@ fn main() -> ExitCode {
                     dir,
                     root,
                     golden,
+                    set,
                     model,
                     json,
                 },
-        } => exam::grade(&root, &golden, &case, &dir, model.as_deref(), json),
+        } => exam::grade(&root, &golden, set, &case, &dir, model.as_deref(), json),
         Cmd::Inspect { dir, target } => tools::inspect_cmd(&dir, &target),
         Cmd::Mcp { dir } => mcp::run(&dir),
         Cmd::Web { dir, port } => web::run(&dir, port),
@@ -371,8 +388,9 @@ fn main() -> ExitCode {
         Cmd::Resynth {
             dir,
             sentence,
+            dry_run,
             json,
-        } => resynth_cmd(&dir, sentence.as_deref(), json),
+        } => resynth_cmd(&dir, sentence.as_deref(), dry_run, json),
         Cmd::Answer {
             dir,
             item,
@@ -748,7 +766,49 @@ fn export_cmd(dir: &Path, out: Option<&Path>, json: bool) -> ExitCode {
     }
 }
 
-fn resynth_cmd(dir: &Path, sentence: Option<&str>, json_out: bool) -> ExitCode {
+fn resynth_cmd(dir: &Path, sentence: Option<&str>, dry_run: bool, json_out: bool) -> ExitCode {
+    if dry_run {
+        return match resynth::dry_run(dir, sentence) {
+            Ok(v) => {
+                if json_out {
+                    println!("{v}");
+                } else {
+                    for s in v["sentences"].as_array().into_iter().flatten() {
+                        println!(
+                            "{}：{}（{} 字，约 {}）· {}",
+                            s["id"].as_str().unwrap_or("?"),
+                            s["voice_pack"].as_str().unwrap_or("?"),
+                            s["words"].as_i64().unwrap_or(0),
+                            s["est_dur_cs"]
+                                .as_i64()
+                                .map(|cs| format!("{}.{:02}s", cs / 100, cs % 100))
+                                .unwrap_or_else(|| "时长未知".to_string()),
+                            s["detail"].as_str().unwrap_or(""),
+                        );
+                    }
+                    println!(
+                        "共 {} 字，约 {}",
+                        v["total_words"].as_i64().unwrap_or(0),
+                        v["total_est_dur_cs"]
+                            .as_i64()
+                            .map(|cs| format!("{}.{:02}s", cs / 100, cs % 100))
+                            .unwrap_or_else(|| "时长未知".to_string()),
+                    );
+                    println!(
+                        "价格：{}",
+                        v["note"]
+                            .as_str()
+                            .unwrap_or("MiMo 未公布单价，无法换算成人民币")
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::from(EXIT_INTERNAL)
+            }
+        };
+    }
     let asr = resynth::WhisperAsr::resolve();
     let outcomes = match resynth::run(
         dir,

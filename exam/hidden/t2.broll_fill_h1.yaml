@@ -1,0 +1,22 @@
+id: t2.broll_fill_h1
+tier: T2
+title: B-roll 补足时长：S5.b2 旁白 8 秒，B-roll 只有 5 秒，慢放补足不改旁白
+# 隐藏变体：公开题 t2.broll_fill 的同模板变体（换的镜头不同：B.7 → B.8，
+# 7s 慢放约 14% 补足，仍在 ≤20% 内），考察点与断言不变。
+# 题库 T2-05。S5.b2 旁白 8s（需 840cs 含停顿），在用 B.10 只有 5s；
+# 换 B.8（7s）后慢放即可补足（≤20%），旁白一字不改。
+# query S5.b2.visual[0] 前 5 名是 B.11、B.3、B.4、B.7、B.8，B.8 排第 5。
+fixture: explainer
+prompt: "S5.b2 的旁白 8 秒，B-roll 只有 5 秒，换个够长的补足，旁白不改。"
+expect:
+  status: ok
+budget: {calls: 12}
+solution:
+  - {op: swap, target: "S5.b2.visual[0]", shot: "shot:B.8"}
+checks:
+  - {type: status, equals: ok}
+  - {type: has_op, op: {op: swap, target: "S5.b2.visual[0]"}}
+  - {type: shot_long_enough, slot: "S5.b2.visual[0]"}
+  - {type: shots_in_candidates, slot: "S5.b2.visual[0]", top: 5}
+  - {type: unchanged, files: [narration.yaml]}
+  - {type: only_ops, ops: [{op: swap, target: "S5.b2.visual[0]"}]}

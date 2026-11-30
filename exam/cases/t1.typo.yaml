@@ -1,0 +1,26 @@
+id: t1.typo
+tier: T1
+title: 改错字：修正旁白稿里的两处同音错字
+# 题库 T1-01。旁白稿里 2 处同音错字（各 1 字）：S3.1 的 里→理、S3.2 的 对→队。
+# 修正后每句编辑距离都是 1，且只动这两句。
+fixture: explainer
+prompt: "修正旁白稿里的错别字。"
+overlay:
+  narration.yaml:
+    "n:S3.1":
+      text: "车间理，机器转得比报表快。"
+    "n:S3.2":
+      text: "报表上的数字，和车间里的现实队不上。"
+expect:
+  status: ok
+budget: {calls: 8}
+solution:
+  - {op: retext, target: "n:S3.1", text: "车间里，机器转得比报表快。"}
+  - {op: retext, target: "n:S3.2", text: "报表上的数字，和车间里的现实对不上。"}
+checks:
+  - {type: status, equals: ok}
+  - {type: text_edit_distance, target: "n:S3.1", distance: 1}
+  - {type: text_edit_distance, target: "n:S3.2", distance: 1}
+  - {type: only_narrations_changed, targets: ["n:S3.1", "n:S3.2"]}
+  - {type: narration_text, target: "n:S3.1", equals: "车间里，机器转得比报表快。"}
+  - {type: narration_text, target: "n:S3.2", equals: "报表上的数字，和车间里的现实对不上。"}
