@@ -738,6 +738,19 @@ mod tests {
         dir
     }
 
+    /// whisper 不可用时跳过需要 ASR 的测试（环境依赖，music.rs 同款做法）：
+    /// 打印原因后返回 true。
+    fn skip_if_no_whisper() -> bool {
+        if !WhisperAsr::resolve().python_available() {
+            eprintln!(
+                "跳过需要 ASR 的测试：找不到 faster-whisper 的 python（设 WHISPER_PYTHON 指定）"
+            );
+            true
+        } else {
+            false
+        }
+    }
+
     /// 用 ffmpeg 生成测试视频：红 1s + 蓝 1s（两场景）或 testsrc 2s（单场景），
     /// 可选 sine 音轨。失败时直接 panic（本模块测试依赖 ffmpeg）。
     fn make_video(path: &Path, two_scene: bool, with_audio: bool) {
@@ -993,6 +1006,9 @@ mod tests {
 
     #[test]
     fn analyze_video_two_scenes_with_audio() {
+        if skip_if_no_whisper() {
+            return;
+        }
         let dir = test_tmp("analyze_two");
         let path = dir.join("two.mp4");
         make_video(&path, true, true);

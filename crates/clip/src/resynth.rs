@@ -303,6 +303,13 @@ impl WhisperAsr {
         }
     }
 
+    /// 转写用的 python 是否存在（只供测试的跳过判断用；缺了 transcribe 会直接报错）。
+    /// bin crate 里 pub 方法只在测试里用会被 dead_code 拦，按仓库惯例加 allow。
+    #[allow(dead_code)]
+    pub fn python_available(&self) -> bool {
+        Path::new(&self.python).exists()
+    }
+
     /// 换语种（如 `"auto"` 自动检测）；只改本次调用的设置，不动缺省。
     pub fn with_language(mut self, language: &str) -> Self {
         self.language = language.to_string();
