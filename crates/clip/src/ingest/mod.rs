@@ -22,10 +22,13 @@ use std::time::Duration;
 use serde_json::json;
 
 use self::index::{IndexEvent, IndexMark, IndexMusic, IndexShot, IndexWord};
+use self::vectors::{VectorEntry, VectorStore};
 
+pub mod emb;
 pub mod index;
 pub mod music;
 pub mod segments;
+pub mod vectors;
 pub mod vlm;
 
 /// 一个镜头的入库草稿（segments 产，vlm 填 desc，index 落盘）。
@@ -115,6 +118,8 @@ pub struct MusicDraft {
 pub struct IngestOptions {
     /// 不调 VLM（离线/无密钥时）：desc 留空或只用 --desc。
     pub no_vlm: bool,
+    /// 不算 embedding：向量留空（离线/无密钥时），之后可用 `clip embed` 回填。
+    pub no_emb: bool,
     /// 人工描述文件（JSON：{"shot:<stem>.<n>": {"景别":..,"主体":..,"动作":..,"环境":..}}）。
     pub desc_file: Option<PathBuf>,
     /// 人工标记文件（YAML/JSON 列表：{at: "12.3s", label: goal, by: human}，时间是源文件内秒）。
@@ -503,6 +508,17 @@ pub fn run_ingest(
         }
     }
 
+    // C-M2：本轮新鲜视频镜头的描述（embedding 用；合并写盘后、写盘前算向量）。
+    // 复用 outcome 的镜头 desc 已在旧索引里，不在本轮算（回填走 `clip embed`）。
+    let mut fresh_shots: BTreeMap<String, IndexShot> = BTreeMap::new();
+    for o in &outcomes {
+        if o.fresh_video {
+            for s in &o.shots {
+                fresh_shots.insert(s.id.clone(), s.clone());
+            }
+        }
+    }
+
     // 7. 合并写盘：复用的不动；重跑的替换该 src 的旧条目；其他 src 一律不动。
     let mut any_fresh = false;
     let any_fresh_video = outcomes.iter().any(|o| o.fresh_video);
@@ -525,6 +541,13 @@ pub fn run_ingest(
         }
         existing.sources.insert(o.src_rel.clone(), o.hash.clone());
     }
+    // 8. embedding（C-M2）：desc 落定后、写盘前。本轮新鲜视频镜头中有非空
+    // desc 的才算；sidecar 里模型一致且哈希一致就复用，其余一次批量请求。
+    // 失败只记 warning，入库继续成功（同 VLM 口径，原则⑧：降级不丢主流程）。
+    let mut emb_done = false;
+    if !opts.no_emb && !fresh_shots.is_empty() {
+        emb_done = embed_fresh_shots(dir, &fresh_shots, &existing.shots, &mut warnings);
+    }
     if any_fresh {
         // 本轮有新跑的文件才刷新 analysis：无 VLM 时不写 vlm 键；全复用时旧 analysis 原样保留。
         // vlm 键只在新跑了视频时才动（纯音乐入库不碰它）。
@@ -534,6 +557,11 @@ pub fn run_ingest(
         existing
             .analysis
             .insert("asr".to_string(), "faster-whisper small".to_string());
+        if emb_done {
+            existing
+                .analysis
+                .insert("emb".to_string(), emb::EMB_MODEL_ID.to_string());
+        }
         if used_vlm {
             existing.analysis.insert(
                 "vlm".to_string(),
@@ -562,6 +590,260 @@ pub fn run_ingest(
         "warnings": warnings,
         "analysis": existing.analysis,
     }))
+}
+
+/// 哪些镜头要补向量（纯函数，供单测与 ingest 钩子、`run_embed` 共用）。
+/// 判定只看三样东西：描述文本（空描述跳过）、sidecar 模型 id、desc_hash。
+pub struct EmbedPlan {
+    /// 待算向量的镜头：(shot id, desc_text)，按 shot id 排序。
+    pub to_embed: Vec<(String, String)>,
+    /// 复用的条数（模型一致且哈希一致，`force` 时为 0）。
+    pub reused: usize,
+    /// 跳过的镜头数（desc 为空，无文本可算）。
+    pub skipped: usize,
+}
+
+/// 补向量判定（纯函数，不调网络、不读写文件）：
+/// - desc_text 为空 → skipped（无文本可算，不是失败）；
+/// - `force` 为真 → 全重算（复用判定跳过）；
+/// - sidecar 模型 id 与当前模型一致、且该镜头的 desc_hash 一致、
+///   且存量向量维度为 4096 → reused；
+/// - 其余 → to_embed（一次批量请求）。
+pub fn plan_embed(
+    shots: &BTreeMap<String, IndexShot>,
+    store: &VectorStore,
+    force: bool,
+) -> EmbedPlan {
+    let mut plan = EmbedPlan {
+        to_embed: Vec::new(),
+        reused: 0,
+        skipped: 0,
+    };
+    for shot in shots.values() {
+        let text = vectors::desc_text(&shot.desc);
+        if text.is_empty() {
+            plan.skipped += 1;
+            continue;
+        }
+        let hash = vectors::desc_hash(&text);
+        let reused = !force
+            && store.model == emb::EMB_MODEL_ID
+            && store
+                .entries
+                .get(&shot.id)
+                .is_some_and(|e| e.desc_hash == hash && e.vec.len() == emb::EMB_DIM);
+        if reused {
+            plan.reused += 1;
+        } else {
+            plan.to_embed.push((shot.id.clone(), text));
+        }
+    }
+    plan
+}
+
+/// ingest 钩子：给本轮新鲜视频镜头算向量（`run_ingest` 步骤 8）。
+/// 返回 true = 本轮向量库里已有当前模型的有效向量（新算或复用），
+/// 调用方据此写 `analysis["emb"]`。任何一步失败都只记 warning，
+/// 入库继续成功；无密钥时跳过并记 warning。
+/// 损坏的 sidecar 报 warning 后按空库重建（不静默丢：warning 写明原因）。
+fn embed_fresh_shots(
+    dir: &Path,
+    fresh_shots: &BTreeMap<String, IndexShot>,
+    all_shots: &BTreeMap<String, IndexShot>,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let mut store = match vectors::read_store(dir) {
+        Ok(s) => s,
+        Err(e) => {
+            warnings.push(format!("向量库损坏（{e}），按空库重建"));
+            VectorStore::default()
+        }
+    };
+    // sidecar 只挂 index 里存在的镜头：重跑替换掉的旧镜头向量一并清掉
+    //（原则⑤：镜头只有一个主人 index，sidecar 不能比它多出镜头）。
+    let before = store.entries.len();
+    store.entries.retain(|id, _| all_shots.contains_key(id));
+    let pruned = store.entries.len() != before;
+    let plan = plan_embed(fresh_shots, &store, false);
+    if plan.to_embed.is_empty() {
+        if pruned {
+            if let Err(e) = vectors::write_store(dir, &store) {
+                warnings.push(format!("写向量库失败（{e}），向量留空"));
+                return false;
+            }
+        }
+        return plan.reused > 0;
+    }
+    if !emb::available() {
+        warnings.push("embedding 跳过（未配置 Magpie 密钥），向量留空".to_string());
+        return false;
+    }
+    let provider = match emb::EmbProvider::from_env() {
+        Ok(p) => p,
+        Err(e) => {
+            warnings.push(format!("embedding 初始化失败（{e}），向量留空"));
+            return false;
+        }
+    };
+    let texts: Vec<String> = plan.to_embed.iter().map(|(_, t)| t.clone()).collect();
+    let vecs = match provider.embed(&texts) {
+        Ok(v) => v,
+        Err(e) => {
+            warnings.push(format!("embedding 失败（{e}），向量留空"));
+            return false;
+        }
+    };
+    for ((id, text), v) in plan.to_embed.iter().zip(vecs.into_iter()) {
+        store.entries.insert(
+            id.clone(),
+            VectorEntry {
+                shot: id.clone(),
+                desc_hash: vectors::desc_hash(text),
+                vec: v,
+            },
+        );
+    }
+    store.model = emb::EMB_MODEL_ID.to_string();
+    store.dim = emb::EMB_DIM;
+    if let Err(e) = vectors::write_store(dir, &store) {
+        warnings.push(format!("写向量库失败（{e}），向量留空"));
+        return false;
+    }
+    true
+}
+
+/// 向量回填（`clip embed`）：读 index + sidecar，逐镜头复用判断
+/// （`force` 时全重算），一次批量 embed 缺失的，写 sidecar；
+/// index.yaml 只改 `analysis:` 那一行（合并 emb 键，不动其他行）。
+/// embed 本身失败时返回 Err（回填就是它的主流程，不降级）；全部复用时
+/// 不调网络、不要求密钥。返回 {embedded, reused, skipped, model} 汇总。
+pub fn run_embed(dir: &Path, force: bool) -> Result<serde_json::Value, String> {
+    let existing = index::read_existing(dir)?;
+    let mut store = vectors::read_store(dir)?;
+    // sidecar 只挂 index 里存在的镜头（与 ingest 钩子同一口径）。
+    let before = store.entries.len();
+    store
+        .entries
+        .retain(|id, _| existing.shots.contains_key(id));
+    let pruned = store.entries.len() != before;
+    let plan = plan_embed(&existing.shots, &store, force);
+    let mut embedded = 0usize;
+    if !plan.to_embed.is_empty() {
+        let provider = emb::EmbProvider::from_env().map_err(|e| format!("输入错误：{e}"))?;
+        let texts: Vec<String> = plan.to_embed.iter().map(|(_, t)| t.clone()).collect();
+        let vecs = provider.embed(&texts)?;
+        for ((id, text), v) in plan.to_embed.iter().zip(vecs.into_iter()) {
+            store.entries.insert(
+                id.clone(),
+                VectorEntry {
+                    shot: id.clone(),
+                    desc_hash: vectors::desc_hash(text),
+                    vec: v,
+                },
+            );
+        }
+        store.model = emb::EMB_MODEL_ID.to_string();
+        store.dim = emb::EMB_DIM;
+        embedded = plan.to_embed.len();
+        vectors::write_store(dir, &store)?;
+    } else if pruned {
+        vectors::write_store(dir, &store)?;
+    }
+    // 只有库里已有当前模型向量时，才在 index 里记 emb 版本。
+    if !store.model.is_empty() {
+        patch_analysis_emb(dir, &store.model, &existing.analysis)?;
+    }
+    Ok(json!({
+        "embedded": embedded,
+        "reused": plan.reused,
+        "skipped": plan.skipped,
+        "model": store.model,
+    }))
+}
+
+/// 只改 index.yaml 里 `analysis:` 那一行：合并 emb 键，不动其他行；
+/// 没有 analysis 行时追加一行。index.yaml 不存在时不建文件。
+/// analysis 行不是单行 flow 映射（手写多行块）时报清楚，不硬改。
+fn patch_analysis_emb(
+    dir: &Path,
+    model: &str,
+    analysis: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let path = dir.join("media/index.yaml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("读 {} 失败：{e}", path.display())),
+    };
+    let mut merged = analysis.clone();
+    merged.insert("emb".to_string(), model.to_string());
+    let new_line = format!("analysis: {}", flow_str_map(&merged));
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    match lines.iter().position(|l| l.starts_with("analysis:")) {
+        Some(i) => {
+            if !(lines[i].contains('{') && lines[i].contains('}')) {
+                return Err(format!(
+                    "{} 的 analysis 行不是单行 flow 映射（应为 analysis: {{...}}），先改成单行再回填",
+                    path.display()
+                ));
+            }
+            lines[i] = new_line;
+            let mut out = lines.join("\n");
+            out.push('\n');
+            std::fs::write(&path, &out)
+                .map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
+        }
+        None => {
+            let mut out = text;
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&new_line);
+            out.push('\n');
+            std::fs::write(&path, &out)
+                .map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// analysis 行的 flow 映射写法（与 `index::write_index` 同一风格：
+/// 键按 BTreeMap 排序，空表写 `{}`）。只在本文件用（index.rs 的
+/// `flow_str_map` 是私有的，这里不重复造第二种写法——值里含冒号等
+/// 特殊字符时走 JSON 双引号，与 YAML 双引号转义兼容）。
+fn flow_str_map(m: &BTreeMap<String, String>) -> String {
+    if m.is_empty() {
+        return "{}".to_string();
+    }
+    let items: Vec<String> = m
+        .iter()
+        .map(|(k, v)| format!("{}: {}", yaml_scalar(k), yaml_scalar(v)))
+        .collect();
+    format!("{{{}}}", items.join(", "))
+}
+
+/// YAML 标量：安全时裸写，否则双引号（与 index.rs 的 `yaml_str` 同一规则子集）。
+fn yaml_scalar(s: &str) -> String {
+    let needs_quote = s.is_empty()
+        || s != s.trim()
+        || s.ends_with(':')
+        || s.contains(':')
+        || s.contains(" #")
+        || s.starts_with("- ")
+        || s.starts_with("? ")
+        || s.starts_with(": ")
+        || s.chars()
+            .any(|c| "{}[],&*!|>'\"%@`#".contains(c) || c.is_control())
+        || s.parse::<f64>().is_ok()
+        || matches!(
+            s.to_ascii_lowercase().as_str(),
+            "true" | "false" | "null" | "~" | "yes" | "no" | "on" | "off"
+        );
+    if needs_quote {
+        serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""))
+    } else {
+        s.to_string()
+    }
 }
 
 /// 音乐 ID 分配（原则 ③/⑤：ID 是永久锚点，重跑不漂移）：
@@ -989,6 +1271,183 @@ mod tests {
             next_music_id(&BTreeMap::new(), "media/c.m4a", &mut next_n),
             "M3"
         );
+    }
+
+    fn plan_shots() -> BTreeMap<String, IndexShot> {
+        let mut shots = BTreeMap::new();
+        shots.insert(
+            "shot:demo.1".to_string(),
+            IndexShot {
+                id: "shot:demo.1".to_string(),
+                src: "media/demo.mp4".to_string(),
+                start_s: 0.0,
+                end_s: 10.0,
+                desc: [
+                    ("景别".to_string(), "近".to_string()),
+                    ("主体".to_string(), "男子".to_string()),
+                    ("动作".to_string(), "说话".to_string()),
+                    ("环境".to_string(), "室内".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+        );
+        shots.insert(
+            "shot:demo.2".to_string(),
+            IndexShot {
+                id: "shot:demo.2".to_string(),
+                src: "media/demo.mp4".to_string(),
+                start_s: 10.0,
+                end_s: 20.0,
+                desc: BTreeMap::new(),
+                ..Default::default()
+            },
+        );
+        shots
+    }
+
+    fn plan_store() -> VectorStore {
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "shot:demo.1".to_string(),
+            VectorEntry {
+                shot: "shot:demo.1".to_string(),
+                desc_hash: vectors::desc_hash("近，男子，说话，室内"),
+                vec: vec![0.0; emb::EMB_DIM],
+            },
+        );
+        VectorStore {
+            model: emb::EMB_MODEL_ID.to_string(),
+            dim: emb::EMB_DIM,
+            entries,
+        }
+    }
+
+    #[test]
+    fn plan_embed_reuses_matching_model_and_hash() {
+        let shots = plan_shots();
+        let plan = plan_embed(&shots, &plan_store(), false);
+        assert_eq!(plan.reused, 1, "模型与哈希一致就复用");
+        assert!(plan.to_embed.is_empty());
+        assert_eq!(plan.skipped, 1, "空 desc 的镜头跳过");
+    }
+
+    #[test]
+    fn plan_embed_recomputes_on_hash_or_model_change_or_force() {
+        let shots = plan_shots();
+        // 描述改了 → 哈希变了 → 重算。
+        let mut changed = plan_shots();
+        changed
+            .get_mut("shot:demo.1")
+            .unwrap()
+            .desc
+            .insert("环境".to_string(), "室外".to_string());
+        let plan = plan_embed(&changed, &plan_store(), false);
+        assert_eq!(plan.reused, 0);
+        assert_eq!(plan.to_embed.len(), 1);
+        assert_eq!(plan.to_embed[0].0, "shot:demo.1");
+        assert_eq!(plan.to_embed[0].1, "近，男子，说话，室外");
+        // 模型换了 → 全重算。
+        let mut other_model = plan_store();
+        other_model.model = "openrouter/nvidia/nemotron-3.5-embed-8b:free".to_string();
+        let plan = plan_embed(&shots, &other_model, false);
+        assert_eq!(plan.reused, 0);
+        assert_eq!(plan.to_embed.len(), 1);
+        // force → 全重算，哪怕哈希一致。
+        let plan = plan_embed(&shots, &plan_store(), true);
+        assert_eq!(plan.reused, 0);
+        assert_eq!(plan.to_embed.len(), 1);
+        // 空库 → 全算。
+        let plan = plan_embed(&shots, &VectorStore::default(), false);
+        assert_eq!(plan.reused, 0);
+        assert_eq!(plan.to_embed.len(), 1);
+        assert_eq!(plan.skipped, 1);
+    }
+
+    #[test]
+    fn patch_analysis_line_only_touches_that_line() {
+        let dir = std::env::temp_dir().join(format!("clip-embed-test-a-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("media")).unwrap();
+        let before = "shots: {}\nevents: {}\nmusic: {}\nmarks: {}\nanalysis: {asr: faster-whisper small, tool: clip-ingest}\nsources: {}\n";
+        std::fs::write(dir.join("media/index.yaml"), before).unwrap();
+        let mut analysis = BTreeMap::new();
+        analysis.insert("asr".to_string(), "faster-whisper small".to_string());
+        analysis.insert("tool".to_string(), "clip-ingest".to_string());
+        patch_analysis_emb(&dir, emb::EMB_MODEL_ID, &analysis).unwrap();
+        let after = std::fs::read_to_string(dir.join("media/index.yaml")).unwrap();
+        let before_lines: Vec<&str> = before.lines().collect();
+        let after_lines: Vec<&str> = after.lines().collect();
+        assert_eq!(before_lines.len(), after_lines.len());
+        for (i, (b, a)) in before_lines.iter().zip(after_lines.iter()).enumerate() {
+            if i == 4 {
+                assert!(a.contains("emb: openrouter/qwen/qwen3-embedding-8b"), "{a}");
+                assert!(a.contains("tool: clip-ingest"), "{a}");
+            } else {
+                assert_eq!(b, a, "第 {i} 行不动");
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn patch_analysis_line_appends_when_missing() {
+        let dir = std::env::temp_dir().join(format!("clip-embed-test-b-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("media")).unwrap();
+        std::fs::write(dir.join("media/index.yaml"), "shots: {}\n").unwrap();
+        patch_analysis_emb(&dir, emb::EMB_MODEL_ID, &BTreeMap::new()).unwrap();
+        let after = std::fs::read_to_string(dir.join("media/index.yaml")).unwrap();
+        assert_eq!(
+            after,
+            "shots: {}\nanalysis: {emb: openrouter/qwen/qwen3-embedding-8b}\n"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn run_embed_all_reused_needs_no_key_and_patches_analysis() {
+        // 全复用路径不调网络：环境里有没有密钥都不影响。
+        let dir = std::env::temp_dir().join(format!("clip-embed-test-c-{}", std::process::id()));
+        let shots = plan_shots();
+        let mut analysis = BTreeMap::new();
+        analysis.insert("tool".to_string(), "clip-ingest".to_string());
+        index::write_index(
+            &dir,
+            &shots,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &analysis,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        vectors::write_store(&dir, &plan_store()).unwrap();
+        let before = std::fs::read_to_string(dir.join("media/index.yaml")).unwrap();
+        let summary = run_embed(&dir, false).unwrap();
+        assert_eq!(summary["embedded"].as_u64(), Some(0));
+        assert_eq!(summary["reused"].as_u64(), Some(1));
+        assert_eq!(summary["skipped"].as_u64(), Some(1));
+        assert_eq!(summary["model"].as_str(), Some(emb::EMB_MODEL_ID));
+        let after = std::fs::read_to_string(dir.join("media/index.yaml")).unwrap();
+        let before_lines: Vec<&str> = before.lines().collect();
+        let after_lines: Vec<&str> = after.lines().collect();
+        assert_eq!(before_lines.len(), after_lines.len());
+        for (i, (b, a)) in before_lines.iter().zip(after_lines.iter()).enumerate() {
+            if b.starts_with("analysis:") {
+                assert!(a.contains("emb: openrouter/qwen/qwen3-embedding-8b"), "{a}");
+            } else {
+                assert_eq!(b, a, "第 {i} 行不动");
+            }
+        }
+        // force 时全重算：无密钥应报缺密钥（不静默跳过）。
+        let saved_key = std::env::var("MAGPIE_API_KEY").ok();
+        std::env::remove_var("MAGPIE_API_KEY");
+        let err = run_embed(&dir, true).unwrap_err();
+        assert!(err.contains("MAGPIE_API_KEY"), "{err}");
+        match saved_key {
+            Some(v) => std::env::set_var("MAGPIE_API_KEY", v),
+            None => std::env::remove_var("MAGPIE_API_KEY"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
