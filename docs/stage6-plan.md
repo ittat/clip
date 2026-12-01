@@ -66,7 +66,7 @@
 | 1 | 阶段 6 做到哪 | ✅ 已定：方向 C | 2026-11-29 用户点选 A → C → B；A 已合 main |
 | 2 | 分支 | 建议：实现时从 main 新开 `stage6-ingest` | 沿用阶段 4/5 惯例；等用户点选开工 |
 | 3 | 画面描述用哪个视觉模型、跑在哪 | ✅ 已定（2026-11-30 用户点选）：NVIDIA Nemotron 3.5 Super VL，走 Magpie `openrouter/nvidia/nemotron-3.5-super-vl:free` 免费档；付费备选同模型 nvidia 托管档。先跑验收（10 个真实镜头），R4 中文质量由验收裁决；不过直接切 GLM-4.6V。验收已于同日通过（8/10，记录见 `docs/vlm-acceptance-2026-11-30.md`），带两个毛边：景别 9/10 写双字口语需加载器归一化、模型偶在画面外加具体断言（提示词收紧待定）；推理必须默认关。需求见 `docs/vlm-requirements.md`（R1–R9 必须满足） |
-| 4 | 语义向量用什么 embedding | ⏳ 待定② | 本地小模型还是云；与①可同路（同一家云）或分开 |
+| 4 | 语义向量用什么 embedding | ✅ 已定（2026-12-01 用户点选）：`openrouter/qwen/qwen3-embedding-8b`，走 Magpie 同路，4096 维，$0.01/M tokens（实测已通，见 `docs/embedding-acceptance-2026-12-01.md`） | 备选：Nemotron 3.5 Embed 8B/1B 免费档（同已验收，排序全对）；Qwen 不占免费额度、中文最强 |
 | 5 | 生图/生视频/AI 配乐各接哪家 | ⏳ 待定③ | 服务商、成本、密钥；C-M3 动工前定，不挡 C-M1 |
 | 6 | 实拍 B-roll 从哪来、样片题材 | ⏳ 待定④ | 用户提供现成视频，还是找免费素材；题材是否沿用 §15 混合解说片 |
 | 7 | geo-base 作确定型生成插件接入 | 建议：接 | §15 样片点名；已有基座，不用另起炉灶 |
@@ -83,9 +83,9 @@
   - 验收：拿一批真实 B-roll（来源待定④）跑完入库，`media/index.yaml` 不再手写；
     同一份素材重跑入库，锚点 ID 不变、描述不变（只改分析模型版本时才变，
     旧锚点不漂移）；`clip view` 能看到入库后的镜头与描述。
-- **C-M2 召回**：
-  - embedding 落库（向量存哪、版本怎么写进索引，与描述同口径）；
-    `find_shots` 语义匹配 + 多路召回（向量、实体、时间邻近、规则）+ 硬过滤补齐；
+- **C-M2 召回**（进行中，分支 `stage6-recall`）：
+  - embedding 落库 ✅ 已实现（2026-12-01）：Qwen3-Embedding-8B 一次批量算向量，存二进制 sidecar `media/vectors.bin`（`desc_hash` 绑定描述，模型 id 写进 `analysis["emb"]`，旧镜头回填走 `clip embed`）；实现 `crates/clip/src/ingest/{emb,vectors}.rs`，设计 `docs/c-m2-design.md`；
+    `find_shots` 语义匹配 + 多路召回（向量、实体、时间邻近、规则）+ 硬过滤（授权失效绝不出现）✅ 核心已实现（`crates/clip/src/recall.rs`，设计 `docs/c-m2-recall.md`）；`clip find` 命令接线进行中；
     `query` 返回按相关度排的候选，附理由（原则 4：系统做召回排序，模型只做挑选）。
   - 验收：对“近景说话”“城市夜景空镜”这类描述不用关键词也能召回；
     已授权失效的镜头硬过滤不出现（T0-04 的口径复用）。

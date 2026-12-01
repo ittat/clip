@@ -21,6 +21,7 @@ mod exam;
 mod golden;
 mod ingest;
 mod mcp;
+mod recall;
 mod resynth;
 mod tools;
 mod web;
@@ -152,6 +153,15 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// 多路召回找镜头：向量/实体/时间/规则四路（设计 §5.3），不挑只列候选
+    Find {
+        dir: PathBuf,
+        query: String,
+        #[arg(long, default_value_t = 5)]
+        n: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// 看一个对象的细节：段落、节拍、旁白、镜头、补丁、规则
     Inspect { dir: PathBuf, target: String },
     /// MCP 服务（协议 2026-07-28，stdio）：给 AI 客户端用，8 个工具
@@ -191,11 +201,21 @@ enum Cmd {
         #[arg(long)]
         no_vlm: bool,
         #[arg(long)]
+        no_emb: bool,
+        #[arg(long)]
         desc: Option<PathBuf>,
         #[arg(long)]
         marks: Option<PathBuf>,
         #[arg(long)]
         bpm: Option<u32>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 向量回填：给已有描述但缺向量的镜头算 embedding，写 media/vectors.bin
+    Embed {
+        dir: PathBuf,
         #[arg(long)]
         force: bool,
         #[arg(long)]
@@ -364,6 +384,12 @@ fn main() -> ExitCode {
             json,
         } => tools::view_cmd(&dir, section.as_deref(), max_chars, json),
         Cmd::Query { dir, slot, n, json } => tools::query_cmd(&dir, &slot, n, json),
+        Cmd::Find {
+            dir,
+            query,
+            n,
+            json,
+        } => tools::find_cmd(&dir, &query, n, json),
         Cmd::Queue {
             dir,
             action,
@@ -420,6 +446,7 @@ fn main() -> ExitCode {
             dir,
             files,
             no_vlm,
+            no_emb,
             desc,
             marks,
             bpm,
@@ -428,6 +455,7 @@ fn main() -> ExitCode {
         } => {
             let opts = ingest::IngestOptions {
                 no_vlm,
+                no_emb,
                 desc_file: desc,
                 marks_file: marks,
                 bpm,
@@ -435,6 +463,7 @@ fn main() -> ExitCode {
             };
             ingest_cmd(&dir, &files, opts, json)
         }
+        Cmd::Embed { dir, force, json } => embed_cmd(&dir, force, json),
     }
 }
 
@@ -960,6 +989,35 @@ fn ingest_cmd(
             eprintln!("{e}");
             // 现有惯例：用户给的东西有问题是格式错误（2），其余是内部错误（3）。
             // run_ingest 用 `输入错误：` 前缀区分这两类。
+            if e.starts_with("输入错误：") {
+                ExitCode::from(EXIT_FORMAT)
+            } else {
+                ExitCode::from(EXIT_INTERNAL)
+            }
+        }
+    }
+}
+
+fn embed_cmd(dir: &Path, force: bool, json_out: bool) -> ExitCode {
+    match ingest::run_embed(dir, force) {
+        Ok(summary) => {
+            if json_out {
+                println!("{summary}");
+            } else {
+                println!(
+                    "向量回填完成：新增 {} 条、复用 {} 条、跳过 {} 个（无描述），模型 {}",
+                    summary["embedded"].as_u64().unwrap_or(0),
+                    summary["reused"].as_u64().unwrap_or(0),
+                    summary["skipped"].as_u64().unwrap_or(0),
+                    summary["model"].as_str().unwrap_or(""),
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            // 现有惯例：用户给的东西有问题是格式错误（2），其余是内部错误（3）。
+            // run_embed 的缺密钥错误带 `输入错误：` 前缀（与 run_ingest 同一套区分）。
             if e.starts_with("输入错误：") {
                 ExitCode::from(EXIT_FORMAT)
             } else {
