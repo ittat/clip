@@ -37,6 +37,41 @@ pub const SHOT_SIZE_TOLERANCE: usize = 1;
 /// 时间/规则路的种子数上限：向量/实体路的召回结果按排序元组取前 N 个作种子。
 pub const SEED_LIMIT: usize = 3;
 
+/// 授权风险档（C-M3 §7.1，D30–D36）：文件级事实，镜头继承其 `src` 的档位。
+/// `Default` 是 `Unknown`（D46：旧索引缺 provenance 时缺省 unknown）。
+/// 排序里三档完全同等（D33/D34），`risk` 只进理由，不进排序元组。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Risk {
+    /// 可商用、免署名。
+    Clean,
+    /// 可用，但必须署名。
+    Attribution,
+    /// 授权未判定。
+    #[default]
+    Unknown,
+}
+
+impl Risk {
+    /// provenance 表里的字符串 → 枚举；非法值返回 None（调用方按 unknown 处理）。
+    pub fn from_str(s: &str) -> Option<Risk> {
+        match s {
+            "clean" => Some(Risk::Clean),
+            "attribution" => Some(Risk::Attribution),
+            "unknown" => Some(Risk::Unknown),
+            _ => None,
+        }
+    }
+
+    /// 枚举 → provenance 表里的字符串。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Risk::Clean => "clean",
+            Risk::Attribution => "attribution",
+            Risk::Unknown => "unknown",
+        }
+    }
+}
+
 /// 召回看到的一个镜头：`media/index.yaml` 的 `IndexShot` 经适配层精简而来。
 /// 不带向量：向量由调用方按 id 查表，从 `recall` 的 `shot_vecs` 参数传入。
 #[derive(Clone, Debug, PartialEq)]
@@ -53,6 +88,13 @@ pub struct ShotView {
     pub words: Vec<String>,
     /// 授权：`Some(false)` = 未授权，硬过滤（阶段 5 T0-04 口径）。
     pub authorized: Option<bool>,
+    /// 授权风险档（C-M3 D30/D47）：按 `src` 查 provenance 表映射，
+    /// 缺 provenance 行时缺省 `Unknown`（D46）。
+    pub risk: Risk,
+    /// 来源平台（D33 候选卡用，如 `pixabay`）；无来源记录时为空串。
+    pub source_platform: String,
+    /// 署名串原文；CC BY 类命中时理由里注明须署名。
+    pub attribution: String,
     /// 画质原始指标 `Quality.blur`（拉普拉斯方差，越大越清晰；字段名是历史遗留，
     /// 值是清晰度不是模糊度）。`None` = 未测。只做数值 tiebreak，不分档
     /// （画质阈值未决，是 C-M1 遗留问题）。
@@ -156,6 +198,11 @@ struct Acc {
     rule_seeds: BTreeSet<String>,
     used_in_project: bool,
     blur: Option<f64>,
+    /// 授权风险档与来源（D33/D34）：只进理由，不进排序。
+    risk: Risk,
+    source_platform: String,
+    #[allow(dead_code)]
+    attribution: String,
 }
 
 impl Acc {
@@ -176,6 +223,9 @@ impl Acc {
             rule_seeds: BTreeSet::new(),
             used_in_project: shot.used_in_project,
             blur: shot.blur,
+            risk: shot.risk,
+            source_platform: shot.source_platform.clone(),
+            attribution: shot.attribution.clone(),
         }
     }
 
@@ -197,6 +247,23 @@ impl Acc {
         }
         if self.used_in_project {
             reasons.push("已用：本工程已用过，排序降级".to_string());
+        }
+        // 来源与授权档（D33/D34）：clean 不另注（候选卡由适配层统一写
+        // `来源：<平台> · clean`）；attribution 注明须署名，unknown 注明风险。
+        // recall() 本体不滤 risk（过滤在适配层，D47 接线），理由只作标注。
+        let platform = if self.source_platform.is_empty() {
+            "未知"
+        } else {
+            self.source_platform.as_str()
+        };
+        match self.risk {
+            Risk::Attribution => {
+                reasons.push(format!("来源：{platform} · attribution（须署名）"));
+            }
+            Risk::Unknown => {
+                reasons.push(format!("来源：{platform} · risk=unknown"));
+            }
+            Risk::Clean => {}
         }
         Candidate {
             shot: self.shot,
@@ -453,6 +520,13 @@ fn entity_match(
 /// 取前 3 名作种子 → 时间路 + 规则路 → 按 ID 去重 → 按排序元组排 →
 /// 只返回前 `n` 个。
 ///
+/// `risk` 不在这里过滤（C-M3 D47 接线取舍：`--include-unknown` 不进 `recall()`
+/// 的签名，过滤发生在适配层 `load_find_inputs` / `recall_candidates`；
+/// D35 由适配层前置过滤自然满足——unknown 镜头进不了 `recall()`，
+/// 也就成不了时间/规则路种子）。`recall()` 只把 `risk` 写进候选理由
+///（D33/D34：attribution 注明须署名，unknown 注明 `risk=unknown`），
+/// 与 `authorized` 的 AND 叠加由适配层保证（D36）。
+///
 /// `query_vec` 是查询的语义向量（调用方嵌好传进来）；`shot_vecs` 以镜头 id
 /// 查向量（调用方将来从 sidecar 传入），缺失即该镜头无向量。
 /// 排序、阈值、理由文案的全部决策见 `docs/c-m2-recall.md`。
@@ -614,6 +688,12 @@ mod tests {
             desc: BTreeMap::new(),
             words: Vec::new(),
             authorized: None,
+            // 夹具缺省 unknown（D46 口径）：recall() 本体不过滤 risk，
+            // 候选理由末尾会多一条 `来源：未知 · risk=unknown` 标注；
+            // 干净库行为（默认过滤）由适配层测，不在这里测。
+            risk: Risk::Unknown,
+            source_platform: String::new(),
+            attribution: String::new(),
             blur: None,
             used_in_project: false,
         }
@@ -722,7 +802,10 @@ mod tests {
         // E 是 D 的时间邻居（C 被滤掉后不占位置），理由写 D。
         let e_out = out.iter().find(|c| c.shot == "shot:E.1").unwrap();
         assert_eq!(e_out.routes, vec![Route::Time]);
-        assert_eq!(e_out.reasons, vec!["时间：与 shot:D.1 同源相邻"]);
+        assert_eq!(
+            e_out.reasons,
+            vec!["时间：与 shot:D.1 同源相邻", "来源：未知 · risk=unknown"]
+        );
     }
 
     #[test]
@@ -739,7 +822,10 @@ mod tests {
         assert_eq!(out[0].shot, "shot:N.1");
         assert_eq!(out[0].routes, vec![Route::Entity]);
         assert_eq!(out[0].tier, Tier::None);
-        assert_eq!(out[0].reasons, vec!["实体：景别近＋命中「说话」"]);
+        assert_eq!(
+            out[0].reasons,
+            vec!["实体：景别近＋命中「说话」", "来源：未知 · risk=unknown"]
+        );
     }
 
     #[test]
@@ -756,8 +842,14 @@ mod tests {
         let ids: Vec<&str> = out.iter().map(|c| c.shot.as_str()).collect();
         assert_eq!(ids, vec!["shot:C.1", "shot:W.1"], "{out:?}");
         let city_out = &out[0];
-        assert_eq!(city_out.reasons, vec!["实体：命中「城市/夜景」"]);
-        assert_eq!(out[1].reasons, vec!["实体：命中「夜景」"]);
+        assert_eq!(
+            city_out.reasons,
+            vec!["实体：命中「城市/夜景」", "来源：未知 · risk=unknown"]
+        );
+        assert_eq!(
+            out[1].reasons,
+            vec!["实体：命中「夜景」", "来源：未知 · risk=unknown"]
+        );
     }
 
     #[test]
@@ -775,7 +867,10 @@ mod tests {
         let ids: Vec<&str> = out.iter().map(|c| c.shot.as_str()).collect();
         // 只剩景别词：该景别全部镜头；没写景别的不算（无法验证）。
         assert_eq!(ids, vec!["shot:N.1", "shot:N.2"], "{out:?}");
-        assert_eq!(out[0].reasons, vec!["实体：景别近"]);
+        assert_eq!(
+            out[0].reasons,
+            vec!["实体：景别近", "来源：未知 · risk=unknown"]
+        );
     }
 
     #[test]
@@ -801,14 +896,17 @@ mod tests {
         // A.2 没有向量：只有时间理由，没有语义理由（档为无）。
         assert_eq!(
             by_id("shot:A.2").reasons,
-            vec!["时间：与 shot:A.3 同源相邻"]
+            vec!["时间：与 shot:A.3 同源相邻", "来源：未知 · risk=unknown"]
         );
         assert_eq!(by_id("shot:A.2").tier, Tier::None);
         assert_eq!(by_id("shot:A.1").routes, vec![Route::Rule]);
         assert_eq!(by_id("shot:A.5").routes, vec![Route::Rule]);
         assert_eq!(
             by_id("shot:A.1").reasons,
-            vec!["规则：与 shot:A.3 同场景另一角度"]
+            vec![
+                "规则：与 shot:A.3 同场景另一角度",
+                "来源：未知 · risk=unknown"
+            ]
         );
         assert!(out.iter().all(|c| c.shot != "shot:B.1"), "{out:?}");
     }
@@ -830,7 +928,7 @@ mod tests {
         assert_eq!(out.len(), 2, "{out:?}");
         for c in &out {
             assert_eq!(c.routes, vec![Route::Vector, Route::Entity, Route::Time]);
-            assert_eq!(c.reasons.len(), 3, "{:?}", c.reasons);
+            assert_eq!(c.reasons.len(), 4, "{:?}", c.reasons);
         }
         assert_eq!(
             out[0].reasons,
@@ -838,6 +936,7 @@ mod tests {
                 "语义 1.00（高）",
                 "实体：景别近＋命中「说话」",
                 "时间：与 shot:S.2 同源相邻",
+                "来源：未知 · risk=unknown",
             ]
         );
     }
@@ -999,7 +1098,10 @@ mod tests {
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!(out[0].routes, vec![Route::Entity]);
         assert_eq!(out[0].tier, Tier::None);
-        assert_eq!(out[0].reasons, vec!["实体：景别中≈近＋命中「说话」"]);
+        assert_eq!(
+            out[0].reasons,
+            vec!["实体：景别中≈近＋命中「说话」", "来源：未知 · risk=unknown"]
+        );
     }
 
     #[test]
@@ -1070,5 +1172,85 @@ mod tests {
         let by_id = |id: &str| out.iter().find(|c| c.shot == id).unwrap();
         assert_eq!(by_id("shot:E.2").routes, vec![Route::Time]);
         assert_eq!(by_id("shot:E.3").routes, vec![Route::Rule]);
+    }
+
+    #[test]
+    fn risk_attribution_reason_flags_attribution_duty() {
+        // D33：attribution 候选的理由须注明档位与署名义务。
+        let mut s = shot("shot:A.1", "a.mp4", 0.0);
+        s.desc = desc_of("近", "主持人", "说话", "演播室");
+        s.risk = Risk::Attribution;
+        s.source_platform = "incompetech".to_string();
+        s.attribution = "Kevin MacLeod".to_string();
+        let out = recall(&[s], "近景说话", None, &BTreeMap::new(), 10);
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0]
+                .reasons
+                .iter()
+                .any(|r| r == "来源：incompetech · attribution（须署名）"),
+            "{:?}",
+            out[0].reasons
+        );
+    }
+
+    #[test]
+    fn risk_unknown_reason_flagged_and_clean_adds_no_reason() {
+        // D34：unknown 候选注明 risk=unknown；clean 不另注理由
+        //（候选卡的 `来源：<平台> · clean` 由适配层统一写）。
+        let mut u = shot("shot:U.1", "a.mp4", 0.0);
+        u.desc = desc_of("近", "主持人", "说话", "演播室");
+        u.risk = Risk::Unknown;
+        u.source_platform = "x".to_string();
+        let mut c = shot("shot:C.1", "b.mp4", 0.0);
+        c.desc = desc_of("近", "主持人", "说话", "演播室");
+        c.risk = Risk::Clean;
+        c.source_platform = "pixabay".to_string();
+        let out = recall(&[u, c], "近景说话", None, &BTreeMap::new(), 10);
+        assert_eq!(out.len(), 2);
+        let u_out = out.iter().find(|x| x.shot == "shot:U.1").unwrap();
+        assert!(
+            u_out.reasons.iter().any(|r| r == "来源：x · risk=unknown"),
+            "{:?}",
+            u_out.reasons
+        );
+        let c_out = out.iter().find(|x| x.shot == "shot:C.1").unwrap();
+        assert!(
+            c_out.reasons.iter().all(|r| !r.contains("来源")),
+            "{:?}",
+            c_out.reasons
+        );
+    }
+
+    #[test]
+    fn risk_does_not_change_sort_order() {
+        // D33：clean 与 attribution 排序完全同等，不分档、不降级。
+        // 两镜头同分同 desc，只有 risk 不同：顺序只由 ID 定。
+        let q = [1.0f32, 0.0, 0.0];
+        let mut a = shot("shot:A.1", "a.mp4", 0.0);
+        a.desc = desc_of("近", "主持人", "说话", "演播室");
+        a.risk = Risk::Attribution;
+        a.source_platform = "incompetech".to_string();
+        let mut b = shot("shot:B.1", "b.mp4", 0.0);
+        b.desc = desc_of("近", "主持人", "说话", "演播室");
+        b.risk = Risk::Clean;
+        b.source_platform = "pixabay".to_string();
+        let shots = vec![b, a];
+        let mut vecs: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+        vecs.insert("shot:A.1".to_string(), vec![1.0, 0.0, 0.0]);
+        vecs.insert("shot:B.1".to_string(), vec![1.0, 0.0, 0.0]);
+        let out = recall(&shots, "近景说话", Some(&q), &vecs, 10);
+        let ids: Vec<&str> = out.iter().map(|c| c.shot.as_str()).collect();
+        assert_eq!(ids, vec!["shot:A.1", "shot:B.1"], "{out:?}");
+    }
+
+    #[test]
+    fn risk_from_str_round_trips() {
+        assert_eq!(Risk::from_str("clean"), Some(Risk::Clean));
+        assert_eq!(Risk::from_str("attribution"), Some(Risk::Attribution));
+        assert_eq!(Risk::from_str("unknown"), Some(Risk::Unknown));
+        assert_eq!(Risk::from_str("bogus"), None);
+        assert_eq!(Risk::Clean.as_str(), "clean");
+        assert_eq!(Risk::default(), Risk::Unknown);
     }
 }

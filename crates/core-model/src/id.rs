@@ -80,6 +80,9 @@ semantic_id!(NarrationId, "旁白句 ID", "n:S2.1", |s| s
 semantic_id!(ShotId, "镜头 ID", "shot:B.12", |s| s
     .strip_prefix("shot:")
     .is_some_and(shot_body));
+semantic_id!(ImageId, "图片 ID", "img:sea", |s| s
+    .strip_prefix("img:")
+    .is_some_and(is_word));
 semantic_id!(EventId, "事件 ID", "ev:B.12.3", |s| s
     .strip_prefix("ev:")
     .and_then(|r| r.rsplit_once('.'))

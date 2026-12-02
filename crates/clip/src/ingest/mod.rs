@@ -21,7 +21,10 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use self::index::{IndexEvent, IndexMark, IndexMusic, IndexShot, IndexWord};
+use self::index::{
+    check_license, check_risk, check_source_platform, derive_risk, IndexEvent, IndexMark,
+    IndexMusic, IndexShot, IndexWord, Provenance,
+};
 use self::vectors::{VectorEntry, VectorStore};
 
 pub mod emb;
@@ -230,6 +233,160 @@ struct FileOutcome {
     shots: Vec<IndexShot>,
     music: Option<IndexMusic>,
     marks: Vec<IndexMark>,
+    /// 本文件的 provenance 行（C-M3 D39/D44）：新跑时写入，复用时只在
+    /// 旧行缺失时补（sidecar 带来的行优先于上传缺省）。
+    provenance: Option<Provenance>,
+}
+
+/// 当前 UTC 时间的 ISO 8601 字符串（`fetched_at` 用；只在入库边界上读时钟，
+/// 不进求解器状态，与 `mcp.rs` 的 `now_ms` 同款 allow 口径）。
+/// 手写民用历转换（Howard Hinnant 算法），不新增时间库依赖。
+#[allow(clippy::disallowed_methods)] // fetched_at 是入库元数据：只在入库时读一次时钟
+pub(crate) fn now_iso8601() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86400) as i64;
+    let tod = secs % 86400;
+    let (hh, mm, ss) = (tod / 3600, (tod % 3600) / 60, tod % 60);
+    // days since epoch → y/m/d（Hinnant civil_from_days）。
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+/// provenance sidecar 文件名约定（U14 定夺）：`<输入文件>.provenance.json`，
+/// 与输入文件同目录。收集器（`crate::collect`）下载到暂存后把 sidecar 写在
+/// 暂存文件旁边；`run_ingest` 入库时读它。用户手动上传也可以在文件旁边放
+/// 一个同名 sidecar 声明来源（U10 的轻量入口：只声明，不改分析）。
+fn sidecar_path(file: &Path) -> PathBuf {
+    let mut s = file.as_os_str().to_owned();
+    s.push(".provenance.json");
+    PathBuf::from(s)
+}
+
+fn sidecar_get_str(v: &serde_json::Value, key: &str) -> String {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// 读 provenance sidecar（JSON，8 字段 + 可选 content_id/tags）：
+/// 不存在 = `None`（走上传缺省口径）；存在但解析/枚举非法 = 输入错误。
+/// `risk` 由 D31 映射表重算（D41：禁止手写）：sidecar 里写了 risk 但与映射
+/// 不符时用映射值并返回一条 warning；`fetched_at` 缺省时填当前时间。
+/// 返回 `(provenance, Option<warning>)`。
+fn read_sidecar(file: &Path) -> Result<(Option<Provenance>, Option<String>), String> {
+    let path = sidecar_path(file);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((None, None)),
+        Err(e) => {
+            return Err(format!(
+                "输入错误：读来源 sidecar {} 失败：{e}",
+                path.display()
+            ));
+        }
+    };
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "输入错误：来源 sidecar {} 不是合法 JSON：{e}",
+            path.display()
+        )
+    })?;
+    let source_platform = sidecar_get_str(&v, "source_platform");
+    if source_platform.is_empty() {
+        return Err(format!(
+            "输入错误：来源 sidecar {} 缺 source_platform",
+            path.display()
+        ));
+    }
+    check_source_platform(&source_platform).map_err(|e| format!("输入错误：{e}"))?;
+    let license = {
+        let s = sidecar_get_str(&v, "license");
+        if s.is_empty() {
+            "unknown".to_string()
+        } else {
+            check_license(&s).map_err(|e| format!("输入错误：{e}"))?;
+            s
+        }
+    };
+    let attribution = sidecar_get_str(&v, "attribution");
+    let (risk, mut warning) = derive_risk(&license, &source_platform, &attribution);
+    if let Some(stated) = v.get("risk").and_then(|x| x.as_str()) {
+        check_risk(stated).map_err(|e| format!("输入错误：{e}"))?;
+        if stated != risk {
+            let w = format!(
+                "来源 sidecar 的 risk `{stated}` 与 D31 映射推导的 `{risk}` 不符，按映射值写入"
+            );
+            warning = Some(match warning {
+                Some(prev) => format!("{prev}；{w}"),
+                None => w,
+            });
+        }
+    }
+    let mut tags = Vec::new();
+    if let Some(seq) = v.get("tags").and_then(|x| x.as_array()) {
+        for t in seq {
+            let s = t.as_str().ok_or_else(|| {
+                format!(
+                    "输入错误：来源 sidecar {} 的 tags 每项应为字符串",
+                    path.display()
+                )
+            })?;
+            tags.push(s.to_string());
+        }
+    }
+    let fetched_at = {
+        let s = sidecar_get_str(&v, "fetched_at");
+        if s.is_empty() {
+            now_iso8601()
+        } else {
+            s
+        }
+    };
+    Ok((
+        Some(Provenance {
+            source_url: sidecar_get_str(&v, "source_url"),
+            source_platform,
+            author: sidecar_get_str(&v, "author"),
+            license,
+            license_url: sidecar_get_str(&v, "license_url"),
+            attribution,
+            risk,
+            fetched_at,
+            content_id: v.get("content_id").and_then(|x| x.as_bool()),
+            tags,
+        }),
+        warning,
+    ))
+}
+
+/// 用户上传缺省 provenance（D49）：无 sidecar 时按上传口径写行
+///（source_platform=user_upload、license=unknown、risk=clean、source_url 为空串）。
+fn upload_provenance() -> Provenance {
+    Provenance {
+        source_url: String::new(),
+        source_platform: "user_upload".to_string(),
+        author: String::new(),
+        license: "unknown".to_string(),
+        license_url: String::new(),
+        attribution: String::new(),
+        risk: "clean".to_string(),
+        fetched_at: now_iso8601(),
+        content_id: None,
+        tags: Vec::new(),
+    }
 }
 
 /// 入库编排（设计 §4）：复制素材 → 切分/ASR → VLM 描述 → 人工描述/标记 →
@@ -306,10 +463,19 @@ pub fn run_ingest(
         if !seen.insert(file.clone()) {
             continue; // 同一个文件给两次只跑一次
         }
-        // 2. 读字节算哈希；复制进 dir/media/（同名不同内容改名，同名同内容直接用）。
+        // 2. 读字节算哈希；复制进 dir/media/<来源子目录>/（D57：按来源分子目录；
+        // 同名不同内容改名，同名同内容直接用）。
         let bytes = std::fs::read(file)
             .map_err(|e| format!("输入错误：读 {} 失败：{e}", file.display()))?;
         let hash = fnv_hash_hex(&bytes);
+        // 来源 sidecar（U14）：有则按 sidecar 定平台与 provenance 行，
+        // 无则按上传缺省口径（D49）。risk 一律按 D31 映射重算（见 read_sidecar）。
+        let (sidecar_prov, sidecar_warning) = read_sidecar(file)?;
+        if let Some(w) = sidecar_warning {
+            warnings.push(w);
+        }
+        let provenance = sidecar_prov.clone().unwrap_or_else(upload_provenance);
+        let subdir = provenance.source_platform.clone();
         let orig_name = file
             .file_name()
             .and_then(|n| n.to_str())
@@ -321,10 +487,34 @@ pub fn run_ingest(
             .ok_or_else(|| format!("输入错误：文件名不是合法 UTF-8：{}", file.display()))?
             .to_string();
         let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let media_dir = dir.join("media");
+        let media_dir = dir.join("media").join(&subdir);
+        std::fs::create_dir_all(&media_dir)
+            .map_err(|e| format!("创建 {} 失败：{e}", media_dir.display()))?;
+        // 内容寻址去重（D57 迁移、原则③⑤）：同一内容哈希已在索引里
+        //（如旧平铺路径 media/<名>）时复用旧条目，不复制、不重复建镜头；
+        // `--force` 时不复用，改由合并阶段删旧条目后重建。
+        let reuse_src: Option<String> = if opts.force {
+            None
+        } else {
+            existing
+                .sources
+                .iter()
+                .find(|(_, h)| *h == &hash)
+                .map(|(k, _)| k.clone())
+        };
+        if let Some(old) = &reuse_src {
+            let new_rel = format!("media/{subdir}/{orig_name}");
+            if old != &new_rel {
+                warnings.push(format!(
+                    "文件内容与已入库的 {old} 相同，复用旧条目，未复制到 {new_rel}"
+                ));
+            }
+        }
         let mut dest_name = orig_name.clone();
         let dest = media_dir.join(&dest_name);
-        if dest.exists() {
+        if reuse_src.is_some() {
+            // 内容已在库里：不复制。
+        } else if dest.exists() {
             let old =
                 std::fs::read(&dest).map_err(|e| format!("读 {} 失败：{e}", dest.display()))?;
             if fnv_hash_hex(&old) != hash {
@@ -355,13 +545,25 @@ pub fn run_ingest(
             std::fs::copy(file, &dest)
                 .map_err(|e| format!("复制到 {} 失败：{e}", dest.display()))?;
         }
-        let src_rel = format!("media/{dest_name}");
+        let src_rel = match &reuse_src {
+            Some(old) => old.clone(),
+            None => format!("media/{subdir}/{dest_name}"),
+        };
         let stem = sanitize_stem(&file_stem);
         // ID 用词干：同名不同内容时加 _<hash 前 8 位>。不用连字符：
         // ShotId/MarkId 只接受字母数字下划线（core-model id.rs 的 is_word），
         // 连字符会让加载器拒绝整个索引，所以这里用下划线。
+        // 复用旧条目时词干从旧镜头 ID 反推（旧条目可能是改名后的词干）。
         let renamed = dest_name != orig_name;
-        let id_stem = if renamed {
+        let id_stem = if let Some(old) = &reuse_src {
+            existing
+                .shots
+                .values()
+                .find(|s| s.src == *old)
+                .and_then(|s| s.id.strip_prefix("shot:"))
+                .and_then(|r| r.rsplit_once('.').map(|(stem, _)| stem.to_string()))
+                .unwrap_or_else(|| stem.clone())
+        } else if renamed {
             format!("{stem}_{}", &hash[..8])
         } else {
             stem.clone()
@@ -390,6 +592,8 @@ pub fn run_ingest(
                 shots: Vec::new(),
                 music: None,
                 marks,
+                // 复用时 provenance 行只在旧行缺失时补（sidecar 带来的行优先）。
+                provenance: sidecar_prov,
             });
             continue;
         }
@@ -480,6 +684,7 @@ pub fn run_ingest(
                 shots,
                 music: None,
                 marks,
+                provenance: Some(provenance),
             });
         } else {
             // 非视频：走音乐分支；分析出错时只记 warning、跳过该文件音乐条目，
@@ -504,6 +709,7 @@ pub fn run_ingest(
                 shots: Vec::new(),
                 music,
                 marks: Vec::new(),
+                provenance: Some(provenance),
             });
         }
     }
@@ -526,14 +732,35 @@ pub fn run_ingest(
     for o in outcomes {
         if o.reused {
             reused.push(o.src_rel.clone());
+            // 复用：旧 provenance 行原样保留（D44）；旧行缺失时才用 sidecar 行补。
+            if !existing.provenance.contains_key(&o.src_rel) {
+                if let Some(p) = o.provenance {
+                    existing.provenance.insert(o.src_rel.clone(), p);
+                }
+            }
         } else {
             any_fresh = true;
+            // `--force` 迁移：内容已在旧路径（如平铺）时，先删旧条目再重建，
+            // 不留重复镜头（D57 迁移口径）。
+            if let Some(old) = existing
+                .sources
+                .iter()
+                .find(|(_, h)| *h == &o.hash)
+                .map(|(k, _)| k.clone())
+            {
+                if old != o.src_rel {
+                    index::drop_src(&mut existing, &old);
+                }
+            }
             index::drop_src(&mut existing, &o.src_rel);
             for s in o.shots {
                 existing.shots.insert(s.id.clone(), s);
             }
             if let Some(m) = o.music {
                 existing.music.insert(m.id.clone(), m);
+            }
+            if let Some(p) = o.provenance {
+                existing.provenance.insert(o.src_rel.clone(), p);
             }
         }
         for mk in o.marks {
@@ -578,6 +805,7 @@ pub fn run_ingest(
         &existing.marks,
         &existing.analysis,
         &existing.sources,
+        &existing.provenance,
     )?;
 
     // 9. 返回汇总（计数是写盘后索引里的总数）。
@@ -1418,6 +1646,7 @@ mod tests {
             &BTreeMap::new(),
             &analysis,
             &BTreeMap::new(),
+            &BTreeMap::new(),
         )
         .unwrap();
         vectors::write_store(&dir, &plan_store()).unwrap();
@@ -1448,6 +1677,78 @@ mod tests {
             None => std::env::remove_var("MAGPIE_API_KEY"),
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sidecar_missing_is_upload_default() {
+        // 无 sidecar → None，调用方走上传缺省口径（D49）。
+        let dir = std::env::temp_dir().join(format!("clip-sidecar-test-a-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("clip.mp4");
+        std::fs::write(&file, b"fake").unwrap();
+        let (prov, warn) = read_sidecar(&file).unwrap();
+        assert!(prov.is_none());
+        assert!(warn.is_none());
+        let up = upload_provenance();
+        assert_eq!(up.source_platform, "user_upload");
+        assert_eq!(up.license, "unknown");
+        assert_eq!(up.risk, "clean");
+        assert_eq!(up.source_url, "");
+        assert!(!up.fetched_at.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sidecar_parses_and_risk_is_rederived() {
+        // sidecar 的 risk 按 D31 映射重算：手写 risk=clean 但 license=cc-by
+        // 缺 attribution → 按映射记 unknown 并 warning（D37/D41）。
+        let dir = std::env::temp_dir().join(format!("clip-sidecar-test-b-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("clip.mp4");
+        std::fs::write(&file, b"fake").unwrap();
+        std::fs::write(
+            sidecar_path(&file),
+            r#"{"source_url": "https://incompetech.com/music/royalty-free/index.html", "source_platform": "incompetech", "author": "Kevin MacLeod", "license": "cc-by", "license_url": "https://creativecommons.org/licenses/by/4.0/", "attribution": "", "risk": "clean", "fetched_at": "2026-12-02T08:00:00Z", "tags": ["calm"]}"#,
+        )
+        .unwrap();
+        let (prov, warn) = read_sidecar(&file).unwrap();
+        let p = prov.unwrap();
+        assert_eq!(p.risk, "unknown", "CC BY 缺 attribution 须记 unknown");
+        assert!(warn.is_some(), "{warn:?}");
+        assert_eq!(p.tags, vec!["calm".to_string()]);
+        assert_eq!(p.fetched_at, "2026-12-02T08:00:00Z");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sidecar_rejects_bad_enum_and_missing_platform() {
+        let dir = std::env::temp_dir().join(format!("clip-sidecar-test-c-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("clip.mp4");
+        std::fs::write(&file, b"fake").unwrap();
+        std::fs::write(
+            sidecar_path(&file),
+            r#"{"source_platform": "nowhere", "license": "cc0"}"#,
+        )
+        .unwrap();
+        assert!(read_sidecar(&file).is_err());
+        std::fs::write(sidecar_path(&file), r#"{"license": "cc0"}"#).unwrap();
+        assert!(
+            read_sidecar(&file).is_err(),
+            "缺 source_platform 须报输入错误"
+        );
+        std::fs::write(sidecar_path(&file), r#"{"source_platform": "pixabay""#).unwrap();
+        assert!(read_sidecar(&file).is_err(), "非法 JSON 须报输入错误");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn now_iso8601_is_utc_shaped() {
+        // 形状：YYYY-MM-DDTHH:MM:SSZ；值本身是入库时间，不冻结具体数值。
+        let s = now_iso8601();
+        assert_eq!(s.len(), 20, "{s}");
+        assert!(s.ends_with('Z') && s.as_bytes()[10] == b'T', "{s}");
+        assert!(s[..4].parse::<u32>().is_ok() && s[..4].parse::<u32>().unwrap() >= 2026);
     }
 
     #[test]

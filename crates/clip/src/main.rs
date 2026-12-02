@@ -16,8 +16,11 @@ use serde_json::json;
 
 mod ask;
 mod change;
+mod collect;
 mod diff;
 mod exam;
+mod generate_check;
+mod geobase;
 mod golden;
 mod ingest;
 mod mcp;
@@ -161,6 +164,9 @@ enum Cmd {
         n: usize,
         #[arg(long)]
         json: bool,
+        /// 显式包含 risk=unknown 的镜头（C-M3 D32；默认只返回 clean/attribution）
+        #[arg(long)]
+        include_unknown: bool,
     },
     /// 看一个对象的细节：段落、节拍、旁白、镜头、补丁、规则
     Inspect { dir: PathBuf, target: String },
@@ -218,6 +224,48 @@ enum Cmd {
         dir: PathBuf,
         #[arg(long)]
         force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 素材收集（C-M3 §7.3）：Pixabay / Openverse / 直链 / yt-dlp（X、YouTube），
+    /// 下载到暂存、写 provenance sidecar 后入库。Pixabay 音乐走非官方 API；
+    /// 停服时退路是官网手动下载再走 `clip ingest`（上传口径）入库（D52）。
+    Collect {
+        dir: PathBuf,
+        /// 来源：pixabay / openverse / direct / ytdlp
+        #[arg(long, default_value = "pixabay")]
+        from: String,
+        /// 搜索词（pixabay / openverse 用）
+        #[arg(long)]
+        query: Option<String>,
+        /// Pixabay kind：image / video / music
+        #[arg(long, default_value = "image")]
+        kind: String,
+        /// Pixabay 音乐 genre（music 用）
+        #[arg(long, default_value = "")]
+        genre: String,
+        /// Pixabay 音乐 mood（music 用）
+        #[arg(long, default_value = "")]
+        mood: String,
+        /// Pixabay 音乐时长档：0-30 / 30-120 / 120-240 / 240-480（music 用）
+        #[arg(long, default_value = "")]
+        duration: String,
+        /// 直链或帖子链接（direct / ytdlp 用）
+        #[arg(long)]
+        url: Option<String>,
+        /// 直链的原始页面/帖子链接（direct 用，存进 source_url；直链本身不存索引）
+        #[arg(long, default_value = "")]
+        page_url: String,
+        /// 来源平台（direct / ytdlp 用，如 x / youtube；缺省按链接域名推断）
+        #[arg(long, default_value = "")]
+        platform: String,
+        /// 最多收几条（pixabay / openverse 用）
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+        #[arg(long)]
+        no_vlm: bool,
+        #[arg(long)]
+        no_emb: bool,
         #[arg(long)]
         json: bool,
     },
@@ -389,7 +437,8 @@ fn main() -> ExitCode {
             query,
             n,
             json,
-        } => tools::find_cmd(&dir, &query, n, json),
+            include_unknown,
+        } => tools::find_cmd(&dir, &query, n, json, include_unknown),
         Cmd::Queue {
             dir,
             action,
@@ -464,6 +513,46 @@ fn main() -> ExitCode {
             ingest_cmd(&dir, &files, opts, json)
         }
         Cmd::Embed { dir, force, json } => embed_cmd(&dir, force, json),
+        Cmd::Collect {
+            dir,
+            from,
+            query,
+            kind,
+            genre,
+            mood,
+            duration,
+            url,
+            page_url,
+            platform,
+            limit,
+            no_vlm,
+            no_emb,
+            json,
+        } => {
+            let opts = ingest::IngestOptions {
+                no_vlm,
+                no_emb,
+                desc_file: None,
+                marks_file: None,
+                bpm: None,
+                force: false,
+            };
+            collect_cmd(
+                &dir,
+                &from,
+                query.as_deref(),
+                &kind,
+                &genre,
+                &mood,
+                &duration,
+                url.as_deref(),
+                &page_url,
+                &platform,
+                limit,
+                opts,
+                json,
+            )
+        }
     }
 }
 
@@ -1024,6 +1113,130 @@ fn embed_cmd(dir: &Path, force: bool, json_out: bool) -> ExitCode {
                 ExitCode::from(EXIT_INTERNAL)
             }
         }
+    }
+}
+
+/// `clip collect` 的参数校验与分发（来源组合法见 `collect::CollectSource`）。
+/// 平台推断：链接含 x.com/twitter.com → x，含 youtube.comyoutu.be → youtube；
+/// 推断不出时必须用 `--platform` 指定（须是 D40 枚举值）。
+#[allow(clippy::too_many_arguments)] // CLI 参数透传入口：拆参数 struct 是重构，不是修 lint。
+fn collect_cmd(
+    dir: &Path,
+    from: &str,
+    query: Option<&str>,
+    kind: &str,
+    genre: &str,
+    mood: &str,
+    duration: &str,
+    url: Option<&str>,
+    page_url: &str,
+    platform: &str,
+    limit: usize,
+    opts: ingest::IngestOptions,
+    json_out: bool,
+) -> ExitCode {
+    let source = match build_collect_source(
+        from, query, kind, genre, mood, duration, url, page_url, platform, limit,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(EXIT_FORMAT);
+        }
+    };
+    match collect::run_collect(dir, &source, &opts) {
+        Ok(summary) => {
+            if json_out {
+                println!("{}", json!({"status": "ok", "summary": summary}));
+            } else {
+                println!("{summary}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            if e.starts_with("缺 ") || e.starts_with("输入错误") {
+                ExitCode::from(EXIT_FORMAT)
+            } else {
+                ExitCode::from(EXIT_INTERNAL)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // CLI 参数透传入口：与 collect_cmd 同款。
+fn build_collect_source(
+    from: &str,
+    query: Option<&str>,
+    kind: &str,
+    genre: &str,
+    mood: &str,
+    duration: &str,
+    url: Option<&str>,
+    page_url: &str,
+    platform: &str,
+    limit: usize,
+) -> Result<collect::CollectSource, String> {
+    match from {
+        "pixabay" => {
+            let q = query
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "pixabay 收集须给 --query 搜索词".to_string())?;
+            if !["image", "video", "music"].contains(&kind) {
+                return Err(format!(
+                    "Pixabay kind `{kind}` 不合法，应为 image / video / music"
+                ));
+            }
+            Ok(collect::CollectSource::Pixabay {
+                query: q.to_string(),
+                kind: kind.to_string(),
+                genre: genre.to_string(),
+                mood: mood.to_string(),
+                duration: duration.to_string(),
+                limit,
+            })
+        }
+        "openverse" => {
+            let q = query
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "openverse 收集须给 --query 搜索词".to_string())?;
+            Ok(collect::CollectSource::Openverse {
+                query: q.to_string(),
+                limit,
+            })
+        }
+        "direct" | "ytdlp" => {
+            let u = url
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| format!("{from} 收集须给 --url 链接"))?;
+            let plat = if !platform.is_empty() {
+                platform.to_string()
+            } else if u.contains("x.com") || u.contains("twitter.com") {
+                "x".to_string()
+            } else if u.contains("youtube.com") || u.contains("youtu.be") {
+                "youtube".to_string()
+            } else {
+                return Err(
+                    "链接来源平台推断不出，请用 --platform 指定（x / youtube / …，D40 枚举值）"
+                        .to_string(),
+                );
+            };
+            if from == "direct" {
+                Ok(collect::CollectSource::Direct {
+                    url: u.to_string(),
+                    platform: plat,
+                    page_url: page_url.to_string(),
+                })
+            } else {
+                Ok(collect::CollectSource::YtDlp {
+                    url: u.to_string(),
+                    platform: plat,
+                })
+            }
+        }
+        other => Err(format!(
+            "来源 `{other}` 不合法，应为 pixabay / openverse / direct / ytdlp"
+        )),
     }
 }
 

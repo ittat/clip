@@ -545,9 +545,9 @@ cost = (
 ```yaml
 - id: gen:img.S2.1
   kind: image
-  spec: {subject: 废弃的工厂, framing: 远景}
+  spec: {subject: 废弃的工厂, framing: 远景, aspect: 16:9, dur: fill}
   style: @theme            # 风格来自主题包，不写在提示词里
-  slot: {aspect: 16:9, dur: fill}
+  slot: S2.b1.visual[1]    # slot 只表示目标（装进哪个槽位），约束进 spec
   variants: 3
   pick: 2
 ```

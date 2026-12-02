@@ -33,6 +33,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use core_collab::generate;
 use core_model::{estimate_words, split_words, spoken_text, FLICKS_PER_SECOND};
 use core_store::{load, write_tts_lock, SourceSet};
 use serde::{Deserialize, Serialize};
@@ -682,26 +683,25 @@ pub fn wav_duration_flicks(wav: &[u8]) -> Result<i64, String> {
     i64::try_from(flicks).map_err(|_| "音频太长，时长溢出".to_string())
 }
 
-/// FNV-1a 64：缓存指纹用，确定性哈希，不依赖 Rust 版本。
-fn fnv_mix(mut h: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
 /// 缓存指纹：模型 + 音色 + 语速 + 口语文本。文本或声音包变了就重新合成。
 /// 公开给考试断言用（ResynthNeeded：锁哈希与当前指纹比对）。
+///
+/// 实现是 `core_collab::generate::fingerprint` 的 TTS 特化（C-M3 D3/D11：先抽②的指纹，
+/// 只搬运、不改写行为）。委托方式：kind 固定 `"tts"`、desc 是口语文本、params 是
+/// `"{voice}\n{rate_bits}"`（声音包名 + 语速位模式的十进制文本）、模型即 `model`、
+/// TTS 指纹保持抽取前的逐字节混合顺序（model → voice → rate_bits 原始字节 → spoken），
+/// 指纹值一字不改（D4：已锁定的旧锁文件必须继续命中；一次值变会让真实工程的锁全部失配、
+/// 触发重新合成）。通用指纹是新 kind 用的另一套（字段顺序与分隔口径不同），两者各有主人，
+/// 不强行合一——抽取共享的是 FNV-1a 核心（`generate::fnv_mix`），不是混合顺序。
 pub fn fingerprint(model: &str, voice: &str, rate_bits: u64, spoken: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    h = fnv_mix(h, model.as_bytes());
-    h = fnv_mix(h, b"\n");
-    h = fnv_mix(h, voice.as_bytes());
-    h = fnv_mix(h, b"\n");
-    h = fnv_mix(h, &rate_bits.to_be_bytes());
-    h = fnv_mix(h, b"\n");
-    h = fnv_mix(h, spoken.as_bytes());
+    h = generate::fnv_mix(h, model.as_bytes());
+    h = generate::fnv_mix(h, b"\n");
+    h = generate::fnv_mix(h, voice.as_bytes());
+    h = generate::fnv_mix(h, b"\n");
+    h = generate::fnv_mix(h, &rate_bits.to_be_bytes());
+    h = generate::fnv_mix(h, b"\n");
+    h = generate::fnv_mix(h, spoken.as_bytes());
     format!("{model}:{h:016x}")
 }
 
@@ -746,6 +746,12 @@ pub fn similarity_permille(a: &str, b: &str) -> i64 {
 /// 锁文件（locks/tts.lock.json）的读写形状。字段顺序与仓库里现有的
 /// 锁文件一致（entries 在前、format 在后；条目里 audio、dur、hash、words
 /// 在前，新字段追加在后），未动过的条目重写后逐字节不变。
+///
+/// 注意：这里没有复用 `core_collab::generate::LockRecord`（C-M3 D3 的抽取本想升成
+/// 通用锁记录读写，但复用会改格式）：TTS 条目除 fingerprint 外还带词级时间（words）、
+/// 反向检查结果（asr_permille）与估算标记（words_estimated），这些没有通用记录里的位置；
+/// 把 LockRecord 嵌进条目会改变序列化形状、破坏“未动条目逐字节不变”（设计 D4）。
+/// 所以锁读写保持现状；LockRecord 只作为以后新 kind 的锁记录类型（见 generate.rs 的注释）。
 #[derive(Serialize, Deserialize)]
 struct LockFile {
     entries: BTreeMap<String, LockEntry>,
@@ -1394,6 +1400,16 @@ mod tests {
         assert_ne!(
             a,
             fingerprint(MIMO_TTS_MODEL, "小吴", 1.0f64.to_bits(), "你好")
+        );
+    }
+
+    #[test]
+    fn fingerprint_keeps_old_values() {
+        // D4：抽取后指纹值一字不改。期望值由旧算法（model → voice → rate_bits 原始字节
+        // → spoken，FNV-1a 64）独立算出并钉死；旧锁文件靠它继续命中。
+        assert_eq!(
+            fingerprint(MIMO_TTS_MODEL, "茉莉", 1.0f64.to_bits(), "你好世界"),
+            "mimo-v2.5-tts:ca2a7bfd60379dda"
         );
     }
 
