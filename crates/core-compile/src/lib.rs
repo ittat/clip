@@ -52,7 +52,20 @@ pub fn compile(src: &SourceSet) -> Result<BuildOutput, CompileError> {
     } else {
         Status::Ok
     };
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<Value> = p
+        .warnings
+        .iter()
+        .map(|w| {
+            json!({
+                "code": w.code,
+                "file": w.file,
+                "at": w.at,
+                "message": w.message,
+            })
+        })
+        .collect();
+    // U4：load 时的警告（`{gen:}` 漂移等）先进报告 warnings——load 在 assemble
+    // 之前发生，顺序上排前面；通道就是报告已有的 warnings 数组，不另造输出面。
     let asm = assemble(&p, &out, &mut warnings);
     let report = report(&p, &input, &out, status, warnings, &asm);
     let timeline = asm.timeline;
@@ -1070,6 +1083,38 @@ fn assemble(p: &Project, out: &SolveOutput, warnings: &mut Vec<Value>) -> Assemb
             continue;
         };
         for fc in &f.clips {
+            // U4 ③：冻结段的画面以 frozen JSON 为准；但 content.yaml 里的 visual
+            // 引用若在冻结后被改（换了镜头/删了槽位），恢复出的 shot 与快照里的
+            // src 就对不上了——画面本身不变（仍按快照输出），只记一条 warning，
+            // 不静默（音乐不进 frozen、按 D-10 仍读 live 引用，这里只查 V1/V2）。
+            if fc.track == "V1" || fc.track == "V2" {
+                match shot_of_clip.get(&fc.id) {
+                    Some(shot) => {
+                        let src = &p.media.shots[shot].src;
+                        if src != &fc.src {
+                            warnings.push(json!({
+                                "code": "frozen_visual_changed",
+                                "clip": fc.id,
+                                "shot": shot.as_str(),
+                                "message": format!(
+                                    "冻结段的画面引用已改动（{} 现在指向 {}，冻结快照里是 {}），画面仍以冻结快照为准",
+                                    fc.id, shot.as_str(), fc.src
+                                ),
+                            }));
+                        }
+                    }
+                    None => {
+                        warnings.push(json!({
+                            "code": "frozen_visual_missing",
+                            "clip": fc.id,
+                            "message": format!(
+                                "冻结段的画面引用已被删（{} 在 content.yaml 里找不到对应 visual 槽位），画面仍以冻结快照为准",
+                                fc.id
+                            ),
+                        }));
+                    }
+                }
+            }
             clips.push(Clip {
                 id: fc.id.clone(),
                 origin: fc.origin.clone(),
@@ -2800,6 +2845,302 @@ mod tests {
             .map(|o| o["shot"].as_str().unwrap())
             .collect();
         assert_eq!(opts, cands);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- U4：`{gen:}` 引用进 content.yaml ----
+
+    fn min_explainer_path() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden/fixtures/min_explainer")
+    }
+
+    /// generators.yaml（U4 夹具）：三条视频 gen + 一条音乐 gen。
+    /// gen:vid.S2.3 → shot:A.2 只供冻结后改引用用（src 与 B.2 不同），平时无人引用。
+    fn gen_tables_yaml() -> String {
+        "format: 1\ngenerators:\n  - id: gen:vid.S2.1\n    kind: video\n    status: library_hit\n    candidate: shot:B.2\n    lock_ref: locks/generate.lock.json#gen:vid.S2.1\n  - id: gen:vid.S2.2\n    kind: video\n    status: library_hit\n    candidate: shot:B.3\n    lock_ref: locks/generate.lock.json#gen:vid.S2.2\n  - id: gen:vid.S2.3\n    kind: video\n    status: library_hit\n    candidate: shot:A.2\n    lock_ref: locks/generate.lock.json#gen:vid.S2.3\n  - id: gen:mus.S2\n    kind: music\n    status: library_hit\n    candidate: M1\n    lock_ref: locks/generate.lock.json#gen:mus.S2\nplaceholders: []\n"
+            .to_string()
+    }
+
+    /// 锁文件（U4 夹具）：entry_hash 按当前库实算（与 `load` 的重算同一函数），
+    /// 错一个字符就会出漂移警告——不要手写哈希。
+    fn gen_lock_json(p: &Project) -> String {
+        use core_store::{entry_hash, LibraryEntry};
+        let h = |entry: LibraryEntry<'_>, id: &str| entry_hash(&entry, id, &p.media);
+        let shot = |id: &str| p.media.shots[&ShotId::parse(id).unwrap()].clone();
+        let vid1 = h(LibraryEntry::Video(&shot("shot:B.2")), "shot:B.2");
+        let vid2 = h(LibraryEntry::Video(&shot("shot:B.3")), "shot:B.3");
+        let vid3 = h(LibraryEntry::Video(&shot("shot:A.2")), "shot:A.2");
+        let mus = h(
+            LibraryEntry::Music(&p.media.music[&MusicId::parse("M1").unwrap()]),
+            "M1",
+        );
+        serde_json::to_string(&json!({
+            "entries": {
+                "gen:vid.S2.1": {"entry_ref": "shot:B.2", "entry_hash": vid1},
+                "gen:vid.S2.2": {"entry_ref": "shot:B.3", "entry_hash": vid2},
+                "gen:vid.S2.3": {"entry_ref": "shot:A.2", "entry_hash": vid3},
+                "gen:mus.S2": {"entry_ref": "M1", "entry_hash": mus}
+            },
+            "format": 1
+        }))
+        .unwrap()
+    }
+
+    /// content.yaml 里直接写的 shot/cue 改成 `{gen:}` 引用（其余一字不动）。
+    fn gen_content_yaml(text: &str) -> String {
+        text.replace(
+            "{shot: \"shot:B.2\", role: b-roll, fit: fill, from: \"n:S2.1.w5\"}",
+            "{gen: \"gen:vid.S2.1\", role: b-roll, fit: fill, from: \"n:S2.1.w5\"}",
+        )
+        .replace(
+            "{shot: \"shot:B.3\", role: b-roll, fit: fill}",
+            "{gen: \"gen:vid.S2.2\", role: b-roll, fit: fill}",
+        )
+        .replace(
+            "music: {cue: M1, fit: bars}",
+            "music: {gen: \"gen:mus.S2\", fit: bars}",
+        )
+    }
+
+    /// 内存夹具：min_explainer + `{gen:}` 引用 + 表 + 锁（不落盘）。
+    fn gen_src() -> SourceSet {
+        let base = SourceSet::read_dir(&min_explainer_path()).unwrap();
+        let p = core_store::load(&base).unwrap();
+        let mut src = base;
+        let content = gen_content_yaml(src.get("content.yaml").unwrap());
+        src.insert("content.yaml", content);
+        src.insert("generators.yaml", gen_tables_yaml());
+        src.insert("locks/generate.lock.json", gen_lock_json(&p));
+        src
+    }
+
+    fn warnings_of(build: &BuildOutput) -> Vec<Value> {
+        report_of(build)["warnings"].as_array().unwrap().clone()
+    }
+
+    fn warning_codes(build: &BuildOutput) -> Vec<String> {
+        warnings_of(build)
+            .iter()
+            .filter_map(|w| w["code"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn gen_refs_compile_same_as_direct_shot_and_cue() {
+        // `{gen:}` 与直接写 shot/cue 编译出同一份时间线与报告（同一条下游路径）。
+        let base = SourceSet::read_dir(&min_explainer_path()).unwrap();
+        let direct = compile(&base).unwrap();
+        let out = compile(&gen_src()).unwrap();
+        assert_eq!(out.status, direct.status);
+        assert_eq!(
+            out.files[TIMELINE], direct.files[TIMELINE],
+            "时间线须逐字节相同"
+        );
+        assert_eq!(out.files[REPORT], direct.files[REPORT], "报告须逐字节相同");
+        assert!(warning_codes(&out).is_empty(), "无漂移时不应有警告");
+    }
+
+    #[test]
+    fn gen_unresolved_refuses_compile() {
+        let mut src = gen_src();
+        // 锁文件删掉、lock_ref 全改回 null：引用还在，锁没了。
+        src.insert(
+            "generators.yaml",
+            gen_tables_yaml().replace("locks/generate.lock.json#", "null #"),
+        );
+        let err = compile(&src).unwrap_err();
+        let CompileError::Load(errs) = err else {
+            panic!("应为加载错误：{err:?}");
+        };
+        assert!(
+            errs.0.iter().any(|e| e.message.contains("gen:vid.S2.1")
+                && e.message.contains("还没锁定")
+                && e.fix.as_deref().unwrap_or("").contains("clip execute")),
+            "{errs}"
+        );
+    }
+
+    #[test]
+    fn gen_drift_warning_reaches_report_but_timeline_unchanged() {
+        let base = SourceSet::read_dir(&min_explainer_path()).unwrap();
+        let direct = compile(&base).unwrap();
+        let mut src = gen_src();
+        // video 的哈希故意写错（库条目已变），music 的不动。
+        let p = core_store::load(&base).unwrap();
+        let mut lock: Value = serde_json::from_str(&gen_lock_json(&p)).unwrap();
+        lock["entries"]["gen:vid.S2.1"]["entry_hash"] = json!("0000000000000000");
+        lock["entries"]["gen:vid.S2.2"]["entry_hash"] = json!("0000000000000000");
+        src.insert("locks/generate.lock.json", lock.to_string());
+        let out = compile(&src).unwrap();
+        assert_eq!(
+            out.files[TIMELINE], direct.files[TIMELINE],
+            "漂移不改时间线"
+        );
+        let codes = warning_codes(&out);
+        assert_eq!(
+            codes,
+            vec![
+                "gen_entry_drifted".to_string(),
+                "gen_entry_drifted".to_string()
+            ],
+            "两条漂移的 video 各记一条 warning，music 不漂移不记：{codes:?}"
+        );
+        let warnings = warnings_of(&out);
+        let msgs: Vec<&str> = warnings
+            .iter()
+            .map(|w| w["message"].as_str().unwrap())
+            .collect();
+        assert!(msgs.iter().all(|m| m.contains("继续用锁定的旧版引用")));
+    }
+
+    /// 往临时目录写 U4 夹具（content.yaml 的 `{gen:}` 引用 + 表 + 锁）。
+    fn write_gen_fixture(dir: &std::path::Path) {
+        let src = SourceSet::read_dir(dir).unwrap();
+        let p = core_store::load(&src).unwrap();
+        let content = gen_content_yaml(src.get("content.yaml").unwrap());
+        std::fs::write(dir.join("content.yaml"), content).unwrap();
+        std::fs::write(dir.join("generators.yaml"), gen_tables_yaml()).unwrap();
+        std::fs::write(dir.join("locks/generate.lock.json"), gen_lock_json(&p)).unwrap();
+    }
+
+    /// 时间线里找一个冻结片段（按 id），返回 (src, src_in, src_out, rec_in, rec_out)。
+    /// 时间线片段没有 shot 字段——恢复出的 shot 映射只在锚点解析内部用，
+    /// 可见的只有画面几何与 `frozen_visual_changed` 警告。
+    fn frozen_clip(timeline: &Value, id: &str) -> (String, i64, i64, i64, i64) {
+        for (_, list) in timeline["tracks"].as_object().unwrap() {
+            for c in list.as_array().unwrap() {
+                if c["id"] == id {
+                    return (
+                        c["src"].as_str().unwrap().to_string(),
+                        c["src_in"].as_i64().unwrap(),
+                        c["src_out"].as_i64().unwrap(),
+                        c["rec_in"].as_i64().unwrap(),
+                        c["rec_out"].as_i64().unwrap(),
+                    );
+                }
+            }
+        }
+        panic!("时间线里找不到冻结片段 {id}：{timeline}");
+    }
+
+    #[test]
+    fn frozen_section_with_gen_freezes_without_gen_refs() {
+        // 冻结时 `{gen:}` 已解析进快照：frozen JSON 里没有任何 gen 引用。
+        let dir = fixture_copy("gen-frozen");
+        write_gen_fixture(&dir);
+        let src = SourceSet::read_dir(&dir).unwrap();
+        let (name, bytes) = freeze(&src, "S2").unwrap();
+        assert_eq!(name, "frozen/S2.json");
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            !text.contains("gen:"),
+            "冻结快照里不应有 {{gen:}} 引用：{text}"
+        );
+        assert!(text.contains("media/b.mp4"), "快照存的是已解析的片段 src");
+        std::fs::create_dir_all(dir.join("frozen")).unwrap();
+        std::fs::write(dir.join(&name), &text).unwrap();
+        // 冻结后重编：冻结段原样输出，无警告（状态与冻结前一致即可，不另断言）。
+        let out = compile(&SourceSet::read_dir(&dir).unwrap()).unwrap();
+        assert!(warning_codes(&out).is_empty(), "{:?}", warnings_of(&out));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn freeze_with_unresolved_gen_is_rejected() {
+        // 冻结时解析失败 → freeze 拒绝并报清（不产出半截快照）。
+        let dir = fixture_copy("gen-frozen-unresolved");
+        write_gen_fixture(&dir);
+        let path = dir.join("generators.yaml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("locks/generate.lock.json#", "null #")).unwrap();
+        let src = SourceSet::read_dir(&dir).unwrap();
+        let err = freeze(&src, "S2").unwrap_err();
+        let CompileError::Load(errs) = err else {
+            panic!("应为加载错误：{err:?}");
+        };
+        assert!(
+            errs.0.iter().any(|e| e.message.contains("还没锁定")),
+            "{errs}"
+        );
+        assert!(!dir.join("frozen/S2.json").exists(), "拒绝时不写快照");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frozen_section_gen_edit_warns_and_keeps_frozen_picture() {
+        // 冻结后把 content.yaml 里 S2.b1 visual[1] 的 gen 引用改成另一条
+        // 已锁定的 gen（shot:A.2，src 是 media/a.mp4，与快照的 media/b.mp4 不同）：
+        // 画面仍以冻结快照为准（src/时间不变），只记一条 warning；恢复出的
+        // shot 映射跟改动走（快照里不存 shot id，这是既有机制，见 U4 ③）。
+        let dir = fixture_copy("gen-frozen-edit");
+        write_gen_fixture(&dir);
+        let src = SourceSet::read_dir(&dir).unwrap();
+        let (name, bytes) = freeze(&src, "S2").unwrap();
+        std::fs::create_dir_all(dir.join("frozen")).unwrap();
+        std::fs::write(dir.join(&name), &bytes).unwrap();
+        let before = compile(&SourceSet::read_dir(&dir).unwrap()).unwrap();
+        let timeline_before: Value = serde_json::from_slice(&before.files[TIMELINE]).unwrap();
+        let clip_before = frozen_clip(&timeline_before, "S2.b1/visual[1]");
+        assert_eq!(clip_before.0, "media/b.mp4");
+
+        let path = dir.join("content.yaml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            text.replace(
+                "{gen: \"gen:vid.S2.1\", role: b-roll, fit: fill, from: \"n:S2.1.w5\"}",
+                "{gen: \"gen:vid.S2.3\", role: b-roll, fit: fill, from: \"n:S2.1.w5\"}",
+            ),
+        )
+        .unwrap();
+        let after = compile(&SourceSet::read_dir(&dir).unwrap()).unwrap();
+        let timeline_after: Value = serde_json::from_slice(&after.files[TIMELINE]).unwrap();
+        let clip_after = frozen_clip(&timeline_after, "S2.b1/visual[1]");
+        assert_eq!(
+            clip_after, clip_before,
+            "冻结画面（src/时间）不受 content.yaml 改动影响"
+        );
+        assert!(
+            warning_codes(&after).contains(&"frozen_visual_changed".to_string()),
+            "改动须记 warning：{:?}",
+            warnings_of(&after)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frozen_section_visual_slot_deleted_warns() {
+        // 冻结后删掉 S2.b1 visual[1] 槽位：快照仍按旧画面输出，记一条 warning
+        // （shot 恢复映射丢了，锚点解析会受影响，不能静默）。
+        let dir = fixture_copy("gen-frozen-deleted");
+        write_gen_fixture(&dir);
+        let src = SourceSet::read_dir(&dir).unwrap();
+        let (name, bytes) = freeze(&src, "S2").unwrap();
+        std::fs::create_dir_all(dir.join("frozen")).unwrap();
+        std::fs::write(dir.join(&name), &bytes).unwrap();
+        let path = dir.join("content.yaml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        // 只删 visual[1] 这一项（行尾注释留着当空行注释，YAML 仍合法）。
+        std::fs::write(
+            &path,
+            text.replace(
+                "      - {gen: \"gen:vid.S2.1\", role: b-roll, fit: fill, from: \"n:S2.1.w5\"}",
+                "",
+            ),
+        )
+        .unwrap();
+        // ov1/ov2 的 target 就是 visual[1]：删槽位本就会让它们校验失败，
+        // 这里只测冻结警告，把补丁先清掉以隔离。
+        std::fs::write(dir.join("overrides.yaml"), "{}\n").unwrap();
+        let out = compile(&SourceSet::read_dir(&dir).unwrap()).unwrap();
+        let timeline: Value = serde_json::from_slice(&out.files[TIMELINE]).unwrap();
+        let clip = frozen_clip(&timeline, "S2.b1/visual[1]");
+        assert_eq!(clip.0, "media/b.mp4", "删槽位也不改冻结画面");
+        assert!(
+            warning_codes(&out).contains(&"frozen_visual_missing".to_string()),
+            "删槽位须记 warning：{:?}",
+            warnings_of(&out)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -397,15 +397,43 @@ narration 式的“引用层”可改。执行后写两处：
 1. `generators.yaml` 新增一条（id 按 §4.3 的 `gen:` 口径：`gen:img.S2.1`、`gen:vid.S2.1`、
    `gen:mus.S2`）：kind、spec、style、slot（目标）、variants、pick、解析产物（指纹、包 id、成本预估）、
    锁记录指针。
-2. `content.yaml` 对应槽位写引用：image/video 的 visual 槽位写 `{gen: gen:img.S2.1}`；music 的
-   music 槽位写 `{gen: gen:mus.S2}`（或沿用现有 `music: {cue: …}` 形状，引用 gen id——**待实现阶段
-   核实** content.yaml 里 music 槽位能否挂 gen 引用，见 U4）。
+2. `content.yaml` 对应槽位写引用：image/video 的 visual 槽位写 `{gen: gen:img.S2.1}` /
+   `{gen: gen:vid.S2.1}`；music 的 music 槽位写 `{gen: gen:mus.S2}`（D84：与 visual
+   平行的独立键，不沿用 `{cue: …}` 形状塞 gen id——`cue` id（如 `M1`）与 gen id
+   （如 `gen:mus.S2`）是两个命名空间，塞进同一个键要靠前缀猜，违反原则⑦）。
+
+   读侧边界（U4 核实后定，见 U24）：visual 槽位的 `{gen:}` 只接受锁向 video 镜头
+   （`shot:…`）的引用；锁向图片条目（`img:…`）的引用 load 时拒绝并报清——编译模型里
+   `Visual` 只认 `ShotId`，没有图片轨，把图片硬塞进镜头 id 是编造（原则⑦）。图片进时间线
+   是另一个 lane 的事，不在本 lane 另造编译路径。
 
 **D22——`Generate` 写 `generators.yaml`（源描述是事实）与 `content.yaml` 的引用（选择是事实），
 不直接写锁文件、不调网络、不生成字节。** 真正的生成/查找与锁定由 `clip resynth` 的通用化版本
 （或同等手动触发命令）执行，与 tts 的分工完全一致：`Generate` 是意图决策，执行是另一条命令。
 原则⑤、①：锁文件只记真实生成/查找结果，变更集不写锁——resynth 文件头注释的口径，升成通用规则；
 换声音/选素材是意图决策，合成/查找是执行——决策与执行分开。
+
+**D85——`{gen:}` 引用在 `load()` 时解析（U4 ②，已定 2026-12-02）：** `load()` 把 `{gen:}`
+解析成 `ShotId`/`MusicId` 再进模型，`compile` 只认真实 id、不再解析一次（原则⑤：gen→条目
+这条事实只有一个主人；compile 时再查 generators.yaml + 锁文件会让两处各解析一次）。
+解析链：generators.yaml 条目的 `lock_ref` 指针（`locks/generate.lock.json#<gen: id>`）
+→ 锁记录 → 锁记录的 `entry_ref`（锁定的库条目 id；解析以它为准，不以条目的 `candidate`
+为准——`candidate` 是 commit 时的挑选，锁才是锁定后的事实）→ 库表（visual 只查 shots，
+music 只查 music）。读盘口径：`SourceSet` 已有 `generators.yaml`（复用，不另发明 loader）；
+`locks/generate.lock.json` 补进 `SOURCE_FILES`（最小的读入口，只读不写——写锁仍是
+`clip execute` 的事）。懒读：只有 content.yaml 里真有 `{gen:}` 键时才读这两份文件，
+没有的工程行为一字节不变。锁链缺任一环都拒绝编译并报清（gen id 不存在 / 未锁定 /
+锁文件缺失 / 锁记录缺失 / 条目已删 / 指针格式不对），不静默当成普通镜头/配乐用——占位是
+generators.yaml 里的状态、由 execute 写，load 不写占位；`{gen:}` 与 `shot:`/`cue:` 混写
+（同一槽位两个键都给了）同样拒绝，不猜。`clip execute` 例外：它只读库（`p.media`），
+不消费节拍，且它正是生产锁的命令——严格解析会死锁（锁还没造出来，load 先拒绝），所以它
+走 `load_for_execute` 跳过 `{gen:}` 解析；跳过时槽位保留（补丁/规则按槽位寻址），shot/cue
+填结构占位 id（候选条目；候选不可用时取库里第一条；库是空的才删槽位），占位只保结构、
+绝不能当成解析结果用。模型里的 `Visual`/`MusicUse` 不变，仍是 `ShotId`/`MusicId`；
+`{gen:}` 解析出的就是真实 id，走与直接写 `shot:`/`{cue:}` 完全相同的下游路径，不另造编译路径。
+`entry_hash` 的规范化文本与哈希函数从 `clip execute` 原样搬进 `core-store`
+（`entry_hash.rs`，唯一主人；哈希核改用 `canon::fnv1a64`，与 `generate::fnv_mix`
+同一算法同一输出），execute 与 load 调同一个函数。原则⑤、⑦。
 
 **执行命令 `clip execute`（U22 已定，2026-12-02 落地）**：上面说的“同等手动触发命令”就是它。
 
@@ -483,6 +511,20 @@ narration 式的“引用层”可改。执行后写两处：
 跟随新版 / 重新挑选]，默认继续用旧版（惯性，design.md §5.8）；条目被删 → 占位卡（见 §6.1）+
 待决项，编译不阻塞，导出阻塞（见 D27）。
 
+**D86——漂移只记 warning，不阻塞；“继续用旧版引用”的精确含义（U4，已定 2026-12-02）：**
+`load()` 解析 `{gen:}` 时重算当前 `entry_hash` 与锁记录快照比对；不一致 → 记一条 warning
+（`gen_entry_drifted`），编译继续。解析结果不变——仍是锁定的 `entry_ref`，不重新挑选、
+不跟随新版（§5.8 惯性；D24 锁的是引用不是复制，库里没有旧版拷贝可回退，“旧版”就是锁记录
+里的快照与 `entry_ref` 本身）。警告通道：`load` 本来没有 warnings 通道，`compile` 的报告
+已有 `warnings` 数组——复用它，不另造输出面：`Project` 加 `warnings: Vec<LoadWarning>`
+（code/file/at/message，与 `LoadError` 同形但不阻塞），`compile()` 并进报告 `warnings`
+（load 的警告排在 assemble 的警告前面）。锁记录缺 `entry_hash` 时无法判定漂移，另记一条
+`gen_entry_hash_missing` 警告后继续（不报错——快照缺失是锁不完整，不是引用失效）。
+条目被删与漂移不同：被删在 load 阶段拒绝（编译出的时间线会引用不存在的条目，比放过更诚实；
+§5.2 原文“编译不阻塞”指的是占位卡 + 待决项的处置——那是 execute 发现删除时写的
+`stale_ref` 占位卡的口径；load 在编译入口遇到已删的锁定引用，拒绝是诚实的——见 U4 ③的
+核实注记）。原则⑧、§5.8。
+
 **锁记录字段表（U22，2026-12-02 已定）**：锁文件 `locks/generate.lock.json`，与 TTS 锁同族形状
 `{"entries": {"<gen: id>": <记录>}, "format": 1}`，pretty JSON + 末尾换行；`lock_ref` 是
 generators.yaml 条目里的指针字符串 `"locks/generate.lock.json#<gen: id>"`，记录本身只存锁文件里。
@@ -525,6 +567,22 @@ generators.yaml 条目里的指针字符串 `"locks/generate.lock.json#<gen: id>
 原则②、③：图表的意义全在数据里，像素只是执行结果；确定型产出没有“看”的成本，重算免费，
 所以不需要锁产出。
 
+### 5.4 冻结段里的 `{gen:}` 引用（U4 ③，已定 2026-12-02）
+
+**D87——冻结时解析进快照；冻结后改动不生效但要报清。** `frozen/<段落>.json` 存的是冻结时已排
+好的片段（带 `src` 文件路径与来源的已解析片段），不存 `{gen:}` 引用、也不存 shot id——
+`freeze()` = load + compile，冻结时 load 已把 `{gen:}` 解析成真实 id 再进模型（D85 的同一条
+解析路径，不另设冻结专用解析）；冻结时解析失败 → load 报错 → freeze 拒绝并报清（已有行为，
+测试覆盖）。冻结后 content.yaml 里的 gen 引用被人改了：load 仍按同一条路正常解析（原则⑦：
+一个解析路径，不为冻结另造分支），但画面与时间以冻结文件为准——改动不生效。改动可被检出：
+编译的 assemble 阶段把恢复出的镜头的 `src` 与冻结片段存的 `src` 比对——不一致 → 警告
+`frozen_visual_changed`（画面仍是冻结时的）；槽位被删了 → 警告 `frozen_visual_missing`。
+音乐不同：音乐不冻结（D-10），冻结段里的 music 引用仍读 live content.yaml，改动即生效，
+不警告。冻结段解析失败仍拒绝（不是 warn+丢槽位）：`shot_of_clip` 与 `place_music` 要靠
+恢复出的 id 定锚点/放音乐，丢槽位会谎报锚点或丢掉冻结音乐；且冻结 JSON 里不存 shot id，
+load 无法靠“与冻结时 id 比对”发现引用被改过——编译时的 `src` 比对就是可算的版本。
+原则⑦、⑤、⑧。
+
 ## 6. 占位卡与成本预估
 
 ### 6.1 占位卡：何时出现、长什么样
@@ -566,6 +624,19 @@ design.md §10：占位卡是第三种纹理——斜纹 + 虚线边），时长
 导出时遇到未解决的占位卡（`generating` 除外——生成中的导出应等待或明确提示）报阻塞冲突，选项：
 [等生成完] [先导出无占位部分] [删占位改用其他素材]。原则⑧、design.md §11.5：不阻塞人剪辑
 （§8 原文）；占位是未完成的工作，不是错误，所以平时非阻塞、出口处才阻塞。
+
+**D27 残留（U4 lane 交接，2026-12-02）：** 本 lane 没有把任何“未解决”状态记到持久位置——
+未锁定的 gen 引用是 load 阶段的编译错误（不落盘、不进队列），漂移只以 `gen_entry_drifted`
+warning 的形式出现在编译报告 JSON（`build/solve_report.json` 的 `warnings` 数组，code 字段可查）
+里——那是构建产物，不是持久记录。**D27 的出口检查仍只读 generators.yaml 的 placeholders 表**
+（`placeholders_unresolved`），读不到本 lane 的任何状态。唯一需要 D27 定夺的是漂移：编译
+已放行（带警告）、时间线用的是锁定的旧版引用——导出时应不应该因为报告里有 `gen_entry_drifted`
+警告而阻塞？两种口径都可定：① 阻塞（漂移 = 引用已不是最新，出口处问人）；② 不阻塞
+（漂移已按 §5.8 惯性默认处理，出口检查只认 placeholders 表）。选①的话，出口检查要从
+`build/solve_report.json` 的 `warnings` 里读 `gen_entry_drifted`（报告是构建产物，导出时
+可能不存在或过期——须先定报告的时效口径）；选②的话，D27 不用改一行。另：锁后删除在 load
+阶段已拒绝（编译不出时间线），没有新产物可导出——这一路的出口阻塞是天然成立的，不用 D27
+再兜。
 
 ### 6.2 dry-run 成本预估的输出形状
 
@@ -1285,13 +1356,34 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | `music_loudness_uncorrectable_rejected` | 反向检查音乐分支：响度落入不可纠正区间时拒绝进入候选（区间边界用测试内常量）（**已存在**，`generate_check.rs`；另含未测量记 NotMeasured 的断言） |
 | `chart_data_mismatch_rejected` | 反向检查图表分支：回执数据与 spec 任一值不等即拒绝入库并报错（**已存在**，`generate_check.rs`） |
 | `chart_data_match_passes` | 反向检查图表分支：回执与 spec 逐项相等即通过，记录校验结果（**已存在**，`generate_check.rs`） |
-| `entry_hash_is_deterministic_and_sensitive` | 执行命令：锁记录确定性——同一输入两次 entry_hash 相同；换一个条目描述则 entry_hash 变（2026-12-02 执行命令 lane 新增，`execute.rs`） |
+| `entry_hash_is_deterministic_and_sensitive` | 执行命令：锁记录确定性——同一输入两次 entry_hash 相同；换一个条目描述则 entry_hash 变（2026-12-02 执行命令 lane 新增；U4 lane 从 `execute.rs` 搬进 `core-store/entry_hash.rs`，execute 与 load 调同一个函数） |
 | `library_version_is_deterministic_and_sensitive` | 执行命令：同一输入两次 library_version 相同；index 或 images 字节变了则变（2026-12-02 执行命令 lane 新增） |
 | `required_bars_derives_from_duration_and_bpm` | 执行命令：所需小节数从 duration 下限与 BPM 推导（`ceil(分/ (240/bpm))`）；BPM 为 0 时不编数字（2026-12-02 执行命令 lane 新增） |
 | `lock_file_merge_keeps_untouched_entries_byte_stable` | 执行命令：锁文件合并后未动条目逐字节不变（仿 TTS 锁口径；2026-12-02 执行命令 lane 新增） |
 | `geobase_plugin_deterministic_same_bytes` | geo-base 分支 A：同一输入两次渲染字节一致；换 `style_pack` 只换产物不改 `rendered_data` |
 | `geobase_cache_key_covers_inputs` | geo-base 分支 A：`spec`/`style_pack`/`plugin_version` 任一变即缓存失效 |
 | `geobase_not_connected_chart_rejected` | geo-base 分支 B：chart kind 返回 D82 文案全文 + 下一步菜单，不产生产物文件 |
+| `gen_visual_and_music_resolve_to_locked_entries` | U4：`{gen:}` 解析到锁定的库条目（visual → shot，music → cue），`Project` 里就是真实 id（2026-12-02 U4 新增，`core-store/load.rs`） |
+| `gen_resolved_beat_matches_direct_shot_and_cue` | U4：`{gen:}` 解析出的节拍与直接写 `shot:`/`cue:` 的节拍逐字段相同（2026-12-02 U4 新增） |
+| `gen_unlocked_is_rejected_with_execute_hint` | U4：未锁定 gen（`lock_ref` 为 null）拒绝编译，错误含 gen id 与“跑 `clip execute` 锁定”提示（2026-12-02 U4 新增） |
+| `gen_missing_lock_file_is_rejected` | U4：`lock_ref` 已指向锁文件但 `locks/generate.lock.json` 不存在，拒绝并报清（2026-12-02 U4 新增） |
+| `gen_missing_lock_record_is_rejected` | U4：锁文件里没有该 gen id 的记录，拒绝并报清（2026-12-02 U4 新增） |
+| `gen_deleted_entry_is_rejected` | U4：锁记录的 `entry_ref` 指向的库条目已不在库里，拒绝并报清（2026-12-02 U4 新增） |
+| `gen_unknown_id_is_rejected` | U4：generators.yaml 里没有该 gen id，拒绝并报清（2026-12-02 U4 新增） |
+| `gen_mixed_with_shot_or_cue_is_rejected` | U4：`{gen:}` 与 `shot:`/`cue:` 同一槽位混写，拒绝并报清，不猜（2026-12-02 U4 新增） |
+| `gen_image_entry_in_visual_is_rejected` | U4：锁向图片条目（`img:…`）的 `{gen:}` 写进 visual 槽位，拒绝并报清（图片进时间线见 U24；2026-12-02 U4 新增） |
+| `gen_drift_warns_but_compiles_with_locked_entry` | U4：`entry_hash` 变了仍编译通过，报告带 `gen_entry_drifted` warning，时间线仍用锁定的旧版引用（2026-12-02 U4 新增） |
+| `gen_missing_entry_hash_warns_but_compiles` | U4：锁记录缺 `entry_hash` 时无法判定漂移，记 `gen_entry_hash_missing` 警告后继续，不报错（2026-12-02 U4 新增） |
+| `load_for_execute_ignores_unresolved_gen` | U4：未锁定的 gen 引用，严格 load 拒绝，`load_for_execute` 放行；槽位保留，shot/cue 填结构占位 id（候选条目）（2026-12-02 U4 新增） |
+| `generators_yaml_ignored_without_gen_refs` | U4：content.yaml 里没有 `{gen:}` 键时，generators.yaml/锁文件不读——缺文件/坏内容也不影响 load（懒读口径；2026-12-02 U4 新增） |
+| `gen_malformed_generators_yaml_is_rejected` | U4：content.yaml 里有 `{gen:}` 且 generators.yaml 语法损坏，拒绝并报清（2026-12-02 U4 新增） |
+| `gen_refs_compile_same_as_direct_shot_and_cue` | U4：`{gen:}` 编译出的时间线与报告与直接写 `shot:`/`cue:` 的逐字节一致（2026-12-02 U4 新增，`core-compile`） |
+| `gen_unresolved_refuses_compile` | U4：未锁定 gen 引用进 `compile()` 仍拒绝（load 层已拦，编译层回归断言；2026-12-02 U4 新增，`core-compile`） |
+| `gen_drift_warning_reaches_report_but_timeline_unchanged` | U4：漂移 warning 进编译报告，时间线与无漂移时逐字节一致（2026-12-02 U4 新增，`core-compile`） |
+| `frozen_section_with_gen_freezes_without_gen_refs` | U4：含 `{gen:}` 的冻结段，`frozen/<段落>.json` 里不含 `{gen:}` 引用（2026-12-02 U4 新增，`core-compile`） |
+| `freeze_with_unresolved_gen_is_rejected` | U4：冻结时 `{gen:}` 解析失败，freeze 拒绝并报清（2026-12-02 U4 新增，`core-compile`） |
+| `frozen_section_gen_edit_warns_and_keeps_frozen_picture` | U4：冻结后改 content.yaml 里的 gen 引用，画面与时间仍是冻结时的，报告带 `frozen_visual_changed` 警告（2026-12-02 U4 新增，`core-compile`） |
+| `frozen_section_visual_slot_deleted_warns` | U4：冻结后删掉 visual 槽位，报告带 `frozen_visual_missing` 警告（2026-12-02 U4 新增，`core-compile`） |
 
 ### 11.2 集成测试
 
@@ -1310,6 +1402,7 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | `execute_video_entry_deleted_is_stale_ref` | 执行命令：库条目已删 → 拒绝锁定，占位卡 state 改为 `stale_ref`、reason 写“库条目已删”（2026-12-02 执行命令 lane 新增） |
 | `execute_missing_provenance_refused` | 执行命令：锁定时 provenance 缺行 → 拒绝锁定，不编造快照（2026-12-02 执行命令 lane 新增） |
 | `execute_no_generators_yaml_exits_zero` | 执行命令：没有 generators.yaml 的工程退出 0，注明“没有待执行的 generate 条目”（2026-12-02 执行命令 lane 新增） |
+| `gen_refs_execute_then_compile_same_as_direct` | U4：真二进制端到端——`{gen:}` 引用编译前拒绝（未锁定，退出 2 并提示跑 `clip execute`）；execute 锁定后编译通过，时间线与报告与直接写 `shot:`/`cue:` 的对照组逐字节一致，时间线里不含 `gen:`（2026-12-02 U4 新增，`clip/tests/gen_ref_cli.rs`） |
 | `sample_flow_no_handwritten_index` | 阶段级衔接：待定题材的样片从入库到编译到 OTIO 导出全通，`media/index.yaml` 由程序生成（A7 的 CLI 级；题材待定，只断言流程） |
 | `golden_and_unit_still_green` | 质量门：`cargo test` 全过、`golden run` 全过（A8，不新增断言，只作为验收前置） |
 
@@ -1323,10 +1416,43 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 - **U3（图片库能否复用 `recall()`）**：静帧是否以与视频镜头相同的形状进 `media/index.yaml`
   （描述 + 向量 sidecar），还是另建图片索引？影响 `lib-image` 的 `produce` 实现。待实现阶段核实
   （先看图片入库的落地形态再定）。
-- **U4（`generators.yaml` 的加载与 `gen:` 引用 wiring）**：全仓库 grep 无 `generators.yaml` 引用；
-  `content.yaml` 的 visual 槽位现在只认 `shot:`，music 槽位现在是 `{cue: …}` 形状。`{gen: gen:img.S2.1}`
-  引用能否直接挂上去、编译器在哪一步解析它、冻结段里的 gen 引用怎么处理，均待实现阶段核实。
-  D22 只定了“写哪两处”，没定“编译器怎么读”。
+- **U4（已定 2026-12-02）——`{gen:}` 引用怎么进 `content.yaml`、编译器怎么读：**
+  ① 引用落点与形状（D84）：visual 槽位接受独立的 `{gen: <gen-id>}` 键，`shot:` 改为可选；music 槽位
+  接受独立的 `{gen: <gen-id>}` 键，`cue:` 改为可选（与 visual 平行）。同一槽位只许一个：两者都写 →
+  拒绝，两个都不写 → 拒绝。不把 gen id 塞进 `{cue:}`——cue id（如 `M1`）与 gen id（如 `gen:mus.S2`）
+  是两个命名空间，塞进同一个键要靠前缀猜，违反原则⑦。模型里的 `Visual`/`MusicUse` 不变，仍是
+  `ShotId`/`MusicId`；槽位修饰照常，走与直接写 `shot:`/`{cue:}` 完全相同的下游路径。边界：visual 的
+  `{gen:}` 只解析到 video 镜头；锁向图片条目（`img:…`）的引用拒绝并报清（见 U24）。
+  ② 编译器在哪一步解析（D85）：`load()` 时解析（唯一入口），compile 只认真实 id。解析链：
+  generators.yaml 条目的 `lock_ref` 指针 → 锁记录 → 锁记录的 `entry_ref`（以它为准，不以条目的
+  `candidate` 为准）→ 库表。读盘：`SourceSet` 已有 `generators.yaml`（复用）；`locks/generate.lock.json`
+  补进 `SOURCE_FILES`（最小的读入口，只读不写）。懒读：只有 content.yaml 里真有 `{gen:}` 键时才读这两份
+  文件，没有的工程行为一字节不变。锁链缺任一环都拒绝编译并报清（gen id 不存在 / 未锁定 / 锁文件缺失 /
+  锁记录缺失 / 条目已删 / 指针格式不对）；`{gen:}` 与 `shot:`/`cue:` 混写同样拒绝，不猜。漂移
+  （`entry_hash` 变了但条目还在）：不阻塞，默认继续用旧版引用（锁记录快照为准，§5.8），记一条
+  `gen_entry_drifted` warning（D86：`Project.warnings` → 编译报告的 `warnings` 数组；锁记录缺
+  `entry_hash` 时另记 `gen_entry_hash_missing` 警告后继续）。`clip execute` 走 `load_for_execute`
+  跳过 `{gen:}` 解析（它只读库、不消费节拍，且它正是生产锁的命令——严格解析会死锁）；跳过时槽位保留，
+  shot/cue 填结构占位 id（候选条目；候选不可用时取库里第一条；库是空的才删槽位），占位只保结构。
+  ③ 冻结段里的 gen 引用（D87）：冻结时解析进快照（`freeze()` = load + compile，同一条解析路径；
+  `frozen/<段落>.json` 不存 `{gen:}` 引用、也不存 shot id）；冻结时解析失败 → load 报错 → freeze
+  拒绝并报清。冻结后 content.yaml 里的 gen 引用被人改了：load 仍正常解析，但画面与时间以冻结文件为准、
+  改动不生效；编译的 assemble 阶段把恢复出的镜头的 `src` 与冻结片段存的 `src` 比对——不一致 → 警告
+  `frozen_visual_changed`；槽位被删了 → 警告 `frozen_visual_missing`。音乐不冻结（D-10），冻结段里的
+  music 引用仍读 live content.yaml，改动即生效，不警告。冻结段解析失败仍拒绝（不是 warn+丢槽位）：
+  `shot_of_clip` 与 `place_music` 要靠恢复出的 id 定锚点/放音乐，丢槽位会谎报锚点或丢掉冻结音乐。
+  未采纳的建议（留档）：任务原文“冻结期间 content.yaml 里的 gen 引用不再重复解析”——未采纳：load 只有
+  一条解析路径，冻结段 load 也要走它（原则⑦）；冻结文件本身已保证画面不改，不另设冻结专用分支。
+  §5.2 原文“条目被删 → 占位卡 + 待决项，编译不阻塞”与本 lane 的“load 阶段拒绝”看似冲突，实为两条口径：
+  前者是 execute 发现删除时写 `stale_ref` 占位卡的处置（见 §6.1），后者是编译入口遇到已删的锁定引用时
+  的诚实拒绝。本 lane 不做：Generate 仍不写 content.yaml 的 `{gen:}` 引用（`apply_generate` 有意推迟，
+  引用现阶段手写，后一个 lane 再接写侧）；D27 的导出阻塞 hook 不在本 lane（见 D27 残留）。
+- **U24（未决）——图片条目怎么进 visual 槽位 / 图片进时间线：** U4 核实发现：visual 的 `{gen:}` 只解析
+  到 video 镜头，锁向图片条目（`img:…`）的引用目前 load 时拒绝（`Visual` 只认 `ShotId`，编译没有图片轨，
+  `compile` 从不读 `p.media.images`）。要让图片进时间线，得先定：图片槽位是 visual 里的新 kind
+  （仍走 `Visual` 但 `shot` 改为可空 + 另存 image id），还是另起一种槽位；图片时长从哪来（`dur` 字段、
+  默认时长、还是 `from`/`len` 换算）；冻结 JSON 与 `shot_of_clip` 怎么对待图片片段。原则依据待定——
+  找不到 §1 依据前先停下，不硬编。
 - **U5（Lyria 3 Pro 的 SynthID 不可闻水印与成片“不带 AI 标识”口径的关系）**：调研文档只确认了
   “每条音轨带不可闻 SynthID 水印”；Veo 3.1 的可见水印已被调研明确标为“与用户成片不带 AI 标识的口径冲突，
   须用户定夺”，Lyria 的不可闻水印是否同样冲突，由用户定夺，不在本文定。
@@ -1402,8 +1528,10 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
    同步更新那三条。
 3. **§3.1“只引用，不复制”的澄清**：U19 的结果出来后，按结论修订（要么明确该规则只约束层间引用，
    要么把媒体入库的复制口径写进 §3.2 工程目录）。
+4. **§3.2 工程目录加一行**（U4，2026-12-02）：`locks/generate.lock.json`——`clip execute`
+   写的生成锁文件，`load()` 读它解析 `{gen:}` 引用（只读不写；写锁仍是 execute 的事）。
 
-## 附：决策编号一览（D1–D83）
+## 附：决策编号一览（D1–D87）
 
 | 编号 | 决策（一句话） | 原则依据 |
 |---|---|---|
@@ -1490,6 +1618,10 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | D81 | 接插件不改变其它 kind 的路径 | ⑦ |
 | D82 | 不接时 chart kind 拒绝文案 + 下一步菜单 | ⑧、D75 |
 | D83 | 不接不影响已锁定的其它素材 | §8、⑤ |
+| D84 | music 槽位用独立 `{gen:}` 键，不塞进 `{cue:}`（两个命名空间） | ⑦、§4.4 |
+| D85 | `{gen:}` 在 `load()` 时解析，compile 只认真实 id；懒读表；`clip execute` 走 `load_for_execute` 跳过解析 | ⑤、⑦、§4.4 |
+| D86 | 漂移只记 warning（`Project.warnings` → 报告 `warnings`），默认继续用旧版引用；锁缺 `entry_hash` 另记警告后继续 | ⑧、§5.8、§5.2 |
+| D87 | 冻结时解析进快照；冻结后改 gen 引用不生效，编译时 `src` 比对报 `frozen_visual_changed` / `frozen_visual_missing`；音乐仍读 live | ⑦、⑤、⑧、§5.4 |
 
 
 
