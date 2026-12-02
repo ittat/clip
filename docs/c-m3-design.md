@@ -625,16 +625,39 @@ design.md §10：占位卡是第三种纹理——斜纹 + 虚线边），时长
 [等生成完] [先导出无占位部分] [删占位改用其他素材]。原则⑧、design.md §11.5：不阻塞人剪辑
 （§8 原文）；占位是未完成的工作，不是错误，所以平时非阻塞、出口处才阻塞。
 
-**D27 残留（U4 lane 交接，2026-12-02）：** 本 lane 没有把任何“未解决”状态记到持久位置——
+**D27 接线（2026-12-02 D27 lane）：** 出口检查只读 `generators.yaml` 的 placeholders 表，
+唯一入口 `core_collab::placeholders_unresolved`（原则⑤）；共用 `crates/clip/src/export_guard.rs`
+的 `ExportGate`（Open / Blocked / Waiting），CLI 与 Web 同一个 gate、同一种 JSON 形状（原则⑦）。
+检查点在编译成功后、写盘前：CLI `clip export` 在 `export_cmd` 里 compile 成功后、写 `build/` 前拦；
+Web `GET /api/export` 在 `export_route` 里 compile 成功后、`export_bytes` 前拦。编不过的工程仍按
+既有口径报格式错误（CLI 退出 2、Web 500），不被本检查盖掉——未锁定的 gen 引用进不了 compile
+（load 阶段直接拒绝），gate 拦到的都是还没接进 `content.yaml` 的未完成工作。
+- 阻塞（任一张 `library_miss` / `stale_ref`）：CLI 默认退出码 1（`EXIT_CONFLICT`，仓库既有的
+  “业务拒绝”类退出码，见 `main.rs` 头注释）；`--json` 输出 `{"status": "export_blocked",
+  "code": "unresolved_placeholders", "message", "fix", "unresolved": […], "options": […]}`；
+  Web 返回 409 Conflict + 同形状 JSON（`status`/`code`/`message`/`fix` 与 `Reject::to_json`
+  同键），不带 `Content-Disposition` 下载头、不冒充 octet-stream。报错列出每张卡的 id、kind、state、
+  spec_summary、fallback，再给三个选项。
+- 等待（只有 `generating`）：同样拦下（CLI 退出 1、Web 409），但文案不叫“阻塞”，叫“正在生成中，
+  导出请等生成完”；JSON 的 `status` 为 `export_waiting`、`code` 为 `generation_in_progress`。
+  `generating` 与 `library_miss`/`stale_ref` 混在一起时按阻塞算，不按等待算。
+- 放行：`clip export --exclude-unresolved <工程>`（显式 flag 才放行，不默认、不静默）。放行时导出的
+  OTIO 就是当前编译出的时间线本身：未锁定的 gen 引用进不了 compile，占位槽位本来就不在时间线里，
+  所以不剔除、不留空；flag 只是人对“还有未完成的工作”的显式确认。Web 侧没有等价 flag（GET 下载
+  无处传 flag），要放行走 CLI。
+- 考试路径不接 hook：`exam.rs` 从不调 `otio::export_bytes`、不写 `export.otio`，没有导出出口。
+
+**D27 残留（U4 lane 交接，2026-12-02；已结，2026-12-02 D27 lane）：** 本 lane 没有把任何“未解决”状态记到持久位置——
 未锁定的 gen 引用是 load 阶段的编译错误（不落盘、不进队列），漂移只以 `gen_entry_drifted`
 warning 的形式出现在编译报告 JSON（`build/solve_report.json` 的 `warnings` 数组，code 字段可查）
 里——那是构建产物，不是持久记录。**D27 的出口检查仍只读 generators.yaml 的 placeholders 表**
-（`placeholders_unresolved`），读不到本 lane 的任何状态。唯一需要 D27 定夺的是漂移：编译
-已放行（带警告）、时间线用的是锁定的旧版引用——导出时应不应该因为报告里有 `gen_entry_drifted`
-警告而阻塞？两种口径都可定：① 阻塞（漂移 = 引用已不是最新，出口处问人）；② 不阻塞
-（漂移已按 §5.8 惯性默认处理，出口检查只认 placeholders 表）。选①的话，出口检查要从
-`build/solve_report.json` 的 `warnings` 里读 `gen_entry_drifted`（报告是构建产物，导出时
-可能不存在或过期——须先定报告的时效口径）；选②的话，D27 不用改一行。另：锁后删除在 load
+（`placeholders_unresolved`），读不到本 lane 的任何状态。漂移口径已定，选②——不阻塞
+（用户 2026-12-02 点选，D27 lane 结掉本残留）：编译已放行（带警告）、时间线用的是锁定的旧版
+引用，导出时不因为报告里有 `gen_entry_drifted` 警告而阻塞。理由：漂移在编译时已按 §5.8 惯性
+默认处理，导出的时间线就是锁定版本，一致；出口检查只认 placeholders 表，不读构建产物
+`build/solve_report.json`，不引入报告时效口径。①（阻塞）未采纳：要读构建产物就得先定报告的
+时效口径，多一套概念，且同一事实（漂移）在编译时已警告过，出口处再问一次是重复打扰（原则⑧）。
+另：锁后删除在 load
 阶段已拒绝（编译不出时间线），没有新产物可导出——这一路的出口阻塞是天然成立的，不用 D27
 再兜。
 
@@ -1403,6 +1426,15 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | `execute_missing_provenance_refused` | 执行命令：锁定时 provenance 缺行 → 拒绝锁定，不编造快照（2026-12-02 执行命令 lane 新增） |
 | `execute_no_generators_yaml_exits_zero` | 执行命令：没有 generators.yaml 的工程退出 0，注明“没有待执行的 generate 条目”（2026-12-02 执行命令 lane 新增） |
 | `gen_refs_execute_then_compile_same_as_direct` | U4：真二进制端到端——`{gen:}` 引用编译前拒绝（未锁定，退出 2 并提示跑 `clip execute`）；execute 锁定后编译通过，时间线与报告与直接写 `shot:`/`cue:` 的对照组逐字节一致，时间线里不含 `gen:`（2026-12-02 U4 新增，`clip/tests/gen_ref_cli.rs`） |
+| `export_no_placeholders_succeeds` | D27：无占位卡时 `clip export` 照常，退出 0、`build/export.otio` 落盘（2026-12-02 D27 新增，`export_guard_cli.rs`） |
+| `export_library_miss_blocked` | D27：`library_miss` 占位卡默认阻塞，退出 1，报错列出 id/kind/state/spec_summary/fallback 与三个选项，不写 `export.otio`（2026-12-02 D27 新增） |
+| `export_library_miss_blocked_json` | D27：同上，`--json` 输出 `export_blocked` 结构（2026-12-02 D27 新增） |
+| `export_stale_ref_blocked` | D27：`stale_ref` 占位卡默认阻塞，退出 1（2026-12-02 D27 新增） |
+| `export_generating_waits_not_blocked` | D27：只有 `generating` 时文案是“正在生成中”不是“阻塞”，JSON 为 `export_waiting`（2026-12-02 D27 新增） |
+| `export_mixed_placeholders_blocked_not_waiting` | D27：`generating` + `library_miss` 混在一起时按阻塞算，不按等待算（2026-12-02 D27 新增） |
+| `export_exclude_unresolved_flag_passes` | D27：`--exclude-unresolved` 显式放行，退出 0、`export.otio` 落盘（2026-12-02 D27 新增） |
+| `export_blocked_by_unresolved_placeholders` | D27：Web `/api/export` 有未解决占位卡时返 409 + `export_blocked` JSON，不返 OTIO（2026-12-02 D27 新增，`web.rs` 单元测试） |
+| `export_waiting_while_generating` | D27：Web `/api/export` 只有 `generating` 时返 409 + `export_waiting` JSON（2026-12-02 D27 新增，`web.rs` 单元测试） |
 | `sample_flow_no_handwritten_index` | 阶段级衔接：待定题材的样片从入库到编译到 OTIO 导出全通，`media/index.yaml` 由程序生成（A7 的 CLI 级；题材待定，只断言流程） |
 | `golden_and_unit_still_green` | 质量门：`cargo test` 全过、`golden run` 全过（A8，不新增断言，只作为验收前置） |
 

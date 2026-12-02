@@ -20,6 +20,7 @@ mod collect;
 mod diff;
 mod exam;
 mod execute;
+mod export_guard;
 mod generate_check;
 mod geobase;
 mod golden;
@@ -188,6 +189,10 @@ enum Cmd {
         out: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+        /// 有未解决的占位卡时仍导出当前时间线（D27：占位槽位本来就不在时间线里，
+        /// flag 只是人对“还有未完成的工作”的显式确认，不剔除、不留空）
+        #[arg(long)]
+        exclude_unresolved: bool,
     },
     /// 真实重合成 TTS（阶段 3 M3）：调 MiMo 合成旁白、写锁文件、去“估算”标签。
     /// 不带句子 ID 则合成全部旁白（缓存命中的复用，不重复调 API）
@@ -510,7 +515,12 @@ fn real_main() -> ExitCode {
         Cmd::Inspect { dir, target } => tools::inspect_cmd(&dir, &target),
         Cmd::Mcp { dir } => mcp::run(&dir),
         Cmd::Web { dir, port } => web::run(&dir, port),
-        Cmd::Export { dir, out, json } => export_cmd(&dir, out.as_deref(), json),
+        Cmd::Export {
+            dir,
+            out,
+            json,
+            exclude_unresolved,
+        } => export_cmd(&dir, out.as_deref(), json, exclude_unresolved),
         Cmd::Resynth {
             dir,
             sentence,
@@ -860,7 +870,7 @@ fn lock_check(dir: &Path) -> ExitCode {
     }
 }
 
-fn export_cmd(dir: &Path, out: Option<&Path>, json: bool) -> ExitCode {
+fn export_cmd(dir: &Path, out: Option<&Path>, json: bool, exclude_unresolved: bool) -> ExitCode {
     let src = match SourceSet::read_dir(dir) {
         Ok(s) => s,
         Err(e) => {
@@ -875,6 +885,19 @@ fn export_cmd(dir: &Path, out: Option<&Path>, json: bool) -> ExitCode {
         .to_string();
     match compile(&src) {
         Ok(build) => {
+            // D27：出口检查只读 placeholders 表，编译成功后、写盘前拦。
+            // 编不过的工程仍按既有口径报格式错误，不被本检查盖掉。
+            if !exclude_unresolved {
+                let gate = export_guard::gate(&src);
+                if !matches!(gate, export_guard::ExportGate::Open) {
+                    if json {
+                        println!("{}", export_guard::gate_json(&gate).unwrap());
+                    } else {
+                        eprintln!("{}", export_guard::gate_text(&gate).unwrap());
+                    }
+                    return ExitCode::from(EXIT_CONFLICT);
+                }
+            }
             // 和 compile 一致：先把 build/ 写回，导出的 .otio 与 build/timeline.json
             // 永远是同一份编译结果，之后拿 timeline.json 校验 round-trip 才不会拿错版本。
             if let Err(e) = write_build(dir, &build.files) {
