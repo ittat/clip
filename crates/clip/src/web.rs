@@ -642,6 +642,18 @@ fn export_route(dir: &Path) -> (u16, Vec<u8>) {
     let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("clip");
     match compile(&src) {
         Ok(out) => {
+            // D27：出口检查（与 CLI 同一个 gate，原则⑦），编译成功后、
+            // 生成 OTIO 前拦。阻塞时返回 409 + JSON，不返回 OTIO 字节流。
+            let gate = crate::export_guard::gate(&src);
+            if !matches!(gate, crate::export_guard::ExportGate::Open) {
+                return (
+                    409,
+                    crate::export_guard::gate_json(&gate)
+                        .unwrap()
+                        .to_string()
+                        .into_bytes(),
+                );
+            }
             let timeline: Value = match out
                 .files
                 .get(TIMELINE)
@@ -825,6 +837,7 @@ fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8])
         200 => "OK",
         400 => "Bad Request",
         404 => "Not Found",
+        409 => "Conflict",
         413 => "Content Too Large",
         _ => "Internal Server Error",
     };
@@ -886,15 +899,15 @@ fn serve_conn(mut stream: TcpStream, dir: &Path, lock: &Mutex<()>) {
         return;
     }
     // /api/export 是文件下载（带 Content-Disposition），不走通用的 JSON handle。
+    // 但错误响应是 JSON：不带下载头、不冒充 octet-stream 附件。
     if method == "GET" && path == "/api/export" {
         let (code, bytes) = export_route(dir);
-        let reason = if code == 200 {
-            "OK"
-        } else {
-            "Internal Server Error"
-        };
+        if code != 200 {
+            respond(&mut stream, code, JSON, &bytes);
+            return;
+        }
         let head = format!(
-            "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Disposition: attachment; filename=\"export.otio\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Disposition: attachment; filename=\"export.otio\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             bytes.len()
         );
         let _ = stream.write_all(head.as_bytes());
@@ -1709,6 +1722,41 @@ mod tests {
             v2["children"][1]["effects"][0]["OTIO_SCHEMA"],
             "LinearTimeWarp.1"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_blocked_by_unresolved_placeholders() {
+        let dir = copy_fixture("export-blocked");
+        std::fs::write(
+            dir.join("generators.yaml"),
+            "format: 1\ngenerators: []\nplaceholders:\n  - id: gen:img.S2.1\n    kind: image\n    state: library_miss\n    spec_summary: 火星表面行走\n    package: lib-image\n    progress: [0, 1]\n    est_cost: {amount: 0, currency: USD, formula: 库内命中零 token、零费用, confidence: exact}\n    reason: ''\n    created_by: human\n    fallback: 继续剪辑其他部分\n",
+        )
+        .unwrap();
+        let (code, bytes) = export_route(&dir);
+        assert_eq!(code, 409, "{}", String::from_utf8_lossy(&bytes));
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["status"], "export_blocked");
+        assert_eq!(v["code"], "unresolved_placeholders");
+        assert_eq!(v["unresolved"][0]["id"], "gen:img.S2.1");
+        assert_eq!(v["unresolved"][0]["state"], "library_miss");
+        assert_eq!(v["options"].as_array().unwrap().len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_waiting_while_generating() {
+        let dir = copy_fixture("export-waiting");
+        std::fs::write(
+            dir.join("generators.yaml"),
+            "format: 1\ngenerators: []\nplaceholders:\n  - id: gen:vid.S2.2\n    kind: video\n    state: generating\n    spec_summary: 海浪\n    package: lib-video\n    progress: [0, 1]\n    est_cost: {amount: 0, currency: USD, formula: 库内命中零 token、零费用, confidence: exact}\n    reason: ''\n    created_by: human\n    fallback: 继续剪辑其他部分\n",
+        )
+        .unwrap();
+        let (code, bytes) = export_route(&dir);
+        assert_eq!(code, 409, "{}", String::from_utf8_lossy(&bytes));
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["status"], "export_waiting");
+        assert_eq!(v["code"], "generation_in_progress");
         let _ = fs::remove_dir_all(&dir);
     }
 
