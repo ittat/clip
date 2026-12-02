@@ -407,6 +407,42 @@ narration 式的“引用层”可改。执行后写两处：
 原则⑤、①：锁文件只记真实生成/查找结果，变更集不写锁——resynth 文件头注释的口径，升成通用规则；
 换声音/选素材是意图决策，合成/查找是执行——决策与执行分开。
 
+**执行命令 `clip execute`（U22 已定，2026-12-02 落地）**：上面说的“同等手动触发命令”就是它。
+
+- 用法：`clip execute <工程目录> [--id <gen-id>] [--json]`。`--id` 只执行指定的一条，
+  缺省执行全部待执行项；`--json` 输出同款 JSON（`{status, results[{id, kind, result, reason}],
+  locked, skipped, refused}`）。
+- 输入：工程目录下的 `generators.yaml`（commit 后已落盘）+ 工程索引
+  （shots/music/images/provenance/sources，复用现有的 `SourceSet` + `load` 读盘入口，
+  不另发明 loader；不读 `content.yaml`、不写 `{gen:}` 引用——那是 U4 的 lane）。
+- 按 `status` 分流：`library_miss` 跳过（占位卡已是 library_miss，不动它、不写锁）；
+  `library_hit` 且 `lock_ref` 已非 null 跳过（已锁定，本次不写任何东西，幂等）；
+  `library_hit` 且 `lock_ref` 为 null 跑反向检查，通过/警告后写锁；
+  `tts` 条目跳过（走 `clip resynth`）；`chart` 条目跳过（未接入插件，D82）。
+- 写三处：① `locks/generate.lock.json` 新增一条锁记录（已存在则合并，未动条目逐字节不变，
+  字段表见 §5.2）；② 条目 `lock_ref` 写成指针 `"locks/generate.lock.json#<gen: id>"`；
+  ③ 该 gen id 的占位卡从 placeholders 表里删掉（已解决，不再是“未解决的占位卡”，
+  D27 的出口检查读的就是这张表）。写盘走 core-store 的 `write_generate_lock`
+  （仿 `write_tts_lock`）：`write_edited` 拒绝写 locks/，变更集绝不能写锁。
+- 反向检查接线（`generate_check.rs` 的纯函数）：image 按 D66/D67/D68 字段比对
+  （阈值用 interim 500‰，见 §8.2 注记）；video 不新增检查（D70），只验条目仍在库里；
+  music 节拍用 `check_music_beats`（所需小节数从 spec duration 下限推导），
+  响度一律走 `classify_loudness(None, …)` 的 NotMeasured → Incomplete（D63/D10，见 §8.2 注记）。
+- 检查不通过的分档：image `HardFilter`（景别明确冲突）与 music 节拍 `Rejected`
+  （小节数不够）**拒绝锁定**——不写锁、不删占位卡，占位卡 reason 更新为失败理由
+  （state 保持 generating），check 记录写进条目（条目加 `check` 字段，`lock_ref` 保持 null），
+  再次执行得同一结果、文件不再重复写；image `Demote`（总分低于阈值或景别相邻一档）
+  **警告后继续锁定**（D68/D10），锁记录的 check 里写明低了哪一字段与数值；
+  music 响度 NotMeasured 记 Incomplete，**不阻塞锁定**；video/music/image 任一
+  kind 的条目已不在库里时**拒绝锁定**，占位卡 state 改为 `stale_ref`、reason 写“库条目已删”
+  （§5.2 漂移处理：占位卡 + 待决，编译不阻塞）；锁定时 provenance 缺行**拒绝锁定**
+  （命中本应有 provenance 行，缺行是数据损坏，不编造快照）。
+- 确定性：全程不调网络、不读时钟、不写时间戳；锁记录里不含时间、路径以外的过程量。
+- 退出码：全部条目处理完即退出 0（refused/skip 是记录在案的结果，不是错误，
+  仿 find 的退出码 0 口径）；工程目录无效、generators.yaml 损坏等才按既有口径报错
+  （format 2 / internal 3，仿 `resynth_cmd`/`find`）。没有 generators.yaml 的工程：
+  退出 0，注明“没有待执行的 generate 条目”。
+
 ## 5. 锁定与换服务商
 
 ### 5.1 已锁定素材换服务商不被覆盖
@@ -446,6 +482,33 @@ narration 式的“引用层”可改。执行后写两处：
 非阻塞待决项“库条目已变，锁定的仍是旧版引用”，选项：[继续用旧版引用（以锁记录里的快照为准）/
 跟随新版 / 重新挑选]，默认继续用旧版（惯性，design.md §5.8）；条目被删 → 占位卡（见 §6.1）+
 待决项，编译不阻塞，导出阻塞（见 D27）。
+
+**锁记录字段表（U22，2026-12-02 已定）**：锁文件 `locks/generate.lock.json`，与 TTS 锁同族形状
+`{"entries": {"<gen: id>": <记录>}, "format": 1}`，pretty JSON + 末尾换行；`lock_ref` 是
+generators.yaml 条目里的指针字符串 `"locks/generate.lock.json#<gen: id>"`，记录本身只存锁文件里。
+类型是 `core-collab::generate::LockRecord`（`provider`/`model`/`fingerprint`/`kind`/`slot`/
+`entry_ref`/`created_by` 七个原有字段 + 以下五个 U22 扩展字段）：
+
+| 字段 | 取值 | 说明 |
+|---|---|---|
+| `provider` | 包 id（如 `lib-image`） | 生产者（§5.1） |
+| `model` | 条目 `fingerprint` 的 model 段，即包 id（如 `lib-image`；lib-music 无模型，生产者就是确定性筛选本身，不编一个模型名） | 与指纹的 model 段一致 |
+| `fingerprint` | 条目的指纹（`{包 id}:{h:016x}`） | 解析产物（§2.3） |
+| `kind` / `slot` | 条目的 kind / slot | 锁定的 kind 与槽位 |
+| `entry_ref` | 命中的条目 id（如 `img:factory`、`shot:D.1`、`M1`） | 锁引用（D24），不复制文件 |
+| `created_by` | 占位卡里的 created_by，没有则 `"human"` | design.md §3.1 的 by 口径 |
+| `entry_hash` | FNV-1a hex，对条目索引记录 + 其 src 内容哈希（`media.sources` 表）做规范化哈希，确定性可算 | 漂移判定只看它 |
+| `library_version` | FNV-1a hex，对 `media/index.yaml` 字节 + 有 `media/images.yaml` 时其字节做哈希 | 只作审计，不做漂移判定 |
+| `pick` | 条目的 1-based pick | 选过的就是事实 |
+| `provenance` | 该 src 的 8 字段快照 + 有 `content_id` 时带上 | 主人是 provenance 表，锁里只存快照；若 src 无 provenance 行则拒绝锁定、不编造 |
+| `check` | 本次反向检查记录：kind、结论（pass / warn / incomplete / refused）、数值、理由 | 检查结果写进锁记录（锁定成功时）或条目 `check` 字段（拒绝锁定时），不只打印终端 |
+
+**执行时漂移注记（2026-12-02 执行命令 lane）**：`execute` 锁定时只认两件事——条目还在库里
+（`p.media.shots/images/music` 有该 id）且 provenance 行在；`entry_hash` 与 `library_version`
+只记录、不参与本次锁定与否的判定（漂移的“比对与待决”发生在编译时，不在锁定时；锁定时重算
+哈希会把“库变了”误读成“这次锁错了”）。条目已不在库里 → 拒绝锁定，占位卡 state 改为
+`stale_ref`、reason 写“库条目已删”（编译不阻塞，导出阻塞，D27）；`entry_hash` 变了但条目还在
+→ 本次仍锁定（锁的是当前条目），变化留给编译时的漂移比对。
 
 ### 5.3 确定型（图表/地图）只存源描述的含义
 
@@ -991,6 +1054,15 @@ design.md §3.1 第 3 条写“只引用，不复制”，而 C-M1 已实现的 
 拒绝条件；反向检查不复核置信度、不改该阈值。原则⑦：同一数字只在一个地方做决定，不在两个环节重复裁决；
 1.5 本身仍是暂定口径、待更多真实曲目校准（C-M1 遗留，见 U21），C-M3 不借反向检查之名悄悄改它。
 
+**注记（2026-12-02 执行命令 lane，§8.2 的两处临时口径）**：
+- **响度 NotMeasured**：D63 定响度在入库时量、检查只读存量，但 `IndexMusic` 无响度字段、
+  入库时根本没量，所以本次响度一律走 `classify_loudness(None, …)` 的 NotMeasured → check 记
+  Incomplete（D10：标注后继续锁定），note 写“响度未实测（U13）：入库时未量响度，本次不阻塞锁定”。
+  不要为响度编阈值、不要在生产路径里调 `measure_loudness_lufs`（该函数只留给 U13 定了量与阈值之后）。
+- **interim 阈值 500**：生图比对的总分阈值用 interim 值 **500‰**（U20 未校准前的临时值，
+  与 resynth 的 `ALIGN_MIN_PERMILLE = 500` 同量级；**必须把所用阈值写进锁记录的 check 里**
+  （`threshold_permille: 500`），校准后重定，不静默冻结假阈值）。
+
 ### 8.3 生图：库图用入库描述比对，VLM 现场重写只留给生成槽位
 
 先讲清本节最容易误解的一点：**C-M3 库优先阶段没有生图服务商，所以“生图反向检查”没有生成物可查**。
@@ -1206,13 +1278,17 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | `locked_asset_survives_provider_change` | 锁定不覆盖：换 provider 配置后，已锁条目哈希与产物字节不变（A5 的单元级） |
 | `tts_asr_below_threshold_warns_not_blocks` | 反向检查 TTS 分支：相似度 < 0.9 时结果为警告并标注、状态仍为已锁定（复用 `resynth.rs` 现有测试，不重复造；此处是 C-M3 的回归断言） |
 | `tts_asr_failure_marks_incomplete` | 反向检查 TTS 分支：转录失败时标注“反向检查未完成”，仍锁定（复用现有测试） |
-| `image_desc_compare_fieldwise` | 反向检查生图分支：四字段逐项比对，景别等值、三字段 `similarity_permille`、总分取最小值 |
-| `image_desc_compare_low_score_demotes` | 反向检查生图分支：低于阈值降级并注明低了哪一字段，不删除候选；景别冲突时硬过滤 |
-| `music_beat_shortage_rejected_from_slot` | 反向检查音乐分支：小节数不够的音乐拒绝进入该槽位候选，理由写明需/实有小节数 |
-| `music_loudness_correctable_warns` | 反向检查音乐分支：响度可纠正偏离时警告并给出建议 `level`，不拒绝（阈值用测试内常量，不冻结真实阈值） |
-| `music_loudness_uncorrectable_rejected` | 反向检查音乐分支：响度落入不可纠正区间时拒绝进入候选（区间边界用测试内常量） |
-| `chart_data_mismatch_rejected` | 反向检查图表分支：回执数据与 spec 任一值不等即拒绝入库并报错 |
-| `chart_data_match_passes` | 反向检查图表分支：回执与 spec 逐项相等即通过，记录校验结果 |
+| `image_desc_compare_fieldwise` | 反向检查生图分支：四字段逐项比对，景别等值、三字段 `similarity_permille`、总分取最小值（**已存在**，`generate_check.rs`，执行命令 lane 只接线、不重复造） |
+| `image_desc_compare_low_score_demotes` | 反向检查生图分支：低于阈值降级并注明低了哪一字段，不删除候选；景别冲突时硬过滤（**已存在**，`generate_check.rs`） |
+| `music_beat_shortage_rejected_from_slot` | 反向检查音乐分支：小节数不够的音乐拒绝进入该槽位候选，理由写明需/实有小节数（**已存在**，`generate_check.rs`） |
+| `music_loudness_correctable_warns` | 反向检查音乐分支：响度可纠正偏离时警告并给出建议 `level`，不拒绝（阈值用测试内常量，不冻结真实阈值）（**已存在**，`generate_check.rs`） |
+| `music_loudness_uncorrectable_rejected` | 反向检查音乐分支：响度落入不可纠正区间时拒绝进入候选（区间边界用测试内常量）（**已存在**，`generate_check.rs`；另含未测量记 NotMeasured 的断言） |
+| `chart_data_mismatch_rejected` | 反向检查图表分支：回执数据与 spec 任一值不等即拒绝入库并报错（**已存在**，`generate_check.rs`） |
+| `chart_data_match_passes` | 反向检查图表分支：回执与 spec 逐项相等即通过，记录校验结果（**已存在**，`generate_check.rs`） |
+| `entry_hash_is_deterministic_and_sensitive` | 执行命令：锁记录确定性——同一输入两次 entry_hash 相同；换一个条目描述则 entry_hash 变（2026-12-02 执行命令 lane 新增，`execute.rs`） |
+| `library_version_is_deterministic_and_sensitive` | 执行命令：同一输入两次 library_version 相同；index 或 images 字节变了则变（2026-12-02 执行命令 lane 新增） |
+| `required_bars_derives_from_duration_and_bpm` | 执行命令：所需小节数从 duration 下限与 BPM 推导（`ceil(分/ (240/bpm))`）；BPM 为 0 时不编数字（2026-12-02 执行命令 lane 新增） |
+| `lock_file_merge_keeps_untouched_entries_byte_stable` | 执行命令：锁文件合并后未动条目逐字节不变（仿 TTS 锁口径；2026-12-02 执行命令 lane 新增） |
 | `geobase_plugin_deterministic_same_bytes` | geo-base 分支 A：同一输入两次渲染字节一致；换 `style_pack` 只换产物不改 `rendered_data` |
 | `geobase_cache_key_covers_inputs` | geo-base 分支 A：`spec`/`style_pack`/`plugin_version` 任一变即缓存失效 |
 | `geobase_not_connected_chart_rejected` | geo-base 分支 B：chart kind 返回 D82 文案全文 + 下一步菜单，不产生产物文件 |
@@ -1225,6 +1301,15 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | `generate_library_miss_end_to_end` | 三种 kind 查不到时 CLI 输出“库里没有”+ 已搜条数，退出码为“未找到”而非错误（A2 的 CLI 级） |
 | `generate_dry_run_library_zero_end_to_end` | dry-run 输出里三项库查找成本为零（A3 的 CLI 级） |
 | `generate_locked_asset_survives_provider_change_cli` | 换服务商配置后重跑，锁文件与产物哈希不变（A5 的 CLI 级） |
+| `execute_library_hit_end_to_end` | 执行命令：库命中 → execute → 锁落盘 → lock_ref 非 null → 占位卡已删；锁记录字段齐全（U22 字段表、check 含 interim 阈值 500、音乐响度 Incomplete 不阻塞锁定）（2026-12-02 执行命令 lane 新增，`execute_cli.rs`） |
+| `execute_one_sentence_spec_demotes_but_locks` | 执行命令：一句话 spec（只写 subject）降级但锁定；check 里记明 spec 只提供了 subject（2026-12-02 执行命令 lane 新增） |
+| `execute_image_framing_conflict_refused` | 执行命令：景别冲突拒绝锁定（commit 后库描述漂移）；不写锁、占位卡 reason 更新、条目存 check、lock_ref 保持 null；再次执行同一结果、文件不再重复写（2026-12-02 执行命令 lane 新增） |
+| `execute_music_beat_shortage_refused` | 执行命令：节拍不够拒绝锁定（M1 first_bar 2s 的库：propose 按总长命中，execute 按小节数拒绝；first_bar=0 时该缺口走不到）；占位卡 reason 更新（2026-12-02 执行命令 lane 新增） |
+| `execute_library_miss_skipped_and_file_untouched` | 执行命令：miss 项跳过（lock_ref 保持 null、文件一字节不动、不建锁文件）；`--json` 输出同款 JSON（2026-12-02 执行命令 lane 新增） |
+| `execute_only_id_and_second_run_idempotent` | 执行命令：`--id` 只执行指定的一条；二次执行幂等（第二次跑完 generators.yaml 与锁文件字节与第一次跑完后完全一致）（2026-12-02 执行命令 lane 新增） |
+| `execute_video_entry_deleted_is_stale_ref` | 执行命令：库条目已删 → 拒绝锁定，占位卡 state 改为 `stale_ref`、reason 写“库条目已删”（2026-12-02 执行命令 lane 新增） |
+| `execute_missing_provenance_refused` | 执行命令：锁定时 provenance 缺行 → 拒绝锁定，不编造快照（2026-12-02 执行命令 lane 新增） |
+| `execute_no_generators_yaml_exits_zero` | 执行命令：没有 generators.yaml 的工程退出 0，注明“没有待执行的 generate 条目”（2026-12-02 执行命令 lane 新增） |
 | `sample_flow_no_handwritten_index` | 阶段级衔接：待定题材的样片从入库到编译到 OTIO 导出全通，`media/index.yaml` 由程序生成（A7 的 CLI 级；题材待定，只断言流程） |
 | `golden_and_unit_still_green` | 质量门：`cargo test` 全过、`golden run` 全过（A8，不新增断言，只作为验收前置） |
 
@@ -1285,8 +1370,25 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
   换描述模型重校准。
 - **U21（C-M1 音乐置信度 1.5 的重校准）**：C-M1 遗留（白噪声约 1.01–1.04、真实 BGM 1.58，余量不大），
   C-M3 不改它；更多真实曲目校准后另行定。
-- **U22（库查找锁的形态）**：库命中的素材锁定后记什么（哈希+产物路径仿 TTS 锁，还是只记引用 ID），
-  实现阶段定；A5 的断言只认“换服务商后已锁内容不变”，不限定锁文件格式。
+- **U22（库查找锁的形态，已定 2026-12-02）**：锁文件 `locks/generate.lock.json`，与 TTS 锁同族形状
+  `{"entries": {"<gen: id>": <记录>}, "format": 1}`，pretty JSON + 末尾换行；写盘在 core-store 加
+  `write_generate_lock`（仿 `write_tts_lock`），因为 `write_edited` 拒绝写 locks/、变更集绝不能写锁
+  （D22）。`lock_ref` 是 generators.yaml 条目里的指针字符串 `"locks/generate.lock.json#<gen: id>"`，
+  不再为 null；记录本身只存锁文件里。锁记录字段：沿用 `generate::LockRecord` 的 provider（包 id）/
+  model / fingerprint / kind / slot / entry_ref（命中的条目 id）/ created_by（占位卡里的 created_by，
+  没有则 `"human"`），再加 `entry_hash`（FNV-1a hex，对条目索引记录 + 其 src 内容哈希
+  （`media.sources` 表）做规范化哈希，确定性可算）、`library_version`（FNV-1a hex，对
+  `media/index.yaml` 字节 + 有 `media/images.yaml` 时其字节做哈希；**只作审计，不做漂移判定**，
+  漂移只看 entry_hash）、`pick`（条目的 1-based pick）、`provenance`（该 src 的 8 字段快照 + 有
+  `content_id` 时带上；若 src 无 provenance 行则拒绝锁定、不编造）、`check`（本次反向检查记录：
+  kind、结论、数值、理由）。`model` 的取值与条目 `fingerprint` 的 model 段一致，即包 id
+  （如 `lib-image`；lib-music 无模型，生产者就是确定性筛选本身，不编一个模型名）。
+  TTS 锁形态套不上的地方如实记下：TTS 锁的是产出字节（audio 路径 + dur + hash + 词级时间），
+  库引用锁的是引用（entry_ref + entry_hash + library_version + 快照），所以只复用文件级形状
+  （`{entries, format}` + pretty JSON），不复用条目形状；LockRecord 的扩展字段就是为此加的。
+  原则依据：⑤（库条目是事实、锁只是引用，不复制；来源快照的主人是 provenance 表，锁里只存快照）、
+  ⑦（指纹/哈希全是确定性程序，同一输入同一锁；库版本只审计、不参与漂移判定）、
+  ⑨（锁就是记忆，锁文件与 TTS 锁同族放在 locks/ 下，变更集写不到它）。字段表与执行时漂移注记见 §5.2。
 - **U23（视频生成槽位反向检查细节）**：抽帧数、是否跑 ASR、比对阈值，待生成服务商接入时再定；
   C-M3 只留 D72 的槽位。
 

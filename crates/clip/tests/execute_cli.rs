@@ -1,0 +1,601 @@
+//! `clip execute` 的端到端测试：真跑二进制子进程，去掉密钥，不调网络。
+//!
+//! 测试库复用 `generate_cli.rs` 的 `write_test_library` 同款最小库
+//! （9 镜头 + 3 配乐 + 3 张图，provenance 全 clean）。
+//! 漂移类测试（景别冲突、条目删除、缺 provenance）在 commit 后改库文件，
+//! 模拟 commit 之后库变了的真实漂移——propose 时的硬过滤会把明确冲突的
+//! 景别提前拦下，所以这类拒绝只能在 commit 后漂移出来，不走 propose 造。
+
+use std::path::{Path, PathBuf};
+
+fn tmp_dir(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "clip-execute-cli-test-{tag}-{}",
+        std::process::id()
+    ))
+}
+
+fn copy_dir(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for e in std::fs::read_dir(src).unwrap() {
+        let e = e.unwrap();
+        let t = dst.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &t);
+        } else {
+            std::fs::copy(e.path(), t).unwrap();
+        }
+    }
+}
+
+fn fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../golden/fixtures/min_explainer")
+}
+
+fn fresh_dir(tag: &str) -> PathBuf {
+    let dir = tmp_dir(tag);
+    let _ = std::fs::remove_dir_all(&dir);
+    copy_dir(&fixture_dir(), &dir);
+    dir
+}
+
+/// 最小测试库：与 `generate_cli.rs` 的 `write_test_library` 同款
+/// （9 镜头 + 3 配乐 + 3 张图，provenance 全 clean）。
+fn write_test_library(dir: &Path) {
+    std::fs::write(
+        dir.join("media/index.yaml"),
+        "shots:\n  \"shot:A.1\": {src: media/a.mp4, in: 0s, out: 20s, desc: {景别: 中, 主体: 主持人, 动作: 讲述, 环境: 演播室}, focus: 0.9}\n  \"shot:A.2\": {src: media/a.mp4, in: 20s, out: 40s, desc: {景别: 近, 主体: 主持人, 动作: 讲述, 环境: 演播室}, focus: 0.88}\n  \"shot:B.2\": {src: media/b.mp4, in: 3s, out: 5.5s, desc: {景别: 远, 主体: 工厂, 动作: 静止, 环境: 黄昏}, focus: 0.8}\n  \"shot:B.3\": {src: media/b.mp4, in: 12s, out: 18s, desc: {景别: 近, 主体: 报表, 动作: 翻页, 环境: 办公室}, focus: 0.92}\n  \"shot:C.1\": {src: media/c.mp4, in: 0s, out: 5s, desc: {景别: 远, 主体: 废弃工厂, 动作: 静止, 环境: 荒野}}\n  \"shot:C.2\": {src: media/c.mp4, in: 5s, out: 10s, desc: {景别: 全, 主体: 城市, 动作: 俯瞰, 环境: 夜景}}\n  \"shot:C.3\": {src: media/c.mp4, in: 10s, out: 15s, desc: {景别: 近, 主体: 咖啡, 动作: 冒热气, 环境: 桌面}}\n  \"shot:D.1\": {src: media/d.mp4, in: 0s, out: 6s, desc: {景别: 远, 主体: 海浪, 动作: 拍打, 环境: 海岸}}\n  \"shot:D.2\": {src: media/d.mp4, in: 6s, out: 12s, desc: {景别: 全, 主体: 街道, 动作: 车流, 环境: 白天}}\nevents:\n  \"ev:B.2.1\": {shot: \"shot:B.2\", at: 4.48s, kind: action_end}\nmusic:\n  M1: {src: media/m1.wav, bpm: 120, meter: 4, first_bar: 0s, bars: 16}\n  M2: {src: media/m2.wav, bpm: 100, meter: 4, first_bar: 0s, bars: 24}\n  M3: {src: media/m3.wav, bpm: 90, meter: 4, first_bar: 0s, bars: 8}\nmarks: {}\nprovenance:\n  media/a.mp4: {source_url: \"https://pixabay.com/videos/a\", source_platform: pixabay, author: Someone, license: pixabay, license_url: \"https://pixabay.com/service/license/\", attribution: \"\", risk: clean, fetched_at: \"2026-12-02T00:00:00+08:00\"}\n  media/b.mp4: {source_url: \"https://pixabay.com/videos/b\", source_platform: pixabay, author: Someone, license: pixabay, license_url: \"https://pixabay.com/service/license/\", attribution: \"\", risk: clean, fetched_at: \"2026-12-02T00:00:00+08:00\"}\n  media/c.mp4: {source_url: \"https://pixabay.com/videos/c\", source_platform: pixabay, author: Someone, license: pixabay, license_url: \"https://pixabay.com/service/license/\", attribution: \"\", risk: clean, fetched_at: \"2026-12-02T00:00:00+08:00\"}\n  media/d.mp4: {source_url: \"https://pixabay.com/videos/d\", source_platform: pixabay, author: Someone, license: pixabay, license_url: \"https://pixabay.com/service/license/\", attribution: \"\", risk: clean, fetched_at: \"2026-12-02T00:00:00+08:00\"}\n  media/m1.wav: {source_url: \"https://pixabay.com/music/m1\", source_platform: pixabay, author: Someone, license: pixabay, license_url: \"https://pixabay.com/service/license/\", attribution: \"\", risk: clean, fetched_at: \"2026-12-02T00:00:00+08:00\"}\n  media/m2.wav: {source_url: \"https://pixabay.com/music/m2\", source_platform: pixabay, author: Someone, license: pixabay, license_url: \"https://pixabay.com/service/license/\", attribution: \"\", risk: clean, fetched_at: \"2026-12-02T00:00:00+08:00\"}\n  media/m3.wav: {source_url: \"https://pixabay.com/music/m3\", source_platform: pixabay, author: Someone, license: pixabay, license_url: \"https://pixabay.com/service/license/\", attribution: \"\", risk: clean, fetched_at: \"2026-12-02T00:00:00+08:00\"}\n  media/pixabay/factory.jpg: {source_url: \"https://pixabay.com/photos/factory\", source_platform: pixabay, author: Someone, license: pixabay, license_url: \"https://pixabay.com/service/license/\", attribution: \"\", risk: clean, fetched_at: \"2026-12-02T00:00:00+08:00\"}\n  media/pixabay/sea.jpg: {source_url: \"https://pixabay.com/photos/sea\", source_platform: pixabay, author: Someone, license: pixabay, license_url: \"https://pixabay.com/service/license/\", attribution: \"\", risk: clean, fetched_at: \"2026-12-02T00:00:00+08:00\"}\n  media/pixabay/street.jpg: {source_url: \"https://pixabay.com/photos/street\", source_platform: pixabay, author: Someone, license: pixabay, license_url: \"https://pixabay.com/service/license/\", attribution: \"\", risk: clean, fetched_at: \"2026-12-02T00:00:00+08:00\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("media/images.yaml"),
+        "images:\n  \"img:factory\":\n    src: media/pixabay/factory.jpg\n    desc: {景别: 远, 主体: 工厂, 动作: 静止, 环境: 黄昏}\n    w: 1920\n    h: 1080\n    authorized: true\n  \"img:sea\":\n    src: media/pixabay/sea.jpg\n    desc: {景别: 远, 主体: 海浪, 动作: 拍打, 环境: 海岸}\n    w: 1920\n    h: 1080\n    authorized: true\n  \"img:street\":\n    src: media/pixabay/street.jpg\n    desc: {景别: 全, 主体: 街道, 动作: 车流, 环境: 白天}\n    w: 1920\n    h: 1080\n    authorized: true\n",
+    )
+    .unwrap();
+}
+
+fn run_clip(_dir: &Path, args: &[&str]) -> std::process::Output {
+    let bin = env!("CARGO_BIN_EXE_clip");
+    std::process::Command::new(bin)
+        .args(args)
+        .env_remove("MAGPIE_API_KEY")
+        .env_remove("MIMO_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .output()
+        .unwrap()
+}
+
+fn gen_op(kind: &str, spec: serde_json::Value, slot: &str) -> serde_json::Value {
+    serde_json::json!({"op": "generate", "kind": kind, "spec": spec, "slot": slot})
+}
+
+fn propose(dir: &Path, tag: &str, ops: &[serde_json::Value]) -> serde_json::Value {
+    let ops_file = tmp_dir(tag).join("ops.json");
+    std::fs::create_dir_all(tmp_dir(tag)).unwrap();
+    std::fs::write(&ops_file, serde_json::to_string(ops).unwrap()).unwrap();
+    let out = run_clip(
+        dir,
+        &[
+            "propose",
+            dir.to_str().unwrap(),
+            "--ops",
+            ops_file.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "propose 应成功：stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap()
+}
+
+fn commit(dir: &Path, id: &str) -> serde_json::Value {
+    let out = run_clip(dir, &["commit", dir.to_str().unwrap(), id, "--json"]);
+    assert!(
+        out.status.success(),
+        "commit 应成功：stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap()
+}
+
+fn execute(dir: &Path, extra: &[&str]) -> std::process::Output {
+    let mut args = vec!["execute", dir.to_str().unwrap()];
+    args.extend_from_slice(extra);
+    run_clip(dir, &args)
+}
+
+fn execute_ok(dir: &Path, extra: &[&str]) -> String {
+    let out = execute(dir, extra);
+    assert!(
+        out.status.success(),
+        "execute 应退出 0：stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn generators(dir: &Path) -> serde_json::Value {
+    let text = std::fs::read_to_string(dir.join("generators.yaml")).unwrap();
+    serde_yaml_ng::from_str(&text).unwrap()
+}
+
+fn gen_entry<'a>(gens: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    gens["generators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == id)
+        .unwrap_or_else(|| panic!("generators.yaml 里找不到 {id}：{gens}"))
+}
+
+fn placeholder<'a>(gens: &'a serde_json::Value, id: &str) -> Option<&'a serde_json::Value> {
+    gens["placeholders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id)
+}
+
+fn lock_file(dir: &Path) -> serde_json::Value {
+    let text = std::fs::read_to_string(dir.join("locks/generate.lock.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn execute_library_hit_end_to_end() {
+    let dir = fresh_dir("hit-e2e");
+    write_test_library(&dir);
+    let p = propose(
+        &dir,
+        "hit-e2e",
+        &[
+            gen_op(
+                "image",
+                serde_json::json!({"subject": "工厂", "action": "静止", "environment": "黄昏", "framing": "远景"}),
+                "S2.b1.visual[1]",
+            ),
+            gen_op(
+                "video",
+                serde_json::json!({"subject": "海浪"}),
+                "S2.b2.visual[0]",
+            ),
+            gen_op(
+                "music",
+                serde_json::json!({"mood": "轻快", "duration": "30-120"}),
+                "S2",
+            ),
+        ],
+    );
+    assert_eq!(p["status"], "proposed");
+    let id = p["id"].as_str().unwrap().to_string();
+    let c = commit(&dir, &id);
+    assert_eq!(c["status"], "applied");
+    let out = execute_ok(&dir, &[]);
+    // 三条都锁定。
+    assert!(out.contains("gen:img.S2.1 locked"), "{out}");
+    assert!(out.contains("gen:vid.S2.2 locked"), "{out}");
+    assert!(out.contains("gen:mus.S2 locked"), "{out}");
+    assert!(out.contains("锁定 3 条，跳过 0 条，拒绝 0 条"), "{out}");
+    // 锁落盘：{entries, format} + 末尾换行；三条记录齐全。
+    let lock_text = std::fs::read_to_string(dir.join("locks/generate.lock.json")).unwrap();
+    assert!(lock_text.ends_with('\n'), "锁文件须以换行结尾");
+    let lock = serde_json::from_str::<serde_json::Value>(&lock_text).unwrap();
+    assert_eq!(lock["format"], 1);
+    let entries = lock["entries"].as_object().unwrap();
+    assert_eq!(entries.len(), 3, "{lock}");
+    // image 锁记录字段齐全（U22 的字段表）。
+    let img = &entries["gen:img.S2.1"];
+    assert_eq!(img["provider"], "lib-image");
+    assert_eq!(
+        img["model"], "lib-image",
+        "model 取 fingerprint 的 model 段（包 id）"
+    );
+    assert_eq!(img["kind"], "image");
+    assert_eq!(img["slot"], "S2.b1.visual[1]");
+    assert_eq!(img["entry_ref"], "img:factory");
+    assert_eq!(img["created_by"], "human");
+    assert_eq!(img["pick"], 1);
+    let entry_hash = img["entry_hash"].as_str().unwrap();
+    assert_eq!(
+        entry_hash.len(),
+        16,
+        "entry_hash 是 FNV-1a 16 位 hex：{entry_hash}"
+    );
+    assert!(entry_hash.chars().all(|c| c.is_ascii_hexdigit()));
+    let lib_version = img["library_version"].as_str().unwrap();
+    assert_eq!(lib_version.len(), 16, "library_version 是 FNV-1a 16 位 hex");
+    // 来源快照 8 字段全量（content_id 缺省时不带）。
+    let prov = &img["provenance"];
+    assert_eq!(prov["source_url"], "https://pixabay.com/photos/factory");
+    assert_eq!(prov["source_platform"], "pixabay");
+    assert_eq!(prov["author"], "Someone");
+    assert_eq!(prov["license"], "pixabay");
+    assert_eq!(prov["risk"], "clean");
+    assert_eq!(prov["fetched_at"], "2026-12-02T00:00:00+08:00");
+    assert!(
+        prov.get("content_id").is_none(),
+        "无 content_id 时不带该字段"
+    );
+    // check 记录：四字段全中，通过，阈值 500 写进去了。
+    let check = &img["check"];
+    assert_eq!(check["kind"], "image");
+    assert_eq!(check["verdict"], "pass");
+    assert_eq!(check["threshold_permille"], 500);
+    assert_eq!(check["total_permille"], 1000);
+    assert_eq!(check["subject_permille"], 1000);
+    assert_eq!(
+        check["spec_fields"],
+        serde_json::json!(["subject", "action", "environment", "framing"])
+    );
+    // video 锁记录：D70，入库结果即检查结果。
+    let vid = &entries["gen:vid.S2.2"];
+    assert_eq!(vid["entry_ref"], "shot:D.1");
+    assert_eq!(vid["check"]["verdict"], "pass");
+    assert_eq!(vid["check"]["note"], "入库结果即检查结果（D70）");
+    // music 锁记录：节拍通过 + 响度 Incomplete（不阻塞锁定）。
+    let mus = &entries["gen:mus.S2"];
+    assert_eq!(mus["entry_ref"], "M1");
+    assert_eq!(mus["check"]["verdict"], "incomplete");
+    assert_eq!(mus["check"]["required_bars"], 15);
+    assert_eq!(mus["check"]["actual_bars"], 16);
+    assert_eq!(mus["check"]["loudness"], "not_measured");
+    assert!(
+        mus["check"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("响度未实测"),
+        "{}",
+        mus["check"]
+    );
+    // 同一库版本：三条的 library_version 相同（同一份 index + images 字节）。
+    assert_eq!(img["library_version"], vid["library_version"]);
+    assert_eq!(img["library_version"], mus["library_version"]);
+    // generators.yaml：三条 lock_ref 都是指针，不再为 null；占位卡全删。
+    let gens = generators(&dir);
+    for (gid, want) in [
+        ("gen:img.S2.1", "locks/generate.lock.json#gen:img.S2.1"),
+        ("gen:vid.S2.2", "locks/generate.lock.json#gen:vid.S2.2"),
+        ("gen:mus.S2", "locks/generate.lock.json#gen:mus.S2"),
+    ] {
+        assert_eq!(gen_entry(&gens, gid)["lock_ref"], want, "{gens}");
+    }
+    assert_eq!(
+        gens["placeholders"].as_array().unwrap().len(),
+        0,
+        "锁定的占位卡已删：{gens}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(tmp_dir("hit-e2e")).ok();
+}
+
+#[test]
+fn execute_one_sentence_spec_demotes_but_locks() {
+    let dir = fresh_dir("demote");
+    write_test_library(&dir);
+    let p = propose(
+        &dir,
+        "demote",
+        &[gen_op(
+            "image",
+            serde_json::json!({"subject": "工厂"}),
+            "S2.b1.visual[1]",
+        )],
+    );
+    let id = p["id"].as_str().unwrap().to_string();
+    commit(&dir, &id);
+    let out = execute_ok(&dir, &[]);
+    // 一句话 spec：动作/环境未指定（空串比对得 0）→ 降级，但警告后继续锁定。
+    assert!(out.contains("gen:img.S2.1 locked"), "{out}");
+    assert!(out.contains("警告"), "{out}");
+    let lock = lock_file(&dir);
+    let check = &lock["entries"]["gen:img.S2.1"]["check"];
+    assert_eq!(check["verdict"], "warn");
+    assert_eq!(check["threshold_permille"], 500);
+    assert_eq!(check["total_permille"], 0);
+    assert_eq!(check["subject_permille"], 1000);
+    assert_eq!(check["action_permille"], 0);
+    assert_eq!(check["environment_permille"], 0);
+    // spec 只提供了 subject：check 里记明，供人分辨“未指定”与“不匹配”。
+    assert_eq!(check["spec_fields"], serde_json::json!(["subject"]));
+    assert!(
+        check["note"].as_str().unwrap().contains("动作相似度 0‰"),
+        "{}",
+        check
+    );
+    // 占位卡已删（警告后锁定也是锁定）。
+    assert!(placeholder(&generators(&dir), "gen:img.S2.1").is_none());
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(tmp_dir("demote")).ok();
+}
+
+#[test]
+fn execute_image_framing_conflict_refused() {
+    let dir = fresh_dir("framing-conflict");
+    write_test_library(&dir);
+    let p = propose(
+        &dir,
+        "framing-conflict",
+        &[gen_op(
+            "image",
+            serde_json::json!({"subject": "工厂", "framing": "远景"}),
+            "S2.b1.visual[1]",
+        )],
+    );
+    let id = p["id"].as_str().unwrap().to_string();
+    commit(&dir, &id);
+    // commit 后漂移：重跑入库把 img:factory 的景别改成特写（VLM 重写描述）。
+    let images = std::fs::read_to_string(dir.join("media/images.yaml")).unwrap();
+    let images = images.replace(
+        "desc: {景别: 远, 主体: 工厂, 动作: 静止, 环境: 黄昏}",
+        "desc: {景别: 特写, 主体: 工厂, 动作: 静止, 环境: 黄昏}",
+    );
+    std::fs::write(dir.join("media/images.yaml"), images).unwrap();
+    let out = execute_ok(&dir, &[]);
+    assert!(out.contains("gen:img.S2.1 refused"), "{out}");
+    assert!(out.contains("景别冲突"), "{out}");
+    assert!(out.contains("锁定 0 条，跳过 0 条，拒绝 1 条"), "{out}");
+    // 不写锁、不删占位卡；占位卡 reason 更新、state 保持 generating。
+    assert!(!dir.join("locks/generate.lock.json").exists());
+    let gens = generators(&dir);
+    let entry = gen_entry(&gens, "gen:img.S2.1");
+    assert!(entry["lock_ref"].is_null(), "{gens}");
+    assert_eq!(entry["check"]["verdict"], "refused");
+    assert_eq!(entry["check"]["framing"], "conflict");
+    assert_eq!(entry["check"]["threshold_permille"], 500);
+    let ph = placeholder(&gens, "gen:img.S2.1").expect("占位卡应还在");
+    assert_eq!(
+        ph["state"], "generating",
+        "拒绝锁定不改 state，仍是未解决的占位卡"
+    );
+    assert!(
+        ph["reason"].as_str().unwrap().contains("景别冲突"),
+        "{}",
+        ph["reason"]
+    );
+    // 再次执行得同一结果、文件不再重复写（确定性）。
+    let before = std::fs::read_to_string(dir.join("generators.yaml")).unwrap();
+    let out2 = execute_ok(&dir, &[]);
+    assert!(out2.contains("gen:img.S2.1 refused"), "{out2}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("generators.yaml")).unwrap(),
+        before,
+        "拒绝重跑不再写文件"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(tmp_dir("framing-conflict")).ok();
+}
+
+#[test]
+fn execute_music_first_bar_counts_toward_duration() {
+    let dir = fresh_dir("first-bar-counts");
+    write_test_library(&dir);
+    // M1 的 first_bar 改成 2s：总长 16×2+2=34 秒，propose 按总长命中（≥33 秒）；
+    // execute 与 propose 同一口径（2026-12-02，原则⑤⑦）：所需小节数先减 first_bar
+    // 再 ceil，33 秒需 ceil((33-2)/2)=16 小节，实有 16 小节 → 锁定，不再拒绝。
+    let idx = std::fs::read_to_string(dir.join("media/index.yaml")).unwrap();
+    let idx = idx.replace(
+        "M1: {src: media/m1.wav, bpm: 120, meter: 4, first_bar: 0s, bars: 16}",
+        "M1: {src: media/m1.wav, bpm: 120, meter: 4, first_bar: 2s, bars: 16}",
+    );
+    std::fs::write(dir.join("media/index.yaml"), idx).unwrap();
+    let p = propose(
+        &dir,
+        "first-bar-counts",
+        &[gen_op(
+            "music",
+            serde_json::json!({"mood": "轻快", "duration": "33-120"}),
+            "S2",
+        )],
+    );
+    let id = p["id"].as_str().unwrap().to_string();
+    commit(&dir, &id);
+    let out = execute_ok(&dir, &[]);
+    assert!(out.contains("gen:mus.S2 locked"), "{out}");
+    assert!(out.contains("16 小节 ≥ 需 16 小节"), "{out}");
+    assert!(out.contains("锁定 1 条，跳过 0 条，拒绝 0 条"), "{out}");
+    // 锁落盘：lock_ref 写成指针、占位卡已删。
+    let lock = lock_file(&dir);
+    let mus = &lock["entries"]["gen:mus.S2"];
+    assert_eq!(mus["entry_ref"], "M1");
+    // 响度未实测（U13）故 verdict 是 incomplete，不阻塞锁定。
+    assert_eq!(mus["check"]["verdict"], "incomplete");
+    assert_eq!(mus["check"]["required_bars"], 16);
+    assert_eq!(mus["check"]["actual_bars"], 16);
+    let gens = generators(&dir);
+    assert_eq!(
+        gen_entry(&gens, "gen:mus.S2")["lock_ref"],
+        "locks/generate.lock.json#gen:mus.S2",
+        "{gens}"
+    );
+    assert!(
+        placeholder(&gens, "gen:mus.S2").is_none(),
+        "锁定的占位卡已删：{gens}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(tmp_dir("first-bar-counts")).ok();
+}
+
+#[test]
+fn execute_library_miss_skipped_and_file_untouched() {
+    let dir = fresh_dir("miss-skip");
+    write_test_library(&dir);
+    let p = propose(
+        &dir,
+        "miss-skip",
+        &[gen_op(
+            "image",
+            serde_json::json!({"subject": "火星表面行走"}),
+            "S2.b1.visual[1]",
+        )],
+    );
+    let id = p["id"].as_str().unwrap().to_string();
+    commit(&dir, &id);
+    let before = std::fs::read(dir.join("generators.yaml")).unwrap();
+    // --json 输出同款 JSON。
+    let out = execute_ok(&dir, &["--json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["results"][0]["id"], "gen:img.S2.1");
+    assert_eq!(v["results"][0]["result"], "skipped");
+    assert!(v["results"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("library_miss"));
+    assert_eq!(v["skipped"], 1);
+    assert_eq!(v["locked"], 0);
+    assert_eq!(v["refused"], 0);
+    // miss 项跳过：lock_ref 保持 null、文件一字节不动、不建锁文件。
+    assert_eq!(std::fs::read(dir.join("generators.yaml")).unwrap(), before);
+    assert!(!dir.join("locks/generate.lock.json").exists());
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(tmp_dir("miss-skip")).ok();
+}
+
+#[test]
+fn execute_only_id_and_second_run_idempotent() {
+    let dir = fresh_dir("idempotent");
+    write_test_library(&dir);
+    let p = propose(
+        &dir,
+        "idempotent",
+        &[
+            gen_op(
+                "image",
+                serde_json::json!({"subject": "工厂", "action": "静止", "environment": "黄昏", "framing": "远景"}),
+                "S2.b1.visual[1]",
+            ),
+            gen_op(
+                "video",
+                serde_json::json!({"subject": "海浪"}),
+                "S2.b2.visual[0]",
+            ),
+        ],
+    );
+    let id = p["id"].as_str().unwrap().to_string();
+    commit(&dir, &id);
+    // --id 只执行指定的一条。
+    let out = execute_ok(&dir, &["--id", "gen:img.S2.1"]);
+    assert!(out.contains("gen:img.S2.1 locked"), "{out}");
+    assert!(!out.contains("gen:vid.S2.2"), "{out}");
+    let gens = generators(&dir);
+    assert!(
+        gen_entry(&gens, "gen:img.S2.1")["lock_ref"].is_string(),
+        "{gens}"
+    );
+    assert!(
+        gen_entry(&gens, "gen:vid.S2.2")["lock_ref"].is_null(),
+        "{gens}"
+    );
+    assert!(
+        placeholder(&gens, "gen:vid.S2.2").is_some(),
+        "未执行的占位卡还在"
+    );
+    // 全部执行，再跑一次：两次跑完 generators.yaml 与锁文件字节完全一致。
+    execute_ok(&dir, &[]);
+    let gens_after_first = std::fs::read(dir.join("generators.yaml")).unwrap();
+    let lock_after_first = std::fs::read(dir.join("locks/generate.lock.json")).unwrap();
+    let out2 = execute_ok(&dir, &[]);
+    assert!(out2.contains("gen:img.S2.1 skipped"), "{out2}");
+    assert!(out2.contains("gen:vid.S2.2 skipped"), "{out2}");
+    assert_eq!(
+        std::fs::read(dir.join("generators.yaml")).unwrap(),
+        gens_after_first,
+        "二次执行不写 generators.yaml"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("locks/generate.lock.json")).unwrap(),
+        lock_after_first,
+        "二次执行不写锁文件"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(tmp_dir("idempotent")).ok();
+}
+
+#[test]
+fn execute_video_entry_deleted_is_stale_ref() {
+    let dir = fresh_dir("stale-ref");
+    write_test_library(&dir);
+    let p = propose(
+        &dir,
+        "stale-ref",
+        &[gen_op(
+            "video",
+            serde_json::json!({"subject": "海浪"}),
+            "S2.b2.visual[0]",
+        )],
+    );
+    let id = p["id"].as_str().unwrap().to_string();
+    commit(&dir, &id);
+    // commit 后库条目被删（模拟 drop_src）。
+    let idx = std::fs::read_to_string(dir.join("media/index.yaml")).unwrap();
+    let line = "  \"shot:D.1\": {src: media/d.mp4, in: 0s, out: 6s, desc: {景别: 远, 主体: 海浪, 动作: 拍打, 环境: 海岸}}\n";
+    assert!(idx.contains(line), "夹具应含 shot:D.1 行");
+    let idx = idx.replace(line, "");
+    std::fs::write(dir.join("media/index.yaml"), idx).unwrap();
+    let out = execute_ok(&dir, &[]);
+    assert!(out.contains("gen:vid.S2.2 refused"), "{out}");
+    assert!(out.contains("库条目已删"), "{out}");
+    assert!(!dir.join("locks/generate.lock.json").exists());
+    let gens = generators(&dir);
+    let entry = gen_entry(&gens, "gen:vid.S2.2");
+    assert!(entry["lock_ref"].is_null(), "{gens}");
+    assert_eq!(entry["check"]["verdict"], "refused");
+    let ph = placeholder(&gens, "gen:vid.S2.2").expect("占位卡应还在");
+    assert_eq!(ph["state"], "stale_ref", "库条目已删 → 占位卡改 stale_ref");
+    assert_eq!(ph["reason"], "库条目已删");
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(tmp_dir("stale-ref")).ok();
+}
+
+#[test]
+fn execute_missing_provenance_refused() {
+    let dir = fresh_dir("missing-prov");
+    write_test_library(&dir);
+    let p = propose(
+        &dir,
+        "missing-prov",
+        &[gen_op(
+            "image",
+            serde_json::json!({"subject": "工厂"}),
+            "S2.b1.visual[1]",
+        )],
+    );
+    let id = p["id"].as_str().unwrap().to_string();
+    commit(&dir, &id);
+    // commit 后 provenance 行丢了（数据损坏）：拒绝锁定，不编造快照。
+    let idx = std::fs::read_to_string(dir.join("media/index.yaml")).unwrap();
+    let line = "  media/pixabay/factory.jpg: {source_url: \"https://pixabay.com/photos/factory\", source_platform: pixabay, author: Someone, license: pixabay, license_url: \"https://pixabay.com/service/license/\", attribution: \"\", risk: clean, fetched_at: \"2026-12-02T00:00:00+08:00\"}\n";
+    assert!(idx.contains(line), "夹具应含 factory.jpg 的 provenance 行");
+    let idx = idx.replace(line, "");
+    std::fs::write(dir.join("media/index.yaml"), idx).unwrap();
+    let out = execute_ok(&dir, &[]);
+    assert!(out.contains("gen:img.S2.1 refused"), "{out}");
+    assert!(out.contains("缺 provenance 行"), "{out}");
+    assert!(!dir.join("locks/generate.lock.json").exists());
+    let gens = generators(&dir);
+    assert!(gen_entry(&gens, "gen:img.S2.1")["lock_ref"].is_null());
+    let ph = placeholder(&gens, "gen:img.S2.1").expect("占位卡应还在");
+    assert_eq!(
+        ph["state"], "generating",
+        "缺 provenance 是数据损坏，state 不改 stale_ref"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(tmp_dir("missing-prov")).ok();
+}
+
+#[test]
+fn execute_no_generators_yaml_exits_zero() {
+    let dir = fresh_dir("no-gens");
+    write_test_library(&dir);
+    let out = execute_ok(&dir, &[]);
+    assert!(out.contains("没有待执行的 generate 条目"), "{out}");
+    assert!(!dir.join("locks/generate.lock.json").exists());
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(tmp_dir("no-gens")).ok();
+}

@@ -19,6 +19,7 @@ mod change;
 mod collect;
 mod diff;
 mod exam;
+mod execute;
 mod generate_check;
 mod geobase;
 mod golden;
@@ -197,6 +198,17 @@ enum Cmd {
         /// 只算成本预估（字数与估算时长），不构造 provider、不调网络、不写文件
         #[arg(long)]
         dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 执行 Generate：跑反向检查，通过/警告后写 locks/generate.lock.json、
+    /// 条目 lock_ref 写成指针、删占位卡（C-M3 后续 lane，设计 §4.4/§5/U22）。
+    /// 不带 --id 则执行全部待执行项；refused/skip 是记录在案的结果，退出码 0
+    Execute {
+        dir: PathBuf,
+        /// 只执行这一条，例如 gen:img.S2.1
+        #[arg(long)]
+        id: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -505,6 +517,7 @@ fn real_main() -> ExitCode {
             dry_run,
             json,
         } => resynth_cmd(&dir, sentence.as_deref(), dry_run, json),
+        Cmd::Execute { dir, id, json } => execute::execute_cmd(&dir, id.as_deref(), json),
         Cmd::Answer {
             dir,
             item,

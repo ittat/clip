@@ -22,7 +22,87 @@
 //! 都是同一函数写读、自洽），所以这次值变不破坏任何回归；但真实工程里已有的旧锁文件
 //! 会有一次指纹失配、触发一次重新合成，之后即稳定——这是抽取的已知代价，不是静默漂移。
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+/// 来源元数据快照（设计 §5.2 D24、U22 已定）：锁记录里存的 8 字段全量 +
+/// 有 `content_id` 时带上。快照的主人是 provenance 表（原则⑤），锁里只存
+/// 快照、不复制文件；缺行时拒绝锁定、不编造（见 `clip execute`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvenanceSnapshot {
+    pub source_url: String,
+    pub source_platform: String,
+    pub author: String,
+    pub license: String,
+    pub license_url: String,
+    pub attribution: String,
+    pub risk: String,
+    pub fetched_at: String,
+    /// Content ID 注册标记（设计 D56）：有值时带上，缺字段 = 未核查。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_id: Option<bool>,
+}
+
+impl ProvenanceSnapshot {
+    /// 从 `core_model::Provenance` 行原样快照（字段一一对应，不推导、不补值）。
+    pub fn from_provenance(p: &core_model::Provenance) -> Self {
+        ProvenanceSnapshot {
+            source_url: p.source_url.clone(),
+            source_platform: p.source_platform.clone(),
+            author: p.author.clone(),
+            license: p.license.clone(),
+            license_url: p.license_url.clone(),
+            attribution: p.attribution.clone(),
+            risk: p.risk.clone(),
+            fetched_at: p.fetched_at.clone(),
+            content_id: p.content_id,
+        }
+    }
+}
+
+/// 本次反向检查的记录（设计 §8 总口径、U22 已定）：检查结果写进锁记录
+/// （锁定成功时）或条目的 `check` 字段（拒绝锁定时），不只打印在终端上。
+/// `kind` 与结论、数值、理由四项齐全；各 kind 专用的数值字段只在相关 kind
+/// 出现时写（`skip_serializing_if`），不编无关字段。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockCheck {
+    /// kind：`image` / `video` / `music`。
+    pub kind: String,
+    /// 结论：`pass`（通过）/ `warn`（警告后继续锁定）/ `incomplete`
+    /// （未完成，标注后继续锁定）/ `refused`（拒绝锁定）。
+    pub verdict: String,
+    /// 理由（多条用 `；` 连接；拒绝时写明拒绝原因）。
+    pub note: String,
+    /// image：比对阈值（interim 500‰，U20 未校准前的临时值，见 `clip execute`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold_permille: Option<i64>,
+    /// image：总分（三字段 `similarity_permille` 的最小值，D67）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_permille: Option<i64>,
+    /// image：spec 主体对入库主体的相似度。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_permille: Option<i64>,
+    /// image：spec 动作对入库动作的相似度。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_permille: Option<i64>,
+    /// image：spec 环境对入库环境的相似度。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_permille: Option<i64>,
+    /// image：景别比对结果（`equal` / `adjacent`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framing: Option<String>,
+    /// image：spec 提供了哪些字段（供人分辨“未指定”与“不匹配”，不编造未写字段）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_fields: Vec<String>,
+    /// music：所需小节数（D62）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_bars: Option<u32>,
+    /// music：实有小节数（D62）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_bars: Option<u32>,
+    /// music：响度处置（本次一律 `"not_measured"`——入库时未量响度，U13）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness: Option<String>,
+}
 
 /// 锁模式（设计 §3.1、§5）：产出本身 / 引用 / 只存源描述。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -198,16 +278,23 @@ pub fn fingerprint(
     format!("{provider_model}:{h:016x}")
 }
 
-/// 锁记录（设计 §5.1）：每条锁记生产者（包 id + 模型）与指纹。
+/// 锁记录（设计 §5.1、§5.2 D24、U22 已定）：每条锁记生产者（包 id + 模型）
+/// 与指纹；库查找锁再记引用、内容哈希、库版本、pick、来源快照与本次检查记录。
 ///
-/// 只定义类型，不实现读写——读写的主人以后再定（原则⑤：锁事实只有一个主人）。
-/// 注意：这不是 resynth 的 TTS 锁条目（那条目另有词级时间与反向检查结果，
-/// 形态不同，见 `resynth.rs` 的注释）；两者各有主人，不强行合一。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+/// 只定义类型，不实现读写——读写的主人是 `clip execute`（原则⑤：锁事实只有
+/// 一个主人）。注意：这不是 resynth 的 TTS 锁条目（那条目另有词级时间与反向
+/// 检查结果，形态不同，见 `resynth.rs` 的注释）；两者各有主人，不强行合一。
+/// TTS 锁形态套不上的地方（U22 已定）：TTS 锁的是产出字节（audio 路径 + dur +
+/// hash + 词级时间），库引用锁的是引用（entry_ref + entry_hash +
+/// library_version + 快照），所以只复用文件级形状（`{entries, format}` +
+/// pretty JSON），不复用条目形状；本 struct 的扩展字段就是为此加的。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockRecord {
     /// 生产者：包 id（如 `tts-mimo`、`lib-image`）。
     pub provider: String,
-    /// 模型 id + 版本（如 `mimo-v2.5-tts`）。
+    /// 模型 id + 版本（如 `mimo-v2.5-tts`）；库查找包取条目 `fingerprint` 的
+    /// model 段，即包 id（如 `lib-image`；lib-music 无模型，生产者就是确定性
+    /// 筛选本身，不编一个模型名）。
     pub model: String,
     /// 指纹（[`fingerprint`] 的输出）。
     pub fingerprint: String,
@@ -220,6 +307,23 @@ pub struct LockRecord {
     pub entry_ref: Option<String>,
     /// 创建者（设计 §3.1 的 by 口径：`human` 或 `ai:<name>`）。
     pub created_by: String,
+    /// 条目内容哈希（U22）：FNV-1a hex，对条目索引记录 + 其 src 内容哈希
+    /// （`media.sources` 表）做规范化哈希；漂移只看它（原则⑦：确定性可算）。
+    #[serde(default)]
+    pub entry_hash: String,
+    /// 库版本（U22）：FNV-1a hex，对 `media/index.yaml` 字节 + 有
+    /// `media/images.yaml` 时其字节做哈希；只作审计，不做漂移判定。
+    #[serde(default)]
+    pub library_version: String,
+    /// 锁定的 pick（1-based，条目的一级字段；原则⑦：选过的就是事实）。
+    #[serde(default)]
+    pub pick: u32,
+    /// 来源元数据快照（8 字段全量 + 有 `content_id` 时带上；见 [`ProvenanceSnapshot`]）。
+    #[serde(default)]
+    pub provenance: ProvenanceSnapshot,
+    /// 本次反向检查记录（见 [`LockCheck`]）。
+    #[serde(default)]
+    pub check: LockCheck,
 }
 
 /// 占位卡状态（设计 §6.1）。
@@ -563,9 +667,32 @@ mod tests {
             slot: "S2.b1.visual[1]".to_string(),
             entry_ref: Some("shot:B.12".to_string()),
             created_by: "human".to_string(),
+            entry_hash: "0123456789abcdef".to_string(),
+            library_version: "fedcba9876543210".to_string(),
+            pick: 1,
+            provenance: ProvenanceSnapshot {
+                source_url: "https://pixabay.com/photos/factory".to_string(),
+                source_platform: "pixabay".to_string(),
+                author: "Someone".to_string(),
+                license: "pixabay".to_string(),
+                license_url: "https://pixabay.com/service/license/".to_string(),
+                attribution: String::new(),
+                risk: "clean".to_string(),
+                fetched_at: "2026-12-02T00:00:00+08:00".to_string(),
+                content_id: None,
+            },
+            check: LockCheck {
+                kind: "image".to_string(),
+                verdict: "pass".to_string(),
+                note: "总分 1000‰，阈值 500‰".to_string(),
+                threshold_permille: Some(500),
+                total_permille: Some(1000),
+                ..LockCheck::default()
+            },
         };
         let text = serde_json::to_string(&rec).unwrap();
-        // 字段顺序即 struct 声明顺序（provider、model、fingerprint、kind、slot、entry_ref、created_by）。
+        // 字段顺序即 struct 声明顺序（provider、model、fingerprint、kind、slot、
+        // entry_ref、created_by、entry_hash、library_version、pick、provenance、check）。
         let order = [
             "\"provider\"",
             "\"model\"",
@@ -574,6 +701,11 @@ mod tests {
             "\"slot\"",
             "\"entry_ref\"",
             "\"created_by\"",
+            "\"entry_hash\"",
+            "\"library_version\"",
+            "\"pick\"",
+            "\"provenance\"",
+            "\"check\"",
         ];
         let mut pos = 0;
         for key in order {

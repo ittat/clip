@@ -11,11 +11,10 @@
 //! 阈值说明（U13/U20）：量与阈值一律由调用方以参数传入，测试用测试内常量，
 //! 本模块不冻结任何真实阈值——数值等真实库校准后再冻结成断言。
 //!
-//! 调用方说明：本模块的调用方是尚未落地的执行命令（U22：锁定前跑反向检查）。
-//! C-M3 先落纯函数与单测，执行命令 lane 接线时去掉本 allow；不要在别处
-//! 另起一套比对。
-
-#![allow(dead_code)]
+//! 调用方说明：本模块的调用方是执行命令（`clip execute`，U22：锁定前跑反向检查）。
+//! 图表检查（`check_chart_data`）与响度实测（`measure_loudness_lufs`）目前
+//! 只有单测调用——前者等 geo-base 插件 lane（D73/D74），后者等 U13 的量与阈值
+//! 定了之后再接生产调用方；两者各带窄 `allow(dead_code)`，不另起一套比对。
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -334,6 +333,9 @@ fn fmt_lufs(v: f64) -> String {
 ///（谱通量 + 自相关），没有响度函数；本机 ffmpeg 8.1.2 带 `loudnorm`
 /// 滤镜，可直接产出该量——所以这里接 ffmpeg，不另起助手脚本。
 /// 失败时返回 Err（写明原因），调用方按 `NotMeasured` 处置，绝不编数字。
+// U13 的量与阈值未定：execute lane 不在生产路径里调它（检查只读存量，
+// 但入库时根本没量，所以本次走 NotMeasured）；等量与阈值定了之后再接生产调用方。
+#[allow(dead_code)]
 pub fn measure_loudness_lufs(path: &Path) -> Result<LoudnessMeasurement, String> {
     let out = std::process::Command::new("ffmpeg")
         .args([
@@ -364,6 +366,8 @@ pub fn measure_loudness_lufs(path: &Path) -> Result<LoudnessMeasurement, String>
 
 /// 解析 loudnorm 的 JSON 输出（`print_format=json` 打印在 stderr 里，
 /// 形如 `{ "input_i": "-16.12", ... }`）。纯函数，可单测。
+// 只被 `measure_loudness_lufs` 调用（同上，等 U13 再接生产调用方）。
+#[allow(dead_code)]
 pub fn parse_loudnorm_json(stderr: &str) -> Option<LoudnessMeasurement> {
     let start = stderr.find('{')?;
     let end = stderr.rfind('}')?;
@@ -383,6 +387,8 @@ pub fn parse_loudnorm_json(stderr: &str) -> Option<LoudnessMeasurement> {
 
 /// 图表/地图的数据（D73/D74 的比对输入）：数值、标签、单位、范围四项，
 /// 全是字符串（数值比对时按数字比，见 `check_chart_data`）。
+// 等 geo-base 插件 lane（D73/D74）再接生产调用方；目前只有单测调用。
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChartData {
     /// 渲染所用的每个数据值（键 → 值，如 `"2024.人口" → "14.1"`）。
@@ -396,6 +402,8 @@ pub struct ChartData {
 }
 
 /// 图表/地图数据校验的结论（D73/D74）：通过（附校验项数）/ 拒绝入库（逐项不匹配）。
+// 等 geo-base 插件 lane（D73/D74）再接生产调用方；目前只有单测调用。
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChartCheck {
     Pass { checked_items: usize },
@@ -407,6 +415,8 @@ pub enum ChartCheck {
 /// 数据源的唯一主人是 spec（D74）：比对是 spec 与插件回执的逐项等值，
 /// 回执与 spec 不一致时拒绝入库并报错，不静默接受。数值能解析为数字时按数字比
 ///（`"1.0"` 与 `"1"` 相等），否则按去空白后的字符串比。
+// 等 geo-base 插件 lane（D73/D74）再接生产调用方；目前只有单测调用。
+#[allow(dead_code)]
 pub fn check_chart_data(spec: &ChartData, receipt: &ChartData) -> ChartCheck {
     let mut mismatches: Vec<String> = Vec::new();
     let mut checked = 0usize;
@@ -444,6 +454,8 @@ pub fn check_chart_data(spec: &ChartData, receipt: &ChartData) -> ChartCheck {
 /// 图表数值等值：数字按数值比（"1.0" 与 "1" 相等），非数字按去空白后的字符串比。
 // 工作区禁浮点比较，这里窄 allow：要的就是数值相等（小数写法不同仍相等），
 // 字符串比对会误判；图表数值不含 NaN/无穷，不触发浮点比较的陷阱。
+// 只被 `check_chart_data` 调用（同上，等 geo-base 插件 lane）。
+#[allow(dead_code)]
 #[allow(clippy::float_cmp)]
 fn values_equal(a: &str, b: &str) -> bool {
     match (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
