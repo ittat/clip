@@ -381,7 +381,28 @@ enum GoldenCmd {
     },
 }
 
+// Windows 默认主线程栈只有 1MB，本二进制启动路径（clap 解析 + main 的大
+// match 分发）的栈用量约 1.05MB：`ulimit -s 1024` 下 `--help`、`find`、
+// `validate`、`propose`、`collect` 全都栈溢出（0xC00000FD），`ulimit -s 1100`
+// 就全过；Linux/macOS 默认 8MB 所以一直没暴露，C-M3 只是把它推过了临界点。
+// 因此 main 只做一件事：起一个 8MB 栈的线程跑真正的入口，退出码与 panic
+// 口径原样透传。原则⑦：二进制行为不应依赖操作系统默认栈大小。
 fn main() -> ExitCode {
+    match std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(real_main)
+    {
+        Ok(handle) => match handle.join() {
+            Ok(code) => code,
+            // panic hook 在子线程里直接 process::exit(3)，正常走不到这里；
+            // 万一走到，按内部错误处理，不再 panic。
+            Err(_) => ExitCode::from(EXIT_INTERNAL),
+        },
+        Err(_) => ExitCode::from(EXIT_INTERNAL),
+    }
+}
+
+fn real_main() -> ExitCode {
     // panic 一律视为内部错误（退出码 3），而不是默认的 101
     std::panic::set_hook(Box::new(|info| {
         eprintln!("内部错误：{info}");
