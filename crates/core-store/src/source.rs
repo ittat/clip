@@ -164,6 +164,17 @@ pub fn write_tts_lock(root: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::write(path, bytes)
 }
 
+/// 写 `locks/generate.lock.json`：只有执行命令（`clip execute`）可以调用。
+/// 与 `write_tts_lock` 同款守卫——变更集不能写锁文件（见 `write_edited` 的守卫，
+/// D22：锁定由执行命令做，变更集绝不能写锁）。
+pub fn write_generate_lock(root: &Path, bytes: &[u8]) -> io::Result<()> {
+    let path = root.join("locks/generate.lock.json");
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(path, bytes)
+}
+
 /// `history/` 下的文件（变更集记录、待审阅的提案）。不属于源文件，不影响编译。
 fn history_path(root: &Path, name: &str) -> io::Result<std::path::PathBuf> {
     let ok = name.starts_with("history/")
