@@ -196,6 +196,49 @@ pub struct Media {
     /// 素材来源哈希（设计 §4 / 原则 ③）：{media/<文件>: <fnv 内容哈希>}，
     /// 重跑入库时同一份素材直接复用旧结果。
     pub sources: BTreeMap<String, String>,
+    /// 静帧图片库（C-M3，U3 定夺后落地）：`media/images.yaml`，与镜头表
+    /// 完全独立——图片不进 `media/index.yaml` 的 shots 表，不造假镜头/假向量。
+    pub images: BTreeMap<ImageId, Image>,
+    /// 来源元数据（C-M3，设计 §7.2 D38/D39）：{src: Provenance}，由 B 路
+    /// `merge_provenance` 写入索引；图片的 risk 档位从这里读（unknown 或
+    /// 缺行 = 未知，默认不进干净库召回）。
+    pub provenance: BTreeMap<String, Provenance>,
+}
+
+/// 静帧图片（C-M3，`media/images.yaml` 一行，U3 定夺后落地）：描述四字段
+/// + 尺寸 + 授权档。向量不在这里——向量归 `media/vectors.bin` sidecar
+///   （与镜头同一 CLIPVEC1 格式，键是图片 id），将来由 embed 扩展填；来源与
+///   风险也不在这里——风险归索引 provenance 表（键是 src），sidecar JSON
+///   随文件保存（`<输入文件>.provenance.json`，B 路约定）。
+#[derive(Clone, Debug)]
+pub struct Image {
+    /// 工程相对路径，如 `media/pixabay/sea.jpg`。
+    pub src: String,
+    /// 描述四字段：景别/主体/动作/环境（与镜头 desc 同口径；缺描述不进候选）。
+    pub desc: BTreeMap<String, String>,
+    /// 像素宽（可选；将来供 aspect 过滤用，C-M3 查找不用）。
+    pub w: Option<u32>,
+    /// 像素高（可选）。
+    pub h: Option<u32>,
+    /// 授权档（与镜头同口径：None = 未标注视为已授权，Some(false) 硬过滤）。
+    pub authorized: Option<bool>,
+}
+
+/// 来源元数据一行（C-M3 D39/D56/U12；与 `core-store::load::raw::Provenance`
+/// 同字段，load 时原样搬运）。
+#[derive(Clone, Debug, Default)]
+pub struct Provenance {
+    pub source_url: String,
+    pub source_platform: String,
+    pub author: String,
+    pub license: String,
+    pub license_url: String,
+    pub attribution: String,
+    /// 风险三档 clean / attribution / unknown（缺省 unknown）。
+    pub risk: String,
+    pub fetched_at: String,
+    pub content_id: Option<bool>,
+    pub tags: Vec<String>,
 }
 
 /// 标记：人或 AI 在素材上打的有名刻度（素材坐标）。

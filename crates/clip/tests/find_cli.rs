@@ -20,7 +20,7 @@ fn two_shot_dir(tag: &str) -> PathBuf {
     std::fs::create_dir_all(dir.join("media")).unwrap();
     std::fs::write(
         dir.join("media/index.yaml"),
-        "shots:\n  \"shot:N.1\": {src: media/a.mp4, in: 0s, out: 4s, desc: {景别: 近, 主体: 主持人, 动作: 说话, 环境: 演播室}}\n  \"shot:F.1\": {src: media/b.mp4, in: 0s, out: 6s, desc: {景别: 远, 主体: 城市, 动作: 车流, 环境: 夜景}}\nevents: {}\nmusic: {}\nmarks: {}\n",
+        "shots:\n  \"shot:N.1\": {src: media/a.mp4, in: 0s, out: 4s, desc: {景别: 近, 主体: 主持人, 动作: 说话, 环境: 演播室}}\n  \"shot:F.1\": {src: media/b.mp4, in: 0s, out: 6s, desc: {景别: 远, 主体: 城市, 动作: 车流, 环境: 夜景}}\nevents: {}\nmusic: {}\nmarks: {}\nprovenance:\n  media/a.mp4: {source_url: \"\", source_platform: pixabay, author: \"\", license: pixabay, license_url: \"\", attribution: \"\", risk: clean, fetched_at: \"\"}\n  media/b.mp4: {source_url: \"\", source_platform: pixabay, author: \"\", license: pixabay, license_url: \"\", attribution: \"\", risk: clean, fetched_at: \"\"}\n",
     )
     .unwrap();
     // vectors.bin：magic + u32 model_len + model + u32 dim + u32 count +

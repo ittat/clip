@@ -68,6 +68,125 @@ pub struct IndexMark {
     pub by: String,
 }
 
+/// 来源元数据（C-M3 §7.2，D38–D45）：文件级事实，键是 `src`（与 `sources` 同键）。
+/// 8 个必填字段 + 2 个可选字段（`content_id` D56、`tags` U12 定夺：配乐风格/
+/// 情绪 tags 的落点是 `provenance.tags`；配乐检索的唯一实现在 core-collab 的
+/// `lookup_music`（设计 D55），本 crate 不再另存一份筛选实现）。
+/// `risk` 由收集器按 D31 映射表推导写入，禁止手写（D41）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Provenance {
+    /// 原始页面 / 帖子链接；不存下载直链（D42）；用户上传为空串。
+    pub source_url: String,
+    /// 枚举（D40）：user_upload/x/youtube/pixabay/pexels/openverse/archive/
+    /// wikimedia/nasa/incompetech/fma。
+    pub source_platform: String,
+    /// 作者 / 频道名原文；未知为空串，不编造。
+    pub author: String,
+    /// 枚举（D40）：cc0/pd/cc-by/cc-by-sa/pixabay/pexels/nasa/unknown。
+    pub license: String,
+    /// 许可原文链接；未知为空串。
+    pub license_url: String,
+    /// 署名串原文；CC BY 类必填（D37）。
+    pub attribution: String,
+    /// clean/attribution/unknown，按 D31 映射推导。
+    pub risk: String,
+    /// 抓取时间（ISO 8601）；首次抓取时间，哈希复用时保留不动（D44）。
+    pub fetched_at: String,
+    /// Content ID 注册标记（D56）：Some(true/false) = 已核查，None = 未核查。
+    pub content_id: Option<bool>,
+    /// 风格 / 情绪 tags（U12 定夺：`IndexMusic` 不加字段，tags 只进 provenance）。
+    /// 配乐筛选（D55）读它；视频/图片收集时一般为空。
+    pub tags: Vec<String>,
+}
+
+/// `license` 枚举值（D40 写死）。
+pub const LICENSES: &[&str] = &[
+    "cc0", "pd", "cc-by", "cc-by-sa", "pixabay", "pexels", "nasa", "unknown",
+];
+
+/// `source_platform` 枚举值（D40 写死）。
+pub const SOURCE_PLATFORMS: &[&str] = &[
+    "user_upload",
+    "x",
+    "youtube",
+    "pixabay",
+    "pexels",
+    "openverse",
+    "archive",
+    "wikimedia",
+    "nasa",
+    "incompetech",
+    "fma",
+];
+
+/// `risk` 三档（D31/D40 的取值范围；`Risk` 枚举见 `crate::recall`）。
+pub const RISKS: &[&str] = &["clean", "attribution", "unknown"];
+
+/// 校验 `license` 枚举值；非法时报 Err（D45：非法枚举值读盘报 Err）。
+pub fn check_license(v: &str) -> Result<(), String> {
+    if LICENSES.contains(&v) {
+        Ok(())
+    } else {
+        Err(format!(
+            "license `{v}` 不合法，应为 {}",
+            LICENSES.join(" / ")
+        ))
+    }
+}
+
+/// 校验 `source_platform` 枚举值；非法时报 Err（D45）。
+pub fn check_source_platform(v: &str) -> Result<(), String> {
+    if SOURCE_PLATFORMS.contains(&v) {
+        Ok(())
+    } else {
+        Err(format!(
+            "source_platform `{v}` 不合法，应为 {}",
+            SOURCE_PLATFORMS.join(" / ")
+        ))
+    }
+}
+
+/// 校验 `risk` 枚举值；非法时报 Err（D45）。
+pub fn check_risk(v: &str) -> Result<(), String> {
+    if RISKS.contains(&v) {
+        Ok(())
+    } else {
+        Err(format!(
+            "risk `{v}` 不合法，应为 clean / attribution / unknown"
+        ))
+    }
+}
+
+/// D31 映射表（原则④：映射是确定函数，不是每次现判）+ D37：
+/// `license` → `risk`，CC BY 类缺 `attribution` 时记 `unknown` 并返回 warning。
+/// 唯一例外：`source_platform=user_upload` 时 `risk=clean`，与 `license` 无关。
+/// 返回 `(risk, Option<warning>)`。
+pub fn derive_risk(
+    license: &str,
+    source_platform: &str,
+    attribution: &str,
+) -> (String, Option<String>) {
+    if source_platform == "user_upload" {
+        return ("clean".to_string(), None);
+    }
+    let base = match license {
+        "cc0" | "pd" => "clean",
+        "pixabay" | "pexels" => "clean",
+        "cc-by" | "cc-by-sa" => "attribution",
+        "nasa" => "attribution",
+        _ => "unknown",
+    };
+    if base == "attribution" && attribution.trim().is_empty() {
+        return (
+            "unknown".to_string(),
+            Some(format!(
+                "license 为 {license} 但缺 attribution（署名串），risk 记 unknown：请补署名串再入库"
+            )),
+        );
+    }
+    (base.to_string(), None)
+}
+
 /// 现有 `media/index.yaml` 解析后的内容（合并用）。
 #[derive(Clone, Debug, Default)]
 pub struct ExistingIndex {
@@ -76,6 +195,7 @@ pub struct ExistingIndex {
     pub marks: BTreeMap<String, IndexMark>,
     pub analysis: BTreeMap<String, String>,
     pub sources: BTreeMap<String, String>,
+    pub provenance: BTreeMap<String, Provenance>,
 }
 
 /// 读现有 `media/index.yaml`（不存在 = 空索引，刚初始化的工程）。
@@ -146,6 +266,19 @@ pub fn read_existing(dir: &Path) -> Result<ExistingIndex, String> {
             out.marks.insert(id, mk);
         }
     }
+    // provenance 表（D43/D45）：缺表 = 空表，不报错；单行缺字段按缺省补
+    //（license/risk 缺省 unknown，其余空串）；非法枚举值报 Err。
+    if let Some(prov) = v.get("provenance").and_then(|x| x.as_mapping()) {
+        for (k, p) in prov {
+            let src = k
+                .as_str()
+                .ok_or_else(|| format!("media/index.yaml：来源 src 不是字符串：{k:?}"))?
+                .to_string();
+            let row = parse_provenance(&src, p)
+                .map_err(|e| format!("media/index.yaml provenance {src}：{e}"))?;
+            out.provenance.insert(src, row);
+        }
+    }
     Ok(out)
 }
 
@@ -165,6 +298,89 @@ pub fn drop_src(idx: &mut ExistingIndex, src: &str) {
         .retain(|_, m| !dead_shots.iter().any(|s| &m.shot == s));
     idx.music.retain(|_, m| m.src != src);
     idx.sources.remove(src);
+    idx.provenance.remove(src);
+}
+
+/// 解析一行 provenance（D45）：缺字段按缺省补（license/risk 缺省 unknown，
+/// 其余空串，content_id/tags 缺省为空）；非法枚举值报 Err。
+fn parse_provenance(_src: &str, v: &serde_yaml_ng::Value) -> Result<Provenance, String> {
+    let m = v.as_mapping().ok_or_else(|| "来源行应为映射".to_string())?;
+    let get = |key: &str| {
+        m.get(serde_yaml_ng::Value::String(key.to_string()))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let license = {
+        let s = get("license");
+        if s.is_empty() {
+            "unknown".to_string()
+        } else {
+            check_license(&s)?;
+            s
+        }
+    };
+    let risk = {
+        let s = get("risk");
+        if s.is_empty() {
+            "unknown".to_string()
+        } else {
+            check_risk(&s)?;
+            s
+        }
+    };
+    let source_platform = {
+        let s = get("source_platform");
+        if !s.is_empty() {
+            check_source_platform(&s)?;
+        }
+        s
+    };
+    let content_id = m
+        .get(serde_yaml_ng::Value::String("content_id".to_string()))
+        .and_then(|v| v.as_bool());
+    let mut tags = Vec::new();
+    if let Some(seq) = m
+        .get(serde_yaml_ng::Value::String("tags".to_string()))
+        .and_then(|x| x.as_sequence())
+    {
+        for t in seq {
+            let s = t
+                .as_str()
+                .ok_or_else(|| "tags 每项应为字符串".to_string())?;
+            tags.push(s.to_string());
+        }
+    }
+    Ok(Provenance {
+        source_url: get("source_url"),
+        source_platform,
+        author: get("author"),
+        license,
+        license_url: get("license_url"),
+        attribution: get("attribution"),
+        risk,
+        fetched_at: get("fetched_at"),
+        content_id,
+        tags,
+    })
+}
+
+/// 只改 `media/index.yaml` 的 provenance 表：读现有索引，插入/覆盖一行后
+/// 原样写回（其余表不动）。供图片入库等不走 `run_ingest` 全流程的落盘用
+///（U3 过渡口径：图片的 provenance 行经此进入索引，shots 表不动）。
+/// `fetched_at` 为空时不补——调用方负责填首次抓取时间。
+pub fn merge_provenance(dir: &Path, src: &str, row: Provenance) -> Result<(), String> {
+    let mut idx = read_existing(dir)?;
+    idx.provenance.insert(src.to_string(), row);
+    write_index(
+        dir,
+        &idx.shots,
+        &idx.music,
+        &idx.marks,
+        &idx.analysis,
+        &idx.sources,
+        &idx.provenance,
+    )
 }
 
 fn string_map(v: &serde_yaml_ng::Value, key: &str) -> BTreeMap<String, String> {
@@ -316,7 +532,9 @@ fn parse_mark(id: &str, v: &serde_yaml_ng::Value) -> Result<IndexMark, String> {
     })
 }
 
-/// 写 `media/index.yaml`：shots/events/music/marks 四表 + analysis/sources。
+/// 写 `media/index.yaml`：shots/events/music/marks 四表 + analysis/sources +
+/// provenance 表（D43：表顺序放在 sources 之后、文件末尾；已有四表 +
+/// analysis/sources 的顺序与逐字节确定性不动）。
 /// 事件从各镜头的 `events` 里汇总（按 ID 排序）；同一输入逐字节相同。
 pub fn write_index(
     dir: &Path,
@@ -325,6 +543,7 @@ pub fn write_index(
     marks: &BTreeMap<String, IndexMark>,
     analysis: &BTreeMap<String, String>,
     sources: &BTreeMap<String, String>,
+    provenance: &BTreeMap<String, Provenance>,
 ) -> Result<(), String> {
     let mut out = String::new();
     // shots 表
@@ -392,6 +611,15 @@ pub fn write_index(
     // analysis / sources 表（空表也写 {}，与旧骨架 `shots: {}` 同一写法）
     out.push_str(&format!("analysis: {}\n", flow_str_map(analysis)));
     out.push_str(&format!("sources: {}\n", flow_str_map(sources)));
+    // provenance 表（D43）：放在 sources 之后、文件末尾；空表写 {}。
+    if provenance.is_empty() {
+        out.push_str("provenance: {}\n");
+    } else {
+        out.push_str("provenance:\n");
+        for (src, p) in provenance {
+            out.push_str(&format!("  {}: {}\n", yaml_str(src), provenance_row(p)));
+        }
+    }
     let media = dir.join("media");
     std::fs::create_dir_all(&media).map_err(|e| format!("创建 {} 失败：{e}", media.display()))?;
     let path = media.join("index.yaml");
@@ -464,6 +692,29 @@ fn flow_str_map(m: &BTreeMap<String, String>) -> String {
         .map(|(k, v)| format!("{}: {}", yaml_str(k), yaml_str(v)))
         .collect();
     format!("{{{}}}", items.join(", "))
+}
+
+/// provenance 一行的 flow map（D39 字段顺序：8 必填 + content_id + tags；
+/// content_id 为 None、tags 为空时省略该键，缺省即“未核查/无 tags”）。
+fn provenance_row(p: &Provenance) -> String {
+    let mut parts: Vec<String> = vec![
+        format!("source_url: {}", yaml_str(&p.source_url)),
+        format!("source_platform: {}", yaml_str(&p.source_platform)),
+        format!("author: {}", yaml_str(&p.author)),
+        format!("license: {}", yaml_str(&p.license)),
+        format!("license_url: {}", yaml_str(&p.license_url)),
+        format!("attribution: {}", yaml_str(&p.attribution)),
+        format!("risk: {}", yaml_str(&p.risk)),
+        format!("fetched_at: {}", yaml_str(&p.fetched_at)),
+    ];
+    if let Some(c) = p.content_id {
+        parts.push(format!("content_id: {c}"));
+    }
+    if !p.tags.is_empty() {
+        let tags: Vec<String> = p.tags.iter().map(|t| yaml_str(t)).collect();
+        parts.push(format!("tags: [{}]", tags.join(", ")));
+    }
+    format!("{{{}}}", parts.join(", "))
 }
 
 /// f64 写进 YAML：f64 的 Display 本来就是最短表示（120.0 → "120"，0.01 → "0.01"），
@@ -569,7 +820,32 @@ mod tests {
         )]
         .into_iter()
         .collect();
-        write_index(dir, &shots, &music, &BTreeMap::new(), &analysis, &sources).unwrap();
+        let mut provenance = BTreeMap::new();
+        provenance.insert(
+            "media/arkansas_hailstorm.mp4".to_string(),
+            Provenance {
+                source_url: "https://example.com/page".to_string(),
+                source_platform: "pixabay".to_string(),
+                author: "Someone".to_string(),
+                license: "pixabay".to_string(),
+                license_url: "https://pixabay.com/service/license/".to_string(),
+                attribution: String::new(),
+                risk: "clean".to_string(),
+                fetched_at: "2026-12-02T08:00:00+08:00".to_string(),
+                content_id: None,
+                tags: vec![],
+            },
+        );
+        write_index(
+            dir,
+            &shots,
+            &music,
+            &BTreeMap::new(),
+            &analysis,
+            &sources,
+            &provenance,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -600,6 +876,15 @@ mod tests {
             ta.contains("analysis: {asr: faster-whisper small, tool: clip-ingest}"),
             "{ta}"
         );
+        // provenance 表在 sources 之后、文件末尾（D43）；行内字段按 D39 顺序。
+        assert!(
+            ta.contains("provenance:\n  media/arkansas_hailstorm.mp4: {source_url: \"https://example.com/page\", source_platform: pixabay, author: Someone, license: pixabay, license_url: \"https://pixabay.com/service/license/\", attribution: \"\", risk: clean, fetched_at: \"2026-12-02T08:00:00+08:00\"}"),
+            "{ta}"
+        );
+        assert!(
+            ta.trim_end().ends_with('}'),
+            "provenance 是最后一张表，文件末尾无多余空行：{ta:?}"
+        );
         std::fs::remove_dir_all(&a).ok();
         std::fs::remove_dir_all(&b).ok();
     }
@@ -625,6 +910,139 @@ mod tests {
             back.sources["media/arkansas_hailstorm.mp4"],
             "0123456789abcdef"
         );
+        let prov = &back.provenance["media/arkansas_hailstorm.mp4"];
+        assert_eq!(prov.source_platform, "pixabay");
+        assert_eq!(prov.license, "pixabay");
+        assert_eq!(prov.risk, "clean");
+        assert_eq!(prov.author, "Someone");
+        assert_eq!(prov.fetched_at, "2026-12-02T08:00:00+08:00");
+        assert_eq!(prov.content_id, None);
+        assert!(prov.tags.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn provenance_missing_table_is_empty_not_error() {
+        // D46 前置：旧索引无 provenance 表，读盘不报错、表为空。
+        let dir = std::env::temp_dir().join(format!("clip-ingest-test-g-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("media")).unwrap();
+        std::fs::write(
+            dir.join("media/index.yaml"),
+            "shots: {}\nevents: {}\nmusic: {}\nmarks: {}\nanalysis: {}\nsources: {}\n",
+        )
+        .unwrap();
+        let back = read_existing(&dir).unwrap();
+        assert!(back.provenance.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn provenance_row_defaults_and_illegal_enum_errors() {
+        // D45：单行缺字段按缺省补（license/risk 缺省 unknown，其余空串）；
+        // 非法枚举值报 Err。
+        let dir = std::env::temp_dir().join(format!("clip-ingest-test-h-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("media")).unwrap();
+        std::fs::write(
+            dir.join("media/index.yaml"),
+            "shots: {}\nevents: {}\nmusic: {}\nmarks: {}\nanalysis: {}\nsources: {}\nprovenance:\n  media/a.mp4: {source_platform: pixabay}\n",
+        )
+        .unwrap();
+        let back = read_existing(&dir).unwrap();
+        let p = &back.provenance["media/a.mp4"];
+        assert_eq!(p.license, "unknown");
+        assert_eq!(p.risk, "unknown");
+        assert_eq!(p.source_url, "");
+        assert_eq!(p.source_platform, "pixabay");
+        assert_eq!(p.content_id, None);
+        std::fs::write(
+            dir.join("media/index.yaml"),
+            "shots: {}\nevents: {}\nmusic: {}\nmarks: {}\nanalysis: {}\nsources: {}\nprovenance:\n  media/a.mp4: {source_platform: pixabay, license: mit}\n",
+        )
+        .unwrap();
+        assert!(read_existing(&dir).is_err(), "非法 license 须报 Err");
+        std::fs::write(
+            dir.join("media/index.yaml"),
+            "shots: {}\nevents: {}\nmusic: {}\nmarks: {}\nanalysis: {}\nsources: {}\nprovenance:\n  media/a.mp4: {source_platform: nowhere, license: cc0}\n",
+        )
+        .unwrap();
+        assert!(
+            read_existing(&dir).is_err(),
+            "非法 source_platform 须报 Err"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn provenance_round_trips_optional_fields() {
+        // content_id 与 tags 是可选字段：有值时写盘、无值时省略，读回一致。
+        let dir = std::env::temp_dir().join(format!("clip-ingest-test-i-{}", std::process::id()));
+        let mut prov = BTreeMap::new();
+        prov.insert(
+            "media/song.mp3".to_string(),
+            Provenance {
+                source_platform: "pixabay".to_string(),
+                license: "pixabay".to_string(),
+                risk: "clean".to_string(),
+                fetched_at: "2026-12-02T08:00:00+08:00".to_string(),
+                content_id: Some(false),
+                tags: vec!["calm".to_string(), "piano".to_string()],
+                ..Default::default()
+            },
+        );
+        write_index(
+            &dir,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &prov,
+        )
+        .unwrap();
+        let back = read_existing(&dir).unwrap();
+        let p = &back.provenance["media/song.mp3"];
+        assert_eq!(p.content_id, Some(false));
+        assert_eq!(p.tags, vec!["calm".to_string(), "piano".to_string()]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn derive_risk_follows_mapping_and_cc_by_needs_attribution() {
+        // D31 映射 + D37：CC BY 类缺 attribution 记 unknown 并 warning；
+        // user_upload 例外与 license 无关。
+        assert_eq!(derive_risk("cc0", "openverse", "").0, "clean");
+        assert_eq!(derive_risk("pixabay", "pixabay", "").0, "clean");
+        assert_eq!(
+            derive_risk("cc-by", "incompetech", "Kevin MacLeod").0,
+            "attribution"
+        );
+        let (risk, warn) = derive_risk("cc-by-sa", "wikimedia", "");
+        assert_eq!(risk, "unknown");
+        assert!(warn.is_some(), "缺 attribution 须有 warning");
+        assert_eq!(derive_risk("nasa", "nasa", "NASA").0, "attribution");
+        assert_eq!(derive_risk("unknown", "x", "").0, "unknown");
+        assert_eq!(derive_risk("unknown", "user_upload", "").0, "clean");
+        assert_eq!(derive_risk("cc-by", "user_upload", "").0, "clean");
+    }
+
+    #[test]
+    fn drop_src_removes_provenance_row() {
+        // D43：drop_src 加 provenance.remove(src)，其他 src 的行不动。
+        let dir = std::env::temp_dir().join(format!("clip-ingest-test-j-{}", std::process::id()));
+        write_sample(&dir);
+        let mut idx = read_existing(&dir).unwrap();
+        idx.provenance.insert(
+            "media/other.mp4".to_string(),
+            Provenance {
+                source_platform: "user_upload".to_string(),
+                license: "unknown".to_string(),
+                risk: "clean".to_string(),
+                ..Default::default()
+            },
+        );
+        drop_src(&mut idx, "media/arkansas_hailstorm.mp4");
+        assert!(!idx.provenance.contains_key("media/arkansas_hailstorm.mp4"));
+        assert!(idx.provenance.contains_key("media/other.mp4"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

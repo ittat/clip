@@ -15,8 +15,16 @@ pub const SOURCE_FILES: &[&str] = &[
     "rules.yaml",
     "queue.yaml",
     "media/index.yaml",
+    // C-M3：静帧图片库（`media/images.yaml`，U3 定夺后落地）。与镜头表
+    // 完全独立：图片不进 `media/index.yaml` 的 shots 表；文件缺省时
+    // load 给空表，旧工程不受影响。
+    "media/images.yaml",
     "locks/tts.lock.json",
     "locks/solver.lock.json",
+    // C-M3：Generate 的意图记录（`generators.yaml`，设计 §4.4、D22）。
+    // 编译器不读它（`load` 只解析已知文件），但 propose/commit 必须能
+    // 读回它——否则同一工程第二次 Generate 认不出已有条目、占位卡也查不到。
+    "generators.yaml",
 ];
 
 pub const SOLVER_LOCK: &str = "locks/solver.lock.json";

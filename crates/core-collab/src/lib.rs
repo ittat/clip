@@ -17,6 +17,7 @@ use core_store::{canon, load, SourceSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub mod generate;
 pub mod ops;
 pub mod queue;
 pub mod read;
@@ -686,20 +687,685 @@ fn to_cs(flicks: i64) -> i64 {
 
 /// `Generate` 半径外的拒绝文案：说清具体缺哪条管线（原则 8：拒绝要一次说清，
 /// 别让人猜；原则 4：系统明确知道缺什么，就直说）。
+///
+/// C-M3（D16/D82）：image / video / music 不再走这里——它们有库查找包，
+/// 找不到时由库查找返回“库里没有”+ 召回统计（见 `library_miss_message`），
+/// 绝不再出现“没有图片/视频/配乐生成管线”字样。这里只剩两档：chart
+///（分支 B：geo-base 插件未接入）与未知 kind（列出已接通的 kind）。
 fn generate_missing(kind: &str) -> String {
-    match kind {
-        "image" | "img" | "picture" | "photo" => {
-            "生成图片：没有图片生成管线。生图是方向 C 的工作，这台机器上还没接".to_string()
-        }
-        "video" => {
-            "生成视频：没有视频生成管线。生视频是方向 C 的工作，这台机器上还没接".to_string()
-        }
-        "music" | "bgm" | "soundtrack" => {
-            "AI 配乐：没有配乐生成管线。AI 配乐是方向 C 的工作，这台机器上还没接".to_string()
-        }
-        "chart" | "diagram" | "graph" => "生成图表：没有图表生成管线".to_string(),
-        _ => format!("生成 {kind}：没有对应的生成管线；目前只接通了 TTS（改声音），kind 写 tts"),
+    match canonical_kind(kind) {
+        Some("chart") => "生成图表：geo-base 确定型生成插件未接入（待用户确认）。图表/地图暂不支持生成；可先用图片库查找找一张现成的图，或等插件接入后再生成。"
+            .to_string(),
+        _ => format!(
+            "生成 {kind}：没有对应的包；目前已接通 tts（改声音）、image / video / music（库查找），chart 待用户确认 geo-base 接入。"
+        ),
     }
+}
+
+/// kind 归一化（设计 §4.1 的别名表）：image 含 img / picture / photo，
+/// music 含 bgm / soundtrack；chart 含 diagram / graph。未知 kind 返回 None。
+fn canonical_kind(kind: &str) -> Option<&'static str> {
+    match kind {
+        "tts" => Some("tts"),
+        "image" | "img" | "picture" | "photo" => Some("image"),
+        "video" => Some("video"),
+        "music" | "bgm" | "soundtrack" => Some("music"),
+        "chart" | "diagram" | "graph" => Some("chart"),
+        _ => None,
+    }
+}
+
+/// 只有 reserved 包的 kind 的拒绝文案（设计 §4.1(c) 档、D16）：槽位已留、
+/// 等谁接通一次说清。当前注册表里没有纯 reserved 的 kind（image / video /
+/// music 都有已接通的库查找包），这条是防御性的——注册表将来多出纯 reserved
+/// kind 时直接走这里，不用再改分发。
+fn reserved_message(kind: &str, pkg: &generate::Package) -> String {
+    let name = match pkg.id {
+        "gen-flux3-klein" => "FLUX 3 Klein",
+        "gen-wan3" => "Wan 3.0",
+        "gen-lyria3-pro" => "Lyria 3 Pro",
+        other => other,
+    };
+    format!("生成 {kind}：{name}槽位已留，暂未接通；等以后接通后再生成。")
+}
+
+/// 库查找找不到时的文案（设计 §4.1(a) 档、D16/D17）：“库里没有”+ 召回统计
+///（查了什么、已搜几条、top-N 是多少、几条被硬过滤拦下），不许只给一句“没有”。
+/// 两种缺口的文案不混用：库里没有货是这条；配乐库索引未建成是另一条
+///（见 `apply_generate_library` 里的 D13 文案）。
+fn library_miss_message(
+    kind: &str,
+    query: &str,
+    searched: usize,
+    top_n: usize,
+    filtered: usize,
+) -> String {
+    match kind {
+        "image" => format!(
+            "库里没有匹配的图片：已按“{query}”在图片库里找过（已搜 {searched} 条），top-{top_n} 里没有可用的（{filtered} 条被授权/风险/景别硬过滤拦下）。换个描述再找，或等以后接生图服务商（FLUX 3 Klein 槽位已留）。"
+        ),
+        "video" => format!(
+            "库里没有匹配的视频：已按“{query}”在视频库里找过（已搜 {searched} 条），top-{top_n} 里没有可用的（{filtered} 条被授权/风险/景别硬过滤拦下）。换个描述再找，或等以后接生视频服务商（Wan 3.0 槽位已留）。"
+        ),
+        _ => format!(
+            "库里没有匹配的配乐：已按“{query}”在配乐库里找过（已搜 {searched} 条），top-{top_n} 里没有可用的（{filtered} 条被时长/BPM/风险/风格硬过滤拦下）。换个情绪/时长再找，或等以后接 AI 配乐服务商（Lyria 3 Pro 槽位已留）。"
+        ),
+    }
+}
+
+/// 归一化匹配文本：只留字母数字，ASCII 转小写（与 resynth 的 norm_chars 同口径）。
+/// 库查找的命中判定只用确定性包含匹配，不编相似度阈值（排序/向量召回是 C-M2
+/// recall 的事，这里只做“库里有没有”的有无判定；原则④）。
+fn norm_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// 景别归一化（与 `clip ingest::normalize_scale` 同款映射；core-collab 不依赖
+/// clip crate，这里是 10 行的确定性映射，不另起口径）。远/全/中/近/特写 → 0..=4。
+fn scale_index(s: &str) -> Option<usize> {
+    match s.trim() {
+        "远" | "远景" => Some(0),
+        "全" | "全景" => Some(1),
+        "中" | "中景" => Some(2),
+        "近" | "近景" => Some(3),
+        "特写" => Some(4),
+        _ => None,
+    }
+}
+
+/// 镜头库查找的结果（C-M3 适配层，纯函数，只读 `p.media.shots` +
+/// `p.media.provenance`）。
+struct ShotLookup {
+    /// 按 ShotId 排序的候选（确定性顺序，原则⑦）。
+    candidates: Vec<ShotId>,
+    /// 已搜条数（召回统计用）。
+    searched: usize,
+    /// 被硬过滤拦下的条数（授权失效 + 风险未知 + 景别明确冲突）。
+    filtered: usize,
+}
+
+/// 镜头库查找：`authorized == Some(false)` 硬过滤（C-M2 D1 口径复用）；
+/// provenance 表里 risk 为 unknown、或整行缺失（= 未知）硬过滤（C-M3 D32/D36
+/// 同款：与 `clip find` 同一口径——unknown 默认不进干净库召回；Generate 侧
+/// 不设 `--include-unknown` 的等价开关）；景别明确冲突（超出相邻一档，
+/// C-M2 D29/D30 同款容差）硬过滤；其余按 subject 在描述文本里的确定性包含匹配。
+/// 只服务 video kind——图片不走这里（U3 定夺后落地：图片读独立的
+/// `media/images.yaml`，见 `lookup_images`）。
+///
+/// 原则④⑦：硬过滤是系统先定合法性（哪条镜头能进候选），再谈相关度；过滤
+/// 规则是确定函数，不依赖调用方是否记得过滤——`lookup_shots` 自己滤，
+/// 调用方（`apply_generate` / `gen_estimate`）不再另做一层。
+fn lookup_shots(p: &Project, subject: &str, framing: Option<&str>) -> ShotLookup {
+    let q = norm_text(subject);
+    let want_scale = framing.and_then(scale_index);
+    let mut candidates = Vec::new();
+    let mut filtered = 0usize;
+    let mut searched = 0usize;
+    for (id, shot) in &p.media.shots {
+        searched += 1;
+        if shot.authorized == Some(false) {
+            filtered += 1;
+            continue;
+        }
+        // 风险档从索引 provenance 表按 src 读（与 `lookup_images` 同款）；
+        // unknown 或缺行 = 未知，默认不进干净库召回（D32/D36）。
+        let risk_unknown = match p.media.provenance.get(&shot.src) {
+            Some(row) => {
+                let r = row.risk.trim();
+                r.is_empty() || r.eq_ignore_ascii_case("unknown")
+            }
+            None => true,
+        };
+        if risk_unknown {
+            filtered += 1;
+            continue;
+        }
+        if let (Some(want), Some(got)) = (
+            want_scale,
+            shot.desc.get("景别").and_then(|s| scale_index(s)),
+        ) {
+            if want.abs_diff(got) > 1 {
+                filtered += 1;
+                continue;
+            }
+        }
+        if q.is_empty() {
+            continue;
+        }
+        let hay: String = ["主体", "动作", "环境", "景别"]
+            .iter()
+            .filter_map(|k| shot.desc.get(*k))
+            .map(|v| norm_text(v))
+            .collect();
+        if hay.contains(&q) {
+            candidates.push(id.clone());
+        }
+    }
+    ShotLookup {
+        candidates,
+        searched,
+        filtered,
+    }
+}
+
+/// 图片库查找的结果（C-M3 适配层，纯函数，只读 `p.media.images` +
+/// `p.media.provenance`；U3 定夺后落地：图片不复用 `recall()` 的 ShotView，
+/// 读独立的 `media/images.yaml` + provenance 表）。
+struct ImageLookup {
+    /// 按 ImageId 排序的候选（确定性顺序，原则⑦）。
+    candidates: Vec<ImageId>,
+    /// 已搜条数（召回统计用）。
+    searched: usize,
+    /// 被硬过滤拦下的条数（授权失效 + 风险未知 + 景别明确冲突 + 缺描述）。
+    filtered: usize,
+}
+
+/// 图片库查找（U3）：`authorized == Some(false)` 硬过滤；provenance 表里
+/// risk 为 unknown、或整行缺失（= 未知）硬过滤（C-M3 收集口径：unknown
+/// 默认不进干净库召回）；景别明确冲突（超出相邻一档，C-M2 D29/D30 同款
+/// 容差）硬过滤；缺描述（无主体）不进候选（D71 同款）；其余按 subject
+/// 在描述文本里的确定性包含匹配。
+///
+/// 注意：风险过滤在图片路与镜头路都做（C-M3 D32/D36 同款口径；镜头池的
+/// risk 过滤由修复员按 parent 决定补上——此前只滤 authorized 的旧口径是缺口，
+/// 见 `lookup_shots`）。
+fn lookup_images(p: &Project, subject: &str, framing: Option<&str>) -> ImageLookup {
+    let q = norm_text(subject);
+    let want_scale = framing.and_then(scale_index);
+    let mut candidates = Vec::new();
+    let mut filtered = 0usize;
+    let mut searched = 0usize;
+    for (id, img) in &p.media.images {
+        searched += 1;
+        if img
+            .desc
+            .get("主体")
+            .map(|s| s.trim())
+            .unwrap_or("")
+            .is_empty()
+        {
+            filtered += 1;
+            continue;
+        }
+        if img.authorized == Some(false) {
+            filtered += 1;
+            continue;
+        }
+        // 风险档从索引 provenance 表按 src 读（B 路 `merge_provenance` 写入）；
+        // unknown 或缺行 = 未知，默认不进干净库召回。
+        let risk_unknown = match p.media.provenance.get(&img.src) {
+            Some(row) => {
+                let r = row.risk.trim();
+                r.is_empty() || r.eq_ignore_ascii_case("unknown")
+            }
+            None => true,
+        };
+        if risk_unknown {
+            filtered += 1;
+            continue;
+        }
+        if let (Some(want), Some(got)) = (
+            want_scale,
+            img.desc.get("景别").and_then(|s| scale_index(s)),
+        ) {
+            if want.abs_diff(got) > 1 {
+                filtered += 1;
+                continue;
+            }
+        }
+        if q.is_empty() {
+            continue;
+        }
+        let hay: String = ["主体", "动作", "环境", "景别"]
+            .iter()
+            .filter_map(|k| img.desc.get(*k))
+            .map(|v| norm_text(v))
+            .collect();
+        if hay.contains(&q) {
+            candidates.push(id.clone());
+        }
+    }
+    ImageLookup {
+        candidates,
+        searched,
+        filtered,
+    }
+}
+
+/// 配乐库查找的结果（C-M3 适配层，纯函数，只读 `p.media.music` +
+/// `p.media.provenance`）。
+struct MusicLookup {
+    /// 候选（确定性排序：BPM 离区间中点越近越前，再按 MusicId 升序；原则⑦）。
+    candidates: Vec<MusicId>,
+    searched: usize,
+    /// 被硬过滤拦下的条数（时长 + BPM 区间 + 风险未知 + 小节数 + tags）。
+    filtered: usize,
+}
+
+/// 配乐槽位需求（设计 D55：BPM 区间 + 时长 + risk 档 + 风格/情绪 tags）。
+/// 唯一实现归 core-collab 的 `lookup_music`（原则⑤：同一事实只有一个主人；
+/// clip 侧 `music_select.rs` 是重复实现，已删——它没有任何生产调用方，
+/// 且两份实现已漂移：clip 侧是完整 D55，core-collab 侧此前只有时长过滤）。
+#[derive(Clone, Debug, Default)]
+struct MusicNeed {
+    /// BPM 区间（含端点）；`None` = 不限。
+    bpm_min: Option<u32>,
+    bpm_max: Option<u32>,
+    /// 最小时长（秒）；`None` = 不限。
+    min_duration_s: Option<f64>,
+    /// 最小小节数（`fit: bars` 槽位复核，D62 同款口径）；0 = 不限。
+    min_bars: u32,
+    /// 风格/情绪 tags：全部命中才可用（空 = 不限）。
+    tags: Vec<String>,
+    /// 是否显式包含 `risk=unknown`（默认 false，D32 同款；Generate 侧
+    /// 不设等价开关，恒为 false）。
+    include_unknown: bool,
+}
+
+/// 音乐总长（秒）：`bars × 4 × 60/bpm + first_bar`（与 ingest 的推导口径一致；
+/// `IndexMusic` 无独立 duration 字段，不另存，见设计 §7.4.1）。
+/// `bpm == 0` 时返回 0.0（不合法的 BPM 不编时长——这样的条目过不了任何
+/// 大于 0 的最小时长门）。
+// 工作区禁浮点运算，这里窄 allow：时长只用于比较与展示，不进求解（同 tools.rs `duration_s` 的口径）。
+#[allow(clippy::float_arithmetic)]
+fn music_duration_secs(m: &Music) -> f64 {
+    if m.bpm == 0 {
+        return 0.0;
+    }
+    let beat = 60.0 / m.bpm as f64;
+    m.bars as f64 * 4.0 * beat + to_cs(m.first_bar.0) as f64 / 100.0
+}
+
+/// 配乐检索（设计 D55）：独立的确定性筛选——BPM 区间 + 时长 ≥ 槽位需求 +
+/// risk 档过滤（默认 clean / attribution，D32 同款）+ 风格/情绪 tags 匹配；
+/// 不走 `recall()`。命中零 token（原则②③：数值比较，不调模型）。
+///
+/// 排序：有 BPM 区间时按离区间中点越近越前，再按 ID 升序；无区间时保持
+/// ID 升序——不编中点 0.0（中点不存在时硬造一个 0.0 会把 top-1 悄悄改成
+/// BPM 最小那条，原则⑦：不编假数字）。
+// 工作区禁浮点运算，这里窄 allow：BPM 中点与距离只用于排序键，不进求解。
+#[allow(clippy::float_arithmetic)]
+fn lookup_music(p: &Project, need: &MusicNeed) -> MusicLookup {
+    let mid: Option<f64> = match (need.bpm_min, need.bpm_max) {
+        (Some(lo), Some(hi)) => Some((f64::from(lo) + f64::from(hi)) / 2.0),
+        (Some(lo), None) => Some(f64::from(lo)),
+        (None, Some(hi)) => Some(f64::from(hi)),
+        (None, None) => None,
+    };
+    let mut scored: Vec<(f64, MusicId)> = Vec::new();
+    let mut filtered = 0usize;
+    let mut searched = 0usize;
+    for (id, m) in &p.media.music {
+        searched += 1;
+        // 风险档从索引 provenance 表按 src 读；unknown 或缺行 = 未知，
+        // 默认不进干净库召回（D32/D36 同款，与 `lookup_shots` / `lookup_images` 一致）。
+        let risk_unknown = match p.media.provenance.get(&m.src) {
+            Some(row) => {
+                let r = row.risk.trim();
+                r.is_empty() || r.eq_ignore_ascii_case("unknown")
+            }
+            None => true,
+        };
+        if !need.include_unknown && risk_unknown {
+            filtered += 1;
+            continue;
+        }
+        if let Some(lo) = need.bpm_min {
+            if m.bpm < lo {
+                filtered += 1;
+                continue;
+            }
+        }
+        if let Some(hi) = need.bpm_max {
+            if m.bpm > hi {
+                filtered += 1;
+                continue;
+            }
+        }
+        if let Some(min) = need.min_duration_s {
+            if music_duration_secs(m) < min {
+                filtered += 1;
+                continue;
+            }
+        }
+        if m.bars < need.min_bars {
+            filtered += 1;
+            continue;
+        }
+        // 风格/情绪 tags 存在 provenance.tags（U12 落点）；全部命中才可用。
+        let tags: &[String] = match p.media.provenance.get(&m.src) {
+            Some(row) => &row.tags,
+            None => &[],
+        };
+        if !need.tags.iter().all(|want| tags.iter().any(|t| t == want)) {
+            filtered += 1;
+            continue;
+        }
+        let dist = mid.map_or(0.0, |mid_v| (f64::from(m.bpm) - mid_v).abs());
+        scored.push((dist, id.clone()));
+    }
+    match mid {
+        Some(_) => scored.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        }),
+        // 无 BPM 区间时不编中点：保持 ID 升序。
+        None => scored.sort_by(|a, b| a.1.cmp(&b.1)),
+    }
+    MusicLookup {
+        candidates: scored.into_iter().map(|(_, id)| id).collect(),
+        searched,
+        filtered,
+    }
+}
+
+/// Generate 配乐的槽位需求（设计 D55）：调用方只传 spec 已有的维度。
+/// BPM 区间设计未定 spec 键（music spec 只有 mood/style/duration/instrumental，
+/// 无 `bpm` 键），不限；tags 未接线（mood/style 是自由文本，provenance tags
+/// 是来源分类，匹配语义未定，U12 相关），不限；`include_unknown` 恒为 false
+/// ——Generate 侧不设显式包含开关（与 `lookup_shots` 同款口径）。
+fn music_need(min_duration_s: Option<f64>) -> MusicNeed {
+    MusicNeed {
+        min_duration_s,
+        ..Default::default()
+    }
+}
+
+/// 解析 music 的 duration spec：`"30-120"`（区间，取下限为最小时长）
+/// 或 `"60"`（最少 60 秒）。
+fn parse_min_duration(spec: &str) -> Result<f64, String> {
+    let t = spec.trim();
+    let parse = |s: &str| {
+        s.trim()
+            .parse::<f64>()
+            .map_err(|_| format!("时长 `{spec}` 应写成秒数（如 60）或区间（如 30-120）"))
+    };
+    match t.split_once('-') {
+        Some((a, b)) => {
+            let lo = parse(a)?;
+            let hi = parse(b)?;
+            if lo < 0.0 || hi < lo {
+                return Err(format!("时长区间 `{spec}` 不合法：下限须 ≥ 0 且不大于上限"));
+            }
+            Ok(lo)
+        }
+        None => {
+            let v = parse(t)?;
+            if v < 0.0 {
+                return Err(format!("时长 `{spec}` 不合法：须 ≥ 0"));
+            }
+            Ok(v)
+        }
+    }
+}
+
+/// 解析 video 的 dur spec（秒数，如 `"6"` / `"6s"`；缺省 6 秒，见 §3.4 示例）。
+/// 解析失败返回缺省值——dry-run 预估不因一个写不规范的时长而拒绝，
+/// 实际时长适配以库条目为准（原则⑦：预估是预估，不替执行做决定）。
+fn parse_video_dur_secs(spec: &BTreeMap<String, String>) -> f64 {
+    spec.get("dur")
+        .and_then(|d| {
+            d.trim()
+                .strip_suffix('s')
+                .unwrap_or(d.trim())
+                .parse::<f64>()
+                .ok()
+        })
+        .filter(|v| *v > 0.0)
+        .unwrap_or(6.0)
+}
+
+/// spec 里的保留键（设计 D20/D21，管线级字段，不进包）：style / variants / pick。
+/// `pick` 缺省 1，`variants` 缺省生成 3 / 查找 5；`pick` 为 0 或非数字报 invalid。
+fn spec_variants(
+    k: usize,
+    spec: &BTreeMap<String, String>,
+    default: usize,
+) -> Result<usize, Reject> {
+    match spec.get("variants") {
+        None => Ok(default),
+        Some(v) => v
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| {
+                rej(
+                    k,
+                    "invalid",
+                    format!("variants `{v}` 不合法，应为正整数（缺省查找 5 / 生成 3）"),
+                    None,
+                )
+            }),
+    }
+}
+
+fn spec_pick(k: usize, spec: &BTreeMap<String, String>) -> Result<usize, Reject> {
+    match spec.get("pick") {
+        None => Ok(1),
+        Some(v) => v
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| {
+                rej(
+                    k,
+                    "invalid",
+                    format!("pick `{v}` 不合法，应为正整数（1-based，缺省 1）"),
+                    None,
+                )
+            }),
+    }
+}
+
+/// `gen:` id（设计 §4.4 口径）：image/video 为 `gen:img.S2.1` /
+/// `gen:vid.S2.1`（节拍 `S2.b1` → `S2.1`），music 为 `gen:mus.S2`
+///（段落 id）。同一 id 已被占用时加 `.2`、`.3`… 后缀保唯一
+///（ID 永久有效、不复用，设计 §3.1；多个条目可指向同一槽位，
+/// 以最新一条为准——U4 落地时由锁步骤定夺）。
+fn gen_id_for(kind: &str, slot: &str, taken: &std::collections::BTreeSet<String>) -> String {
+    let prefix = match kind {
+        "image" => "img",
+        "video" => "vid",
+        "music" => "mus",
+        _ => kind,
+    };
+    let base = if kind == "music" {
+        format!("gen:mus.{slot}")
+    } else {
+        let stem = visual_target(slot)
+            .map(|(b, _)| b.replace(".b", "."))
+            .unwrap_or_else(|| slot.to_string());
+        format!("gen:{prefix}.{stem}")
+    };
+    if !taken.contains(&base) {
+        return base;
+    }
+    let mut n = 2;
+    loop {
+        let cand = format!("{base}.{n}");
+        if !taken.contains(&cand) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+/// `generators.yaml` 的文件名（设计 §4.4、D22：Generate 写这里与
+/// `content.yaml` 的引用，不写锁文件、不调网络、不生成字节）。
+/// 注意：`content.yaml` 的引用写入在 U4 未解决前暂缓——见
+/// `apply_generate_library` 里的注记；本文件先只写 `generators.yaml`。
+const GENERATORS_FILE: &str = "generators.yaml";
+
+/// serde_yaml_ng 的 Value（与 serde_json::Value 区分开：本文件里的 `Value` 是 JSON 值）。
+type YamlValue = serde_yaml_ng::Value;
+
+fn yaml_str(s: &str) -> YamlValue {
+    YamlValue::String(s.to_string())
+}
+
+fn yaml_map(pairs: Vec<(&str, YamlValue)>) -> YamlValue {
+    let mut m = serde_yaml_ng::Mapping::new();
+    for (k, v) in pairs {
+        m.insert(YamlValue::String(k.to_string()), v);
+    }
+    YamlValue::Mapping(m)
+}
+
+/// 读 `generators.yaml`（容错：文件缺失或损坏时当空表，不报错——
+/// 损坏的生成记录由人修，不阻塞一次新的 Generate）。
+fn read_generators(files: &Files) -> (Vec<YamlValue>, Vec<YamlValue>) {
+    let text = files.get(GENERATORS_FILE).map(String::as_str).unwrap_or("");
+    if text.trim().is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let Ok(v) = serde_yaml_ng::from_str::<YamlValue>(text) else {
+        return (Vec::new(), Vec::new());
+    };
+    let gens = v
+        .get("generators")
+        .and_then(|g| g.as_sequence())
+        .cloned()
+        .unwrap_or_default();
+    let phs = v
+        .get("placeholders")
+        .and_then(|p| p.as_sequence())
+        .cloned()
+        .unwrap_or_default();
+    (gens, phs)
+}
+
+/// 写 `generators.yaml`：整文件重写（机器文件，无注释可保；映射按插入顺序，
+/// 同一输入逐字节相同，原则⑦）。
+fn write_generators(files: &mut Files, gens: &[YamlValue], phs: &[YamlValue]) {
+    let v = yaml_map(vec![
+        (
+            "format",
+            YamlValue::Number(serde_yaml_ng::Number::from(1u64)),
+        ),
+        ("generators", YamlValue::Sequence(gens.to_vec())),
+        ("placeholders", YamlValue::Sequence(phs.to_vec())),
+    ]);
+    let text = serde_yaml_ng::to_string(&v).unwrap_or_default();
+    files.insert(GENERATORS_FILE.to_string(), text);
+}
+
+/// 未解决的占位卡（设计 D27 的出口检查用）：读 `generators.yaml` 文本的
+/// `placeholders` 表，返回全部条目（state 为 generating / library_miss /
+/// stale_ref 的都是未解决；已锁定的条目不在表里）。
+/// 纯函数、容错读：缺表、缺字段、单条损坏时跳过该条，不报错。
+pub fn placeholders_unresolved(generators_yaml: &str) -> Vec<generate::Placeholder> {
+    let Ok(v) = serde_yaml_ng::from_str::<YamlValue>(generators_yaml) else {
+        return Vec::new();
+    };
+    let Some(items) = v.get("placeholders").and_then(|p| p.as_sequence()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for it in items {
+        let Some(m) = it.as_mapping() else {
+            continue;
+        };
+        let get_s = |k: &str| {
+            m.get(YamlValue::String(k.to_string()))
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+        };
+        let (
+            Some(id),
+            Some(kind),
+            Some(state_s),
+            Some(spec_summary),
+            Some(package),
+            Some(created_by),
+            Some(fallback),
+        ) = (
+            get_s("id"),
+            get_s("kind"),
+            get_s("state"),
+            get_s("spec_summary"),
+            get_s("package"),
+            get_s("created_by"),
+            get_s("fallback"),
+        )
+        else {
+            continue;
+        };
+        let state = match state_s.as_str() {
+            "generating" => generate::PlaceholderState::Generating,
+            "library_miss" => generate::PlaceholderState::LibraryMiss,
+            "stale_ref" => generate::PlaceholderState::StaleRef,
+            _ => continue,
+        };
+        let (progress_done, progress_total) = match m
+            .get(YamlValue::String("progress".to_string()))
+            .and_then(|x| x.as_sequence())
+        {
+            Some(seq) if seq.len() == 2 => (
+                seq[0].as_u64().unwrap_or(0) as u32,
+                seq[1].as_u64().unwrap_or(1) as u32,
+            ),
+            _ => (0, 1),
+        };
+        let (amount, formula, confidence, executable) = match m
+            .get(YamlValue::String("est_cost".to_string()))
+            .and_then(|x| x.as_mapping())
+        {
+            Some(cm) => {
+                let amt = cm
+                    .get(YamlValue::String("amount".to_string()))
+                    .and_then(|x| x.as_f64());
+                let f = cm
+                    .get(YamlValue::String("formula".to_string()))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let conf = match cm
+                    .get(YamlValue::String("confidence".to_string()))
+                    .and_then(|x| x.as_str())
+                {
+                    Some("estimate_only") => generate::CostConfidence::EstimateOnly,
+                    _ => generate::CostConfidence::Exact,
+                };
+                let exe = cm
+                    .get(YamlValue::String("executable".to_string()))
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(true);
+                (amt, f, conf, exe)
+            }
+            None => (
+                Some(0.0),
+                "库内命中零 token、零费用".to_string(),
+                generate::CostConfidence::Exact,
+                true,
+            ),
+        };
+        out.push(generate::Placeholder {
+            id,
+            kind,
+            state,
+            spec_summary,
+            package,
+            progress: Some((progress_done, progress_total)),
+            est_cost: generate::CostEstimate {
+                amount,
+                // C-M3 的成本币种只有 USD（见 `zero_cost` 与 §3.4 公式表）。
+                currency: "USD",
+                formula,
+                confidence,
+                executable,
+            },
+            reason: get_s("reason").unwrap_or_default(),
+            created_by,
+            fallback,
+        });
+    }
+    out
 }
 
 /// voices.yaml 里的声音包（只读校验用的三个字段；完整定义见 `clip resynth`）。
@@ -846,16 +1512,50 @@ fn apply_generate(
     kind: &str,
     spec: &BTreeMap<String, String>,
     slot: &str,
+    by: &str,
 ) -> Result<Risk, Reject> {
-    if kind != "tts" {
-        return Err(rej(
-            k,
-            "unsupported",
-            generate_missing(kind),
-            Some(
-                "Generate 目前只接 TTS：kind 写 tts，spec 写 voice（声音包名），slot 写旁白或段落",
-            ),
-        ));
+    // C-M3（D16/D29）：分发按包注册表查，不再由 `kind != "tts"` 硬编码守门。
+    // tts 的现有校验链（声音包存在、provider 是 mimo、有 voice、rate 为 1.0、
+    // slot 存在、未冻结、不是重复改动）在下面一字不动，只是不再由这一行守门。
+    match canonical_kind(kind) {
+        None => {
+            return Err(rej(
+                k,
+                "unsupported",
+                generate_missing(kind),
+                Some("Generate 目前接通的 kind：tts、image、video、music；chart 待用户确认 geo-base 接入"),
+            ));
+        }
+        Some("chart") => {
+            return Err(rej(
+                k,
+                "unsupported",
+                generate_missing(kind),
+                Some("[1] 用库查找找图 [2] 改用 TTS/图片 [3] 取消"),
+            ));
+        }
+        Some(c) if c != "tts" => {
+            let pkg = generate::package_for_kind(c)
+                .ok_or_else(|| rej(k, "unsupported", generate_missing(kind), None))?;
+            if pkg.status == generate::PackageStatus::Reserved {
+                return Err(rej(
+                    k,
+                    "unsupported",
+                    reserved_message(kind, pkg),
+                    Some("先用库查找（image / video / music）找现成的素材，或等生成服务商接通"),
+                ));
+            }
+            if pkg.status == generate::PackageStatus::Stub {
+                return Err(rej(
+                    k,
+                    "unsupported",
+                    format!("生成 {kind}：包 {} 是替身，未接真实调用", pkg.id),
+                    None,
+                ));
+            }
+            return apply_generate_library(p, files, k, c, pkg, spec, slot, by);
+        }
+        _ => {}
     }
     let voice = spec.get("voice").ok_or_else(|| {
         rej(
@@ -936,6 +1636,369 @@ fn apply_generate(
             &q(voice),
         )?;
     }
+    Ok(Risk::Medium)
+}
+
+/// image / video / music 的 `Generate`（C-M3，库优先 + AI 槽位预留）。
+///
+/// 只做意图决策（原则①、D22）：跑一次只读的本地库查找（不调网络、不生成字节、
+///
+/// 不写锁文件），把结果写进 `generators.yaml`（源描述是事实）与一条占位记录
+///（与正式资产共用同一 `gen:` id，D26）。真正的锁定由执行命令（`clip resynth`
+/// 的通用化版本）做；`content.yaml` 对应槽位的 `{gen: …}` 引用写入暂缓——
+/// 见下面的 U4 注记。
+///
+/// 未命中不是错误（设计 §11.1 的 `library_lookup_miss_reports_empty` 与
+/// A2 的“未找到”口径）：op 照常接受，条目记 `library_miss`、占位卡记
+/// `library_miss`，文案一次说清缺什么与还能怎么办。§4.1 表里“找不到时仍为
+/// unsupported”一行与这两处口径冲突——本实现按“不是错误”走（§11.1/A2/§6.1
+/// 三处一致），冲突点已记入 C 路汇报，待 parent 定夺。
+/// （U4 核实结论，2026-12-02 读码确认）：
+/// `content.yaml` 的 visual 槽位现在只认 `{shot: …}`（`load.rs` 的
+/// `raw::Visual` 是 `deny_unknown_fields` + 必填 `shot: String`）、music
+/// 槽位只认 `{cue: …}`（`raw::MusicUse` 同样 `deny_unknown_fields` +
+/// 必填 `cue: String`）；`{gen: gen:img.S2.1}` 写进去会在
+/// `apply_ops` 末尾的 `load(&out)` 校验里直接失败（“改完后工程无效”），
+/// 连 `propose` 本身都走不通。支持它要同时改四处：`load.rs` 的两个
+/// raw struct（`shot`/`cue` 改可选 + 加 `gen`）、`core-model` 的
+/// `Visual`/`MusicUse`（`shot`/`cue` 改可选或改枚举）、`core-compile`
+///（gen 槽位按占位时长编译、导出阻塞），以及冻结段里 gen 引用的处理——
+/// 已超出“最小改动面”。所以本实现只写 `generators.yaml` + 占位记录，
+/// `content.yaml` 槽位保持原样（旧 shot/cue 不动）；U4 记为未解决，
+/// 后续方案见 C 路汇报（最小改动清单与冻结处理）。
+#[allow(clippy::too_many_arguments)] // 与 apply_add_beat 同款：动词入口参数多是既有形态。
+fn apply_generate_library(
+    p: &Project,
+    files: &mut Files,
+    k: usize,
+    kind: &str,
+    pkg: &generate::Package,
+    spec: &BTreeMap<String, String>,
+    slot: &str,
+    by: &str,
+) -> Result<Risk, Reject> {
+    // (b) spec 校验（设计 §4.3(b) 表）。
+    // 注意 `style` 一键两义（设计本身的碰撞，如实写出）：image/video 的
+    // `style` 是风格包引用（@theme，D20：库查找不应用，见下）；music 的
+    // `style` 是音乐风格（内容，与 mood 二选一必填）。
+    let style_pack = spec
+        .get("style")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let variants = spec_variants(k, spec, 5)?;
+    let pick = spec_pick(k, spec)?;
+    let (query, framing, min_duration): (String, Option<String>, Option<f64>) = match kind {
+        "music" => {
+            let mood = spec.get("mood").map(|s| s.trim()).filter(|s| !s.is_empty());
+            let style = style_pack;
+            if mood.is_none() && style.is_none() {
+                if spec.contains_key("subject") {
+                    return Err(rej(
+                        k,
+                        "invalid",
+                        "Generate music 不能用画面描述找配乐：spec 里写了 subject，却没写 mood 或 style",
+                        Some("把画面描述改写成情绪（如“轻快”）或风格（如“钢琴”）再找：spec 写 mood 或 style，二选一"),
+                    ));
+                }
+                return Err(rej(
+                    k,
+                    "invalid",
+                    "Generate music 要在 spec 里写 mood（情绪）或 style（风格），二选一",
+                    Some("例如 spec: {mood: 轻快} 或 {style: 钢琴}"),
+                ));
+            }
+            let min_dur = match spec.get("duration") {
+                Some(d) => Some(parse_min_duration(d).map_err(|e| rej(k, "invalid", e, None))?),
+                None => None,
+            };
+            (
+                mood.or(style).unwrap_or_default().to_string(),
+                None,
+                min_dur,
+            )
+        }
+        _ => {
+            let subject = spec
+                .get("subject")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let Some(subject) = subject else {
+                return Err(rej(
+                    k,
+                    "invalid",
+                    format!("Generate {kind} 要在 spec 里写 subject（画面主体，如“废弃的工厂”）"),
+                    Some("画面简述优先写四字段 {景别，主体，动作，环境}，只写一句话也接受"),
+                ));
+            };
+            let framing = match spec.get("framing") {
+                None => None,
+                Some(f) => {
+                    if scale_index(f).is_none() {
+                        return Err(rej(
+                            k,
+                            "invalid",
+                            format!(
+                                "景别 `{f}` 不合法，应为 远/全/中/近/特写（或远景/中景等双字写法）"
+                            ),
+                            None,
+                        ));
+                    }
+                    Some(f.trim().to_string())
+                }
+            };
+            (subject.to_string(), framing, None)
+        }
+    };
+    // (c) slot 只认目标（D19）：image/video 是节拍 visual 槽位，
+    // music 是段落 id；aspect/dur 约束在 spec 里，不进 slot。
+    match kind {
+        "music" => {
+            let sid = section_id(p, k, slot)?;
+            not_frozen(p, k, &sid)?;
+        }
+        _ => {
+            let (beat, idx) = visual_target(slot).ok_or_else(|| {
+                rej(
+                    k,
+                    "invalid",
+                    format!("slot `{slot}` 应写节拍 visual 槽位，如 S2.b1.visual[1]"),
+                    Some("先用 view 看现有的节拍与 visual 槽位"),
+                )
+            })?;
+            let bid = beat_of(p, k, beat)?;
+            beat_not_frozen(p, k, &bid)?;
+            if idx >= p.beats[&bid].visual.len() {
+                return Err(rej(k, "invalid", format!("{bid} 没有 visual[{idx}]"), None));
+            }
+        }
+    }
+    // (d) D13 的运行时 stub 判定：配乐库索引未建成（`p.media.music` 为空）
+    // 时 `lib-music` 是 stub，报“配乐库还没建成索引”，不报“库里没有”——
+    // 两种缺口的文案不许混用（D16）。
+    if kind == "music" && p.media.music.is_empty() {
+        return Err(rej(
+            k,
+            "unsupported",
+            "配乐库还没建成索引：先跑配乐入库，再找。",
+            Some("先跑 clip ingest 把配乐入库，再找"),
+        ));
+    }
+    // 只读本地库查找（不调网络、不生成字节、不写锁文件）。
+    let (hit_id, hit_summary, searched, filtered) = match kind {
+        "music" => {
+            let found = lookup_music(p, &music_need(min_duration));
+            let top: Vec<&MusicId> = found.candidates.iter().take(variants).collect();
+            if top.is_empty() {
+                (None, String::new(), found.searched, found.filtered)
+            } else {
+                if pick > top.len() {
+                    return Err(rej(
+                        k,
+                        "invalid",
+                        format!(
+                            "pick {pick} 越界：候选只有 {} 条（variants {variants}）",
+                            top.len()
+                        ),
+                        Some("pick 是 1-based 下标，缺省 1；超出候选数请改小"),
+                    ));
+                }
+                let id = top[pick - 1];
+                let m = &p.media.music[id];
+                (
+                    Some(id.to_string()),
+                    format!(
+                        "{} BPM，{} 小节，约 {:.0} 秒",
+                        m.bpm,
+                        m.bars,
+                        music_duration_secs(m)
+                    ),
+                    found.searched,
+                    found.filtered,
+                )
+            }
+        }
+        "image" => {
+            // U3：图片走独立图片库（`media/images.yaml` + provenance），
+            // 不复用镜头池、不走 `recall()` 的 ShotView。
+            let found = lookup_images(p, &query, framing.as_deref());
+            let top: Vec<&ImageId> = found.candidates.iter().take(variants).collect();
+            if top.is_empty() {
+                (None, String::new(), found.searched, found.filtered)
+            } else {
+                if pick > top.len() {
+                    return Err(rej(
+                        k,
+                        "invalid",
+                        format!(
+                            "pick {pick} 越界：候选只有 {} 条（variants {variants}）",
+                            top.len()
+                        ),
+                        Some("pick 是 1-based 下标，缺省 1；超出候选数请改小"),
+                    ));
+                }
+                let id = top[pick - 1];
+                let img = &p.media.images[id];
+                let summary = match (img.desc.get("景别"), img.desc.get("主体")) {
+                    (Some(s), Some(b)) => format!("{s}·{b}"),
+                    (Some(s), None) => s.clone(),
+                    (None, Some(b)) => b.clone(),
+                    _ => String::new(),
+                };
+                (
+                    Some(id.to_string()),
+                    summary,
+                    found.searched,
+                    found.filtered,
+                )
+            }
+        }
+        _ => {
+            let found = lookup_shots(p, &query, framing.as_deref());
+            let top: Vec<&ShotId> = found.candidates.iter().take(variants).collect();
+            if top.is_empty() {
+                (None, String::new(), found.searched, found.filtered)
+            } else {
+                if pick > top.len() {
+                    return Err(rej(
+                        k,
+                        "invalid",
+                        format!(
+                            "pick {pick} 越界：候选只有 {} 条（variants {variants}）",
+                            top.len()
+                        ),
+                        Some("pick 是 1-based 下标，缺省 1；超出候选数请改小"),
+                    ));
+                }
+                let id = top[pick - 1];
+                let shot = &p.media.shots[id];
+                let summary = match (shot.desc.get("景别"), shot.desc.get("主体")) {
+                    (Some(s), Some(b)) => format!("{s}·{b}"),
+                    (Some(s), None) => s.clone(),
+                    (None, Some(b)) => b.clone(),
+                    _ => String::new(),
+                };
+                (
+                    Some(id.to_string()),
+                    summary,
+                    found.searched,
+                    found.filtered,
+                )
+            }
+        }
+    };
+    // 写两处中的第一处：`generators.yaml` 新增一条（D22）。
+    let (mut gens, mut phs) = read_generators(files);
+    let taken: std::collections::BTreeSet<String> = gens
+        .iter()
+        .filter_map(|g| g.get("id").and_then(|x| x.as_str()).map(str::to_string))
+        .collect();
+    let gen_id = gen_id_for(kind, slot, &taken);
+    // spec 只存内容（D20：style/variants/pick 是管线级字段，写成条目一级字段）。
+    let mut content_spec = spec.clone();
+    content_spec.remove("style");
+    content_spec.remove("variants");
+    content_spec.remove("pick");
+    let spec_value = {
+        let mut m = serde_yaml_ng::Mapping::new();
+        for (kk, vv) in &content_spec {
+            m.insert(YamlValue::String(kk.clone()), YamlValue::String(vv.clone()));
+        }
+        YamlValue::Mapping(m)
+    };
+    let status = if hit_id.is_some() {
+        "library_hit"
+    } else {
+        "library_miss"
+    };
+    let fingerprint = generate::fingerprint(
+        kind,
+        &query,
+        &format!(
+            "framing={}\nvariants={variants}\npick={pick}",
+            framing.clone().unwrap_or_default()
+        ),
+        pkg.id,
+        None,
+    );
+    let note = if kind != "music" && style_pack.is_some() {
+        YamlValue::String("库查找不应用风格包".to_string())
+    } else {
+        YamlValue::Null
+    };
+    gens.push(yaml_map(vec![
+        ("id", yaml_str(&gen_id)),
+        ("kind", yaml_str(kind)),
+        ("spec", spec_value),
+        ("style", style_pack.map_or(YamlValue::Null, yaml_str)),
+        ("slot", yaml_str(slot)),
+        (
+            "variants",
+            YamlValue::Number(serde_yaml_ng::Number::from(variants as u64)),
+        ),
+        (
+            "pick",
+            YamlValue::Number(serde_yaml_ng::Number::from(pick as u64)),
+        ),
+        ("package", yaml_str(pkg.id)),
+        ("fingerprint", yaml_str(&fingerprint)),
+        (
+            "cost_estimate",
+            yaml_map(vec![
+                (
+                    "amount",
+                    YamlValue::Number(serde_yaml_ng::Number::from(0.0f64)),
+                ),
+                ("currency", yaml_str("USD")),
+                ("formula", yaml_str("库内命中零 token、零费用")),
+            ]),
+        ),
+        ("lock_ref", YamlValue::Null),
+        (
+            "candidate",
+            hit_id.clone().map_or(YamlValue::Null, |c| yaml_str(&c)),
+        ),
+        ("status", yaml_str(status)),
+        ("note", note),
+    ]));
+    // 占位卡（D26/D27）：与正式资产共用同一 gen: id；命中时 state 为
+    // generating（查找已跑完、待锁定——占位卡的含义是“这条 gen 还不是已锁资产”，
+    // 不是“正在生成字节”）；未命中时 state 为 library_miss。
+    let spec_summary = match kind {
+        "music" => match spec.get("duration") {
+            Some(d) => format!("{query}，{d}"),
+            None => query.clone(),
+        },
+        _ => match &framing {
+            Some(f) => format!("{query}，{f}"),
+            None => query.clone(),
+        },
+    };
+    let (state, reason) = if let Some(hit) = &hit_id {
+        (
+            generate::PlaceholderState::Generating,
+            format!("命中 {hit}（{hit_summary}），待锁定"),
+        )
+    } else {
+        (
+            generate::PlaceholderState::LibraryMiss,
+            library_miss_message(kind, &query, searched, variants, filtered),
+        )
+    };
+    let ph = generate::Placeholder {
+        id: gen_id,
+        kind: kind.to_string(),
+        state,
+        spec_summary,
+        package: pkg.id.to_string(),
+        progress: Some((1, 1)),
+        est_cost: generate::zero_cost(),
+        reason,
+        created_by: by.to_string(),
+        fallback: "继续剪辑其他部分".to_string(),
+    };
+    let ph_value = serde_yaml_ng::to_value(&ph).unwrap_or(YamlValue::Null);
+    phs.push(ph_value);
+    write_generators(files, &gens, &phs);
     Ok(Risk::Medium)
 }
 
@@ -1225,7 +2288,11 @@ fn apply_add_beat(
 /// 原则 8：生成前先看到代价再决定）。字数按口语文本切词，时长按锁文件旧句长
 /// （同文本、同 rate，换声音不改时长）；MiMo 限时免费、官方未公布单价，
 /// 换算不成人民币，price 为 null 并明说，不编单价。
-fn gen_estimate(p: &Project, ops: &[Op]) -> Option<Value> {
+///
+/// C-M3（D29）：本函数是 tts 分支的原样，形状与 `price: null` 口径一字不动；
+/// 只含 tts op 的变更集仍返回这个顶层形状（现有单测与考试的
+/// `GenEstimate` 检查都读顶层 `slots`，见 `exam.rs`）。
+fn tts_gen_estimate(p: &Project, ops: &[Op]) -> Option<Value> {
     let mut slots: Vec<String> = Vec::new();
     let mut sentences: Vec<Value> = Vec::new();
     let mut total_words = 0i64;
@@ -1265,6 +2332,268 @@ fn gen_estimate(p: &Project, ops: &[Op]) -> Option<Value> {
         "total_est_dur_cs": total_dur_cs,
         "price": null,
         "note": "MiMo 限时免费、官方未公布单价，无法换算成人民币；预估只给字数与时长",
+    }))
+}
+
+/// 微美元金额格式化：去尾零（720000 → "0.72"，27000 → "0.027"）。整数运算。
+fn fmt_micro_usd(micro: i64) -> String {
+    let dollars = micro / 1_000_000;
+    let frac = micro % 1_000_000;
+    if frac == 0 {
+        return dollars.to_string();
+    }
+    let s = format!("{dollars}.{frac:06}");
+    s.trim_end_matches('0').to_string()
+}
+
+/// reserved 生成包的预留预估（设计 §3.4 的成本公式，D28：只给预留预估，
+/// `confidence: estimate_only`、`executable: false`，不计入可执行总价）。
+/// 数值按公式算，不编单价：image 默认 1K 档、variants 缺省 3（生成）；
+/// video 默认 720p、dur 缺省 6 秒、重抽系数 2；music 正式价 $0.08/首。
+/// 返回整数微美元（1 美元 = 1_000_000），公式文本里仍写人类可读的美元数。
+// 工作区禁浮点运算，这里窄 allow：video 一支把 spec 的秒数（f64）换算成微美元只有
+// 一次乘法加取整，其余分支全是整数；金额一出本函数即为整数，不再做浮点运算。
+#[allow(clippy::float_arithmetic)]
+fn reserved_estimate(kind: &str, spec: &BTreeMap<String, String>) -> (i64, String) {
+    match kind {
+        "image" => {
+            let variants = spec
+                .get("variants")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(3);
+            let micro = 9_000 * variants as i64;
+            (
+                micro,
+                format!(
+                    "1K $0.009/张 × variants {} = ${}",
+                    variants,
+                    fmt_micro_usd(micro)
+                ),
+            )
+        }
+        "video" => {
+            let secs = parse_video_dur_secs(spec);
+            let micro = (secs * 120_000.0).round() as i64;
+            (
+                micro,
+                format!(
+                    "720p $0.06/秒 × {} 秒 × 重抽系数 2 = ${}（不含 5.5% 购 credit 手续费）",
+                    secs,
+                    fmt_micro_usd(micro)
+                ),
+            )
+        }
+        _ => (80_000, "正式价 $0.08/首 × 1 首（预览期 $0）".to_string()),
+    }
+}
+
+/// reserved 包在 dry-run 里的说明（设计 §6.2 示例的 detail 写法）。
+fn reserved_detail(kind: &str) -> &'static str {
+    match kind {
+        "image" => "生图服务商未接通（FLUX 3 Klein 槽位已留）；当前走库查找，库里没有匹配的图片",
+        "video" => "生视频服务商未接通（Wan 3.0 槽位已留）；当前走库查找，库里没有匹配的视频",
+        _ => "AI 配乐服务商未接通（Lyria 3 Pro 槽位已留）；当前走库查找，库里没有匹配的配乐",
+    }
+}
+
+/// Generate 的成本预估（C-M3，D28/D29）。
+///
+/// 形状（最终版，见 C 路汇报）：
+/// - 只含 tts op 时：返回 `tts_gen_estimate` 的旧顶层形状，一字不动；
+/// - 含 image / video / music op 时：返回新形状
+///   `{items, total_executable_cost, total_reserved_estimate}`，其中 tts 项
+///   是旧形状对象原样嵌进 `items`，库查找项为
+///   `{kind, slot, status: library_hit | library_miss, detail, cost: {amount_micro_usd: 0,
+///   currency: USD, formula: "库内命中零 token、零费用", confidence: exact}}`，
+///   未命中时另附一项 reserved 预留预估（`status: reserved`、`confidence:
+///   estimate_only`、`executable: false`，不计入可执行总价）；
+/// - 无任何 Generate op 时仍返回 `None`。
+///
+/// 金额一律整数微美元（`amount_micro_usd`，1 美元 = 1_000_000）：提案历史
+/// 走 `canon::to_bytes`，浮点数会被拒（`clip propose` 在写历史时报
+/// internal 错误），所以 0.72 美元存 720000、0.027 美元存 27000，公式
+/// 文本里仍写人类可读的美元数。
+/// 总价只汇总“可执行且已知”的成本（D28）：库查找 0 计入、TTS 单价未知
+///（null）不计入并附注、reserved 预留另列不混进可执行总价。
+fn gen_estimate(p: &Project, ops: &[Op]) -> Option<Value> {
+    let gens: Vec<(&String, &BTreeMap<String, String>, &String)> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Generate { kind, spec, slot } => Some((kind, spec, slot)),
+            _ => None,
+        })
+        .collect();
+    if gens.is_empty() {
+        return None;
+    }
+    let has_non_tts = gens
+        .iter()
+        .any(|(kind, _, _)| canonical_kind(kind) != Some("tts"));
+    if !has_non_tts {
+        return tts_gen_estimate(p, ops);
+    }
+    let mut items: Vec<Value> = Vec::new();
+    let mut total_reserved: i64 = 0;
+    let mut has_unknown = false;
+    if gens
+        .iter()
+        .any(|(kind, _, _)| canonical_kind(kind) == Some("tts"))
+    {
+        if let Some(tts) = tts_gen_estimate(p, ops) {
+            items.push(tts);
+            has_unknown = true;
+        }
+    }
+    for (kind, spec, slot) in &gens {
+        let Some(canon) = canonical_kind(kind) else {
+            continue;
+        };
+        if canon == "tts" || canon == "chart" {
+            continue;
+        }
+        let (status, detail, hit) = match canon {
+            "music" => {
+                let min_dur = spec
+                    .get("duration")
+                    .and_then(|d| parse_min_duration(d).ok());
+                let found = lookup_music(p, &music_need(min_dur));
+                let variants = spec
+                    .get("variants")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .filter(|n| *n > 0)
+                    .unwrap_or(5);
+                let top: Vec<&MusicId> = found.candidates.iter().take(variants).collect();
+                let query = spec
+                    .get("mood")
+                    .or_else(|| spec.get("style"))
+                    .cloned()
+                    .unwrap_or_default();
+                match top.first() {
+                    Some(id) => {
+                        let m = &p.media.music[id];
+                        (
+                            "library_hit",
+                            format!(
+                                "命中 {id}（{} BPM，{} 小节，约 {:.0} 秒）",
+                                m.bpm,
+                                m.bars,
+                                music_duration_secs(m)
+                            ),
+                            true,
+                        )
+                    }
+                    None => (
+                        "library_miss",
+                        library_miss_message(
+                            canon,
+                            &query,
+                            found.searched,
+                            variants,
+                            found.filtered,
+                        ),
+                        false,
+                    ),
+                }
+            }
+            "image" => {
+                // U3：图片走独立图片库（`media/images.yaml` + provenance），
+                // 不复用镜头池、不走 `recall()` 的 ShotView。
+                let subject = spec.get("subject").cloned().unwrap_or_default();
+                let framing = spec.get("framing").map(String::as_str);
+                let found = lookup_images(p, &subject, framing);
+                let variants = spec
+                    .get("variants")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .filter(|n| *n > 0)
+                    .unwrap_or(5);
+                let top: Vec<&ImageId> = found.candidates.iter().take(variants).collect();
+                match top.first() {
+                    Some(id) => {
+                        let img = &p.media.images[id];
+                        let summary = match (img.desc.get("景别"), img.desc.get("主体")) {
+                            (Some(s), Some(b)) => format!("{s}·{b}"),
+                            (Some(s), None) => s.clone(),
+                            (None, Some(b)) => b.clone(),
+                            _ => String::new(),
+                        };
+                        ("library_hit", format!("命中 {id}（{summary}）"), true)
+                    }
+                    None => (
+                        "library_miss",
+                        library_miss_message(
+                            canon,
+                            &subject,
+                            found.searched,
+                            variants,
+                            found.filtered,
+                        ),
+                        false,
+                    ),
+                }
+            }
+            _ => {
+                let subject = spec.get("subject").cloned().unwrap_or_default();
+                let framing = spec.get("framing").map(String::as_str);
+                let found = lookup_shots(p, &subject, framing);
+                let variants = spec
+                    .get("variants")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .filter(|n| *n > 0)
+                    .unwrap_or(5);
+                let top: Vec<&ShotId> = found.candidates.iter().take(variants).collect();
+                match top.first() {
+                    Some(id) => {
+                        let shot = &p.media.shots[id];
+                        let summary = match (shot.desc.get("景别"), shot.desc.get("主体")) {
+                            (Some(s), Some(b)) => format!("{s}·{b}"),
+                            (Some(s), None) => s.clone(),
+                            (None, Some(b)) => b.clone(),
+                            _ => String::new(),
+                        };
+                        ("library_hit", format!("命中 {id}（{summary}）"), true)
+                    }
+                    None => (
+                        "library_miss",
+                        library_miss_message(
+                            canon,
+                            &subject,
+                            found.searched,
+                            variants,
+                            found.filtered,
+                        ),
+                        false,
+                    ),
+                }
+            }
+        };
+        items.push(json!({
+            "kind": canon,
+            "slot": slot,
+            "status": status,
+            "detail": detail,
+            "cost": {"amount_micro_usd": 0, "currency": "USD", "formula": "库内命中零 token、零费用", "confidence": "exact"},
+        }));
+        if !hit {
+            let (amount, formula) = reserved_estimate(canon, spec);
+            total_reserved += amount;
+            items.push(json!({
+                "kind": canon,
+                "slot": slot,
+                "status": "reserved",
+                "detail": reserved_detail(canon),
+                "cost": {"amount_micro_usd": amount, "currency": "USD", "formula": formula, "confidence": "estimate_only", "executable": false},
+            }));
+        }
+    }
+    let mut exec_total = json!({"amount_micro_usd": 0, "currency": "USD"});
+    if has_unknown {
+        exec_total["note"] = json!("TTS 单价未知，未计入总价");
+    }
+    Some(json!({
+        "items": items,
+        "total_executable_cost": exec_total,
+        "total_reserved_estimate": {"amount_micro_usd": total_reserved, "currency": "USD", "note": "预留预估（未接通，不计入可执行总价）"},
     }))
 }
 
@@ -1809,7 +3138,7 @@ fn apply_one(p: &Project, files: &mut Files, op: &Op, by: &str, k: usize) -> Res
             Ok(Risk::Low)
         }
         Op::Brief { target, brief } => apply_brief(p, files, k, target, brief),
-        Op::Generate { kind, spec, slot } => apply_generate(p, files, k, kind, spec, slot),
+        Op::Generate { kind, spec, slot } => apply_generate(p, files, k, kind, spec, slot, by),
         Op::Answer { .. } => Err(rej(
             k,
             "invalid",
@@ -2650,7 +3979,8 @@ mod tests {
             "",
         );
         assert_eq!(brief.unwrap_err().code, "invalid");
-        // 半径外的 Generate 仍是 unsupported，但文案要说清缺什么
+        // C-M3：image 有库查找包了，不再报“没有图片生成管线”；spec 不全时是
+        // invalid（缺 subject），不是 unsupported。
         let gen = propose(
             &src,
             vec![Op::Generate {
@@ -2662,8 +3992,9 @@ mod tests {
             "",
         );
         let err = gen.unwrap_err();
-        assert_eq!(err.code, "unsupported");
-        assert!(err.message.contains("图片生成管线"), "{}", err.message);
+        assert_eq!(err.code, "invalid");
+        assert!(err.message.contains("subject"), "{}", err.message);
+        assert!(!err.message.contains("图片生成管线"), "{}", err.message);
         assert!(!err.message.contains("这一轮还不支持"), "{}", err.message);
         let noop = propose(&src, vec![set("S2.b2.pause", "0.6s")], "ai", "");
         assert_eq!(noop.unwrap_err().code, "invalid");
@@ -2745,6 +4076,55 @@ mod tests {
         src
     }
 
+    /// 给夹具补一张测试图片：`media/images.yaml` 写 img:factory（远/工厂/静止/
+    /// 黄昏，授权 true）+ 索引 provenance 表补 risk: clean 行。
+    /// U3：图片走独立图片库，不进 shots 表；黄金夹具本身不动，用内存覆盖。
+    fn with_test_images(mut src: SourceSet) -> SourceSet {
+        src.insert(
+            "media/images.yaml",
+            "images:\n  \"img:factory\":\n    src: media/pixabay/factory.jpg\n    desc: {景别: 远, 主体: 工厂, 动作: 静止, 环境: 黄昏}\n    w: 1920\n    h: 1080\n    authorized: true\n".to_string(),
+        );
+        let idx = src.get("media/index.yaml").unwrap().to_string();
+        src.insert(
+            "media/index.yaml",
+            format!(
+                "{idx}\nprovenance:\n  media/pixabay/factory.jpg: {{source_url: \"https://pixabay.com/photos/factory\", source_platform: pixabay, author: Someone, license: pixabay, license_url: \"https://pixabay.com/service/license/\", attribution: \"\", risk: clean, fetched_at: \"2026-12-02T00:00:00+08:00\"}}\n"
+            ),
+        );
+        src
+    }
+
+    /// 给夹具 index.yaml 追加 provenance 表（内存内，不动 golden 夹具文件）：
+    /// rows 是 (src, risk, tags)；只为风险过滤测试供干净档素材。
+    fn with_provenance(mut src: SourceSet, rows: &[(&str, &str, &[&str])]) -> SourceSet {
+        let idx = src.get("media/index.yaml").unwrap().to_string();
+        let mut prov = String::from("\nprovenance:\n");
+        for (src_path, risk, tags) in rows {
+            let tags_yaml = format!("[{}]", tags.join(", "));
+            prov.push_str(&format!(
+                "  {src_path}: {{source_platform: pixabay, license: pixabay, risk: {risk}, tags: {tags_yaml}}}\n"
+            ));
+        }
+        src.insert("media/index.yaml", format!("{idx}{prov}"));
+        src
+    }
+
+    /// 配乐筛选单测用的索引：镜头/事件沿用夹具原文，音乐表换成调用方给的
+    /// YAML 片段，再追加 provenance 表；只为 `lookup_music` 的纯函数单测服务。
+    fn music_lookup_src(music_yaml: &str, provenance_yaml: &str) -> SourceSet {
+        let mut src = fixture();
+        let idx = src.get("media/index.yaml").unwrap().to_string();
+        // 夹具音乐表只有 M1 一行，整行换成调用方给的音乐表。
+        let old = "  M1: {src: media/m1.wav, bpm: 120, meter: 4, first_bar: 0s, bars: 16}";
+        assert!(idx.contains(old), "夹具音乐表形状变了，先同步本 helper");
+        let idx = idx.replacen(old, music_yaml, 1);
+        src.insert(
+            "media/index.yaml",
+            format!("{idx}\nprovenance:\n{provenance_yaml}"),
+        );
+        src
+    }
+
     fn gen_tts(slot: &str, voice: &str) -> Op {
         Op::Generate {
             kind: "tts".into(),
@@ -2822,12 +4202,9 @@ mod tests {
     #[test]
     fn generate_rejects_other_kinds_with_specific_reason() {
         let src = fixture();
-        for (kind, needle) in [
-            ("video", "视频生成管线"),
-            ("music", "配乐生成管线"),
-            ("chart", "图表生成管线"),
-            ("hologram", "没有对应的生成管线"),
-        ] {
+        // chart：分支 B（D82），文案全文 + 下一步菜单（菜单在 fix 里），
+        // 不含旧文案“没有图表生成管线”，不产生任何产物文件。
+        for kind in ["chart", "diagram", "graph"] {
             let err = propose(
                 &src,
                 vec![Op::Generate {
@@ -2840,13 +4217,653 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(err.code, "unsupported", "{kind}");
-            assert!(err.message.contains(needle), "{kind}: {}", err.message);
             assert!(
-                !err.message.contains("这一轮还不支持"),
+                err.message
+                    .contains("geo-base 确定型生成插件未接入（待用户确认）"),
                 "{kind}: {}",
                 err.message
             );
+            assert!(
+                !err.message.contains("没有图表生成管线"),
+                "{kind}: {}",
+                err.message
+            );
+            assert!(
+                err.fix
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("[1] 用库查找找图"),
+                "{kind}: {:?}",
+                err.fix
+            );
         }
+        // 未知 kind：列出已接通的 kind，不含旧文案。
+        let err = propose(
+            &src,
+            vec![Op::Generate {
+                kind: "hologram".into(),
+                spec: BTreeMap::new(),
+                slot: "S1".into(),
+            }],
+            "human",
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "unsupported");
+        assert!(err.message.contains("没有对应的包"), "{}", err.message);
+        assert!(err.message.contains("已接通 tts"), "{}", err.message);
+        assert!(
+            err.message.contains("image / video / music"),
+            "{}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("没有对应的生成管线"),
+            "{}",
+            err.message
+        );
+        // image/video/music 不再报“没有管线”：spec 不全时是 invalid（缺 subject），
+        // spec 全时进库查找（命中或“库里没有”，见下两个测试）。
+        for (kind, needle) in [
+            ("video", "没有视频生成管线"),
+            ("music", "没有配乐生成管线"),
+            ("image", "没有图片生成管线"),
+        ] {
+            let err = propose(
+                &src,
+                vec![Op::Generate {
+                    kind: kind.into(),
+                    spec: BTreeMap::new(),
+                    slot: "S1".into(),
+                }],
+                "human",
+                "",
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "invalid", "{kind}");
+            assert!(!err.message.contains(needle), "{kind}: {}", err.message);
+        }
+    }
+
+    fn gen_spec(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn gen_op(kind: &str, spec: BTreeMap<String, String>, slot: &str) -> Op {
+        Op::Generate {
+            kind: kind.into(),
+            spec,
+            slot: slot.into(),
+        }
+    }
+
+    #[test]
+    fn generate_image_library_hit_writes_generators_yaml() {
+        let src = with_test_images(fixture());
+        let prop = propose(
+            &src,
+            vec![gen_op(
+                "image",
+                gen_spec(&[("subject", "工厂")]),
+                "S2.b1.visual[1]",
+            )],
+            "human",
+            "找一张工厂图",
+        )
+        .unwrap();
+        // 只写 generators.yaml；content.yaml 的 {gen: …} 引用暂缓（U4 未解决，
+        // 见 apply_generate_library 的注记），旧 shot 不动。
+        assert_eq!(prop.files, vec!["generators.yaml".to_string()]);
+        assert_eq!(prop.risk, Risk::Medium);
+        let gens = prop.gen_estimate.as_ref().expect("应有成本预估")["items"]
+            .as_array()
+            .expect("新形状应有 items");
+        assert_eq!(gens.len(), 1);
+        assert_eq!(gens[0]["kind"], "image");
+        assert_eq!(gens[0]["status"], "library_hit");
+        assert_eq!(gens[0]["cost"]["amount_micro_usd"], 0);
+        assert_eq!(gens[0]["cost"]["confidence"], "exact");
+        assert!(gens[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("命中 img:factory"));
+        // 提案里 generators.yaml 的内容：条目 + 占位卡共用同一 gen: id。
+        let p = load(&src).unwrap();
+        let a = apply_ops(&p, &src, &prop.ops, "human").unwrap();
+        let text = a.src.get("generators.yaml").unwrap();
+        assert!(text.contains("gen:img.S2.1"), "{text}");
+        assert!(text.contains("img:factory"), "{text}");
+        assert!(text.contains("lib-image"), "{text}");
+        assert!(text.contains("generating"), "{text}");
+        assert!(!text.contains("没有图片生成管线"), "{text}");
+        let phs = placeholders_unresolved(text);
+        assert_eq!(phs.len(), 1);
+        assert_eq!(phs[0].id, "gen:img.S2.1");
+        assert_eq!(phs[0].state, generate::PlaceholderState::Generating);
+        assert_eq!(phs[0].package, "lib-image");
+        // content.yaml 未动（U4：引用写入暂缓）。
+        assert_eq!(a.src.get("content.yaml"), src.get("content.yaml"));
+    }
+
+    #[test]
+    fn generate_library_miss_is_not_an_error() {
+        let src = fixture();
+        let prop = propose(
+            &src,
+            vec![gen_op(
+                "video",
+                gen_spec(&[("subject", "火星表面行走")]),
+                "S2.b2.visual[0]",
+            )],
+            "human",
+            "找一段火星视频",
+        )
+        .unwrap();
+        assert_eq!(prop.files, vec!["generators.yaml".to_string()]);
+        let est = prop.gen_estimate.as_ref().expect("应有成本预估");
+        let items = est["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{est}");
+        assert_eq!(items[0]["status"], "library_miss");
+        let detail = items[0]["detail"].as_str().unwrap();
+        assert!(detail.contains("库里没有匹配的视频"), "{detail}");
+        assert!(detail.contains("火星表面行走"), "{detail}");
+        assert!(detail.contains("已搜 4 条"), "{detail}");
+        assert_eq!(items[0]["cost"]["amount_micro_usd"], 0);
+        // 未命中另附 reserved 预留预估（Wan 3.0：720p $0.06/秒 × 6 秒 × 2）。
+        assert_eq!(items[1]["status"], "reserved");
+        assert_eq!(items[1]["cost"]["amount_micro_usd"], 720000);
+        assert_eq!(items[1]["cost"]["confidence"], "estimate_only");
+        assert_eq!(items[1]["cost"]["executable"], false);
+        assert_eq!(est["total_executable_cost"]["amount_micro_usd"], 0);
+        assert_eq!(est["total_reserved_estimate"]["amount_micro_usd"], 720000);
+        // 占位卡记 library_miss，与正式资产共用同一 gen: id。
+        let p = load(&src).unwrap();
+        let a = apply_ops(&p, &src, &prop.ops, "human").unwrap();
+        let text = a.src.get("generators.yaml").unwrap();
+        let phs = placeholders_unresolved(text);
+        assert_eq!(phs.len(), 1);
+        assert_eq!(phs[0].id, "gen:vid.S2.2");
+        assert_eq!(phs[0].state, generate::PlaceholderState::LibraryMiss);
+        assert!(
+            phs[0].reason.contains("库里没有匹配的视频"),
+            "{}",
+            phs[0].reason
+        );
+        assert!(!text.contains("没有视频生成管线"), "{text}");
+    }
+
+    #[test]
+    fn generate_video_unknown_risk_filtered_from_clean_recall() {
+        // 修复一的 live 复现用例：夹具无 provenance（risk 缺省 unknown），
+        // `clip find "工厂"` 默认返回空，Generate 的 video 路此前却命中 shot:B.2。
+        // 修复后 video 路与 find 同一口径：unknown 默认不进干净库召回。
+        let src = fixture();
+        let prop = propose(
+            &src,
+            vec![gen_op(
+                "video",
+                gen_spec(&[("subject", "工厂")]),
+                "S2.b2.visual[0]",
+            )],
+            "human",
+            "",
+        )
+        .unwrap();
+        let items = prop.gen_estimate.as_ref().unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["status"], "library_miss");
+        let detail = items[0]["detail"].as_str().unwrap();
+        assert!(detail.contains("库里没有匹配的视频"), "{detail}");
+        assert!(detail.contains("已搜 4 条"), "{detail}");
+    }
+
+    #[test]
+    fn generate_video_clean_risk_still_hits() {
+        // 对照：同一条镜头给了 clean 档 provenance 后，video 路照常命中。
+        let src = with_provenance(fixture(), &[("media/b.mp4", "clean", &[])]);
+        let prop = propose(
+            &src,
+            vec![gen_op(
+                "video",
+                gen_spec(&[("subject", "工厂")]),
+                "S2.b2.visual[0]",
+            )],
+            "human",
+            "",
+        )
+        .unwrap();
+        let items = prop.gen_estimate.as_ref().unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(items[0]["status"], "library_hit");
+        assert!(items[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("命中 shot:B.2"));
+    }
+
+    #[test]
+    fn generate_image_unknown_risk_filtered_from_clean_recall() {
+        // U3：两张图都写“工厂”，一张 clean、一张没 provenance 行（= 未知）。
+        // 干净召回只应看到 clean 的那张：pick 2 越界（候选只有 1 条）。
+        let mut src = with_test_images(fixture());
+        src.insert(
+            "media/images.yaml",
+            "images:\n  \"img:factory\":\n    src: media/pixabay/factory.jpg\n    desc: {景别: 远, 主体: 工厂, 动作: 静止, 环境: 黄昏}\n    authorized: true\n  \"img:factory_old\":\n    src: media/unknown/factory_old.jpg\n    desc: {景别: 远, 主体: 工厂, 动作: 静止, 环境: 黄昏}\n    authorized: true\n".to_string(),
+        );
+        let prop = propose(
+            &src,
+            vec![gen_op(
+                "image",
+                gen_spec(&[("subject", "工厂")]),
+                "S2.b1.visual[1]",
+            )],
+            "human",
+            "",
+        )
+        .unwrap();
+        let items = prop.gen_estimate.as_ref().unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(items[0]["status"], "library_hit");
+        assert!(items[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("命中 img:factory"));
+        let err = propose(
+            &src,
+            vec![gen_op(
+                "image",
+                gen_spec(&[("subject", "工厂"), ("pick", "2")]),
+                "S2.b1.visual[1]",
+            )],
+            "human",
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid");
+        assert!(err.message.contains("候选只有 1 条"), "{}", err.message);
+    }
+
+    #[test]
+    fn generate_image_no_images_yaml_is_miss_not_error() {
+        // 旧工程没有 media/images.yaml：图片查找是 miss（已搜 0 条），
+        // 不是错误；load 不报错（文件可选）。
+        let src = fixture();
+        let prop = propose(
+            &src,
+            vec![gen_op(
+                "image",
+                gen_spec(&[("subject", "工厂")]),
+                "S2.b1.visual[1]",
+            )],
+            "human",
+            "",
+        )
+        .unwrap();
+        let items = prop.gen_estimate.as_ref().unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["status"], "library_miss");
+        let detail = items[0]["detail"].as_str().unwrap();
+        assert!(detail.contains("库里没有匹配的图片"), "{detail}");
+        assert!(detail.contains("已搜 0 条"), "{detail}");
+        // 未命中附 FLUX 预留预估：1K $0.009 × 3 张。
+        assert_eq!(items[1]["status"], "reserved");
+        assert_eq!(items[1]["cost"]["amount_micro_usd"], 27000);
+    }
+
+    #[test]
+    fn generate_music_hit_and_duration_filter() {
+        // M1 无 provenance 时 risk 缺省 unknown、默认不进干净库召回（D32/D55）；
+        // 本单测要验时长边界，给 M1 补 clean 档（内存内，不动 golden 夹具）。
+        let src = with_provenance(fixture(), &[("media/m1.wav", "clean", &[])]);
+        // M1：120 BPM、16 小节，约 32 秒；duration 30-120 命中，60-120 未命中。
+        let hit = propose(
+            &src,
+            vec![gen_op(
+                "music",
+                gen_spec(&[("mood", "轻快"), ("duration", "30-120")]),
+                "S2",
+            )],
+            "human",
+            "",
+        )
+        .unwrap();
+        let items = hit.gen_estimate.as_ref().unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["status"], "library_hit");
+        assert!(items[0]["detail"].as_str().unwrap().contains("命中 M1"));
+        assert_eq!(items[0]["cost"]["amount_micro_usd"], 0);
+        let miss = propose(
+            &src,
+            vec![gen_op(
+                "music",
+                gen_spec(&[("mood", "轻快"), ("duration", "60-120")]),
+                "S2",
+            )],
+            "human",
+            "",
+        )
+        .unwrap();
+        let items = miss.gen_estimate.as_ref().unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(items[0]["status"], "library_miss");
+        assert!(items[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("库里没有匹配的配乐"));
+        // music 未命中附 Lyria 预留预估：正式价 $0.08/首。
+        assert_eq!(items[1]["status"], "reserved");
+        assert_eq!(items[1]["cost"]["amount_micro_usd"], 80000);
+        assert_eq!(
+            miss.gen_estimate.as_ref().unwrap()["total_reserved_estimate"]["amount_micro_usd"],
+            80000
+        );
+        // 用画面描述找音乐：拒绝并提示改写查询。
+        let bad = propose(
+            &src,
+            vec![gen_op(
+                "music",
+                gen_spec(&[("subject", "废弃的工厂")]),
+                "S2",
+            )],
+            "human",
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(bad.code, "invalid");
+        assert!(
+            bad.message.contains("不能用画面描述找配乐"),
+            "{}",
+            bad.message
+        );
+        assert!(bad.fix.as_deref().unwrap_or("").contains("改写成情绪"));
+        // mood/style 都没写：同样 invalid。
+        let none = propose(
+            &src,
+            vec![gen_op("music", gen_spec(&[("duration", "30-120")]), "S2")],
+            "human",
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(none.code, "invalid");
+    }
+
+    #[test]
+    fn generate_music_unknown_risk_filtered_from_clean_recall() {
+        // 配乐版同款口径（D55/D32）：夹具 M1 无 provenance（risk 缺省 unknown），
+        // Generate 的 music 路默认不进干净库召回；与 video 路的修复同一天落地。
+        let src = fixture();
+        let prop = propose(
+            &src,
+            vec![gen_op(
+                "music",
+                gen_spec(&[("mood", "轻快"), ("duration", "30-120")]),
+                "S2",
+            )],
+            "human",
+            "",
+        )
+        .unwrap();
+        let items = prop.gen_estimate.as_ref().unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["status"], "library_miss");
+        assert!(items[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("库里没有匹配的配乐"));
+        assert_eq!(items[1]["status"], "reserved");
+    }
+
+    #[test]
+    fn lookup_music_filters_bpm_duration_risk_tags() {
+        // 平移自已删的 clip 侧 music_select.rs 同名单测（D55 唯一实现归
+        // core-collab 的 `lookup_music`，覆盖不得丢）。
+        // M1 120BPM/60 秒/clean/[calm, piano]；M2 90BPM/约 58.7 秒/clean/[calm]；
+        // M3 120BPM/20 秒/clean/[calm, piano]；M4 120BPM/60 秒/attribution/
+        // [calm, piano]；M5 120BPM/60 秒/risk 行写 unknown/[calm, piano]；
+        // M6 120BPM/60 秒/无 provenance 行（缺省 unknown、tags 为空，D46）。
+        let p = load(&music_lookup_src(
+            "  M1: {src: media/m1.mp3, bpm: 120, meter: 4, first_bar: 0s, bars: 30}\n  M2: {src: media/m2.mp3, bpm: 90, meter: 4, first_bar: 0s, bars: 22}\n  M3: {src: media/m3.mp3, bpm: 120, meter: 4, first_bar: 0s, bars: 10}\n  M4: {src: media/m4.mp3, bpm: 120, meter: 4, first_bar: 0s, bars: 30}\n  M5: {src: media/m5.mp3, bpm: 120, meter: 4, first_bar: 0s, bars: 30}\n  M6: {src: media/m6.mp3, bpm: 120, meter: 4, first_bar: 0s, bars: 30}",
+            "  media/m1.mp3: {source_platform: pixabay, license: pixabay, risk: clean, tags: [calm, piano]}\n  media/m2.mp3: {source_platform: pixabay, license: pixabay, risk: clean, tags: [calm]}\n  media/m3.mp3: {source_platform: pixabay, license: pixabay, risk: clean, tags: [calm, piano]}\n  media/m4.mp3: {source_platform: incompetech, license: cc-by, risk: attribution, tags: [calm, piano]}\n  media/m5.mp3: {source_platform: pixabay, license: pixabay, risk: unknown, tags: [calm, piano]}\n",
+        ))
+        .unwrap();
+        let need = MusicNeed {
+            bpm_min: Some(100),
+            bpm_max: Some(140),
+            min_duration_s: Some(30.0),
+            min_bars: 0,
+            tags: vec!["calm".to_string(), "piano".to_string()],
+            include_unknown: false,
+        };
+        let found = lookup_music(&p, &need);
+        let ids: Vec<&str> = found.candidates.iter().map(|id| id.as_str()).collect();
+        // M2 BPM 出区间、M3 时长不够、M5/M6 unknown 默认排除；M4 attribution 可用。
+        assert_eq!(ids, vec!["M1", "M4"]);
+        assert_eq!(found.searched, 6);
+        assert_eq!(found.filtered, 4);
+        let need = MusicNeed {
+            include_unknown: true,
+            ..need
+        };
+        let found = lookup_music(&p, &need);
+        let ids: Vec<&str> = found.candidates.iter().map(|id| id.as_str()).collect();
+        // M5 显式包含后回来；M6 缺行导致 tags 为空，tags 关过不了。
+        assert_eq!(ids, vec!["M1", "M4", "M5"]);
+        // min_bars 边界：M2（22 小节）与 M3（10 小节）不够 25 小节。
+        let need = MusicNeed {
+            min_bars: 25,
+            ..Default::default()
+        };
+        let found = lookup_music(&p, &need);
+        let ids: Vec<&str> = found.candidates.iter().map(|id| id.as_str()).collect();
+        assert_eq!(ids, vec!["M1", "M4"]);
+        // 全放行：缺行的 M6 也回来（缺行 = unknown，不是丢弃，D46）。
+        // 无 BPM 区间时保持 ID 升序，不编中点。
+        let need = MusicNeed {
+            include_unknown: true,
+            ..Default::default()
+        };
+        let found = lookup_music(&p, &need);
+        let ids: Vec<&str> = found.candidates.iter().map(|id| id.as_str()).collect();
+        assert_eq!(ids, vec!["M1", "M2", "M3", "M4", "M5", "M6"]);
+    }
+
+    #[test]
+    fn lookup_music_sorts_by_bpm_closeness_to_midpoint_then_id() {
+        // 平移自已删的 clip 侧 music_select.rs 同名单测；BPM 取值按本仓口径
+        // 调过（110 不整除拍长、load 会拒，改用 112；中点仍是 120）。
+        let p = load(&music_lookup_src(
+            "  M1: {src: media/m1.mp3, bpm: 112, meter: 4, first_bar: 0s, bars: 30}\n  M2: {src: media/m2.mp3, bpm: 140, meter: 4, first_bar: 0s, bars: 30}\n  M3: {src: media/m3.mp3, bpm: 120, meter: 4, first_bar: 0s, bars: 30}",
+            "  media/m1.mp3: {source_platform: pixabay, license: pixabay, risk: clean, tags: []}\n  media/m2.mp3: {source_platform: pixabay, license: pixabay, risk: clean, tags: []}\n  media/m3.mp3: {source_platform: pixabay, license: pixabay, risk: clean, tags: []}\n",
+        ))
+        .unwrap();
+        let need = MusicNeed {
+            bpm_min: Some(100),
+            bpm_max: Some(140),
+            ..Default::default()
+        };
+        let found = lookup_music(&p, &need);
+        let ids: Vec<&str> = found.candidates.iter().map(|id| id.as_str()).collect();
+        // 中点 120：M3（0）< M1（8）< M2（20）。
+        assert_eq!(ids, vec!["M3", "M1", "M2"]);
+    }
+
+    #[test]
+    fn music_duration_secs_derives_from_bars_and_bpm() {
+        // 平移自已删的 clip 侧 music_select.rs 同名单测（bpm==0 返 0.0 的口径一并平移）。
+        let m = Music {
+            src: "media/a.mp3".to_string(),
+            bpm: 120,
+            meter: 4,
+            first_bar: Tick::ZERO,
+            bars: 4,
+            beat: Tick::ZERO,
+        };
+        // 120 BPM、4 小节、first_bar 0 → 8 秒。
+        assert!((music_duration_secs(&m) - 8.0).abs() < 1e-9);
+        let m0 = Music { bpm: 0, ..m };
+        assert!(music_duration_secs(&m0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn generate_pick_out_of_range_is_invalid() {
+        let src = with_test_images(fixture());
+        // subject “工厂”只有 img:factory 一个候选，pick 2 越界。
+        let err = propose(
+            &src,
+            vec![gen_op(
+                "image",
+                gen_spec(&[("subject", "工厂"), ("pick", "2")]),
+                "S2.b1.visual[1]",
+            )],
+            "human",
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid");
+        assert!(err.message.contains("pick 2 越界"), "{}", err.message);
+        // pick 0 同样 invalid（1-based）。
+        let err = propose(
+            &src,
+            vec![gen_op(
+                "image",
+                gen_spec(&[("subject", "工厂"), ("pick", "0")]),
+                "S2.b1.visual[1]",
+            )],
+            "human",
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid");
+    }
+
+    #[test]
+    fn generate_style_ignored_for_library_lookup() {
+        let src = fixture();
+        let prop = propose(
+            &src,
+            vec![gen_op(
+                "image",
+                gen_spec(&[("subject", "工厂"), ("style", "@theme")]),
+                "S2.b1.visual[1]",
+            )],
+            "human",
+            "",
+        )
+        .unwrap();
+        let p = load(&src).unwrap();
+        let a = apply_ops(&p, &src, &prop.ops, "human").unwrap();
+        let text = a.src.get("generators.yaml").unwrap();
+        // 库查找不应用风格包（D20），结果里注明，不报错、不静默假装应用。
+        assert!(text.contains("库查找不应用风格包"), "{text}");
+        assert!(text.contains("@theme"), "{text}");
+    }
+
+    #[test]
+    fn gen_estimate_none_without_generate() {
+        let src = fixture();
+        let prop = propose(&src, vec![set("S2.b2.pause", "0.8s")], "human", "").unwrap();
+        assert!(prop.gen_estimate.is_none());
+    }
+
+    #[test]
+    fn gen_estimate_mixed_kinds_nests_tts_unchanged() {
+        let src = with_test_images(with_narrator_b(fixture()));
+        let prop = propose(
+            &src,
+            vec![
+                gen_tts("S1", "narrator_b"),
+                gen_op("image", gen_spec(&[("subject", "工厂")]), "S2.b1.visual[1]"),
+            ],
+            "human",
+            "",
+        )
+        .unwrap();
+        let est = prop.gen_estimate.as_ref().expect("应有成本预估");
+        let items = est["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        // tts 项是旧形状原样嵌进 items（price: null 口径保留）。
+        assert_eq!(items[0]["kind"], "tts");
+        assert_eq!(items[0]["slots"], json!(["S1"]));
+        assert_eq!(items[0]["total_words"], 11);
+        assert!(items[0]["price"].is_null(), "{}", items[0]);
+        assert_eq!(items[1]["kind"], "image");
+        assert_eq!(items[1]["status"], "library_hit");
+        // TTS 单价未知，未计入可执行总价（附注，不编数字）。
+        assert_eq!(
+            est["total_executable_cost"]["note"],
+            "TTS 单价未知，未计入总价"
+        );
+        assert_eq!(est["total_reserved_estimate"]["amount_micro_usd"], 0);
+    }
+
+    #[test]
+    fn locked_asset_survives_provider_change() {
+        let src = with_test_images(fixture());
+        let p = load(&src).unwrap();
+        let first = propose(
+            &src,
+            vec![gen_op(
+                "image",
+                gen_spec(&[("subject", "工厂")]),
+                "S2.b1.visual[1]",
+            )],
+            "human",
+            "",
+        )
+        .unwrap();
+        let a1 = apply_ops(&p, &src, &first.ops, "human").unwrap();
+        let gens_before = a1.src.get("generators.yaml").unwrap().to_string();
+        let lock_before = a1.src.get("locks/tts.lock.json").unwrap().to_string();
+        // 换服务商配置：加一个声音包、改 narrator 的预设音色（provider 名不在指纹里，
+        // D23：换服务商本身不是重新生成的触发条件）。
+        let mut src2 = a1.src.clone();
+        src2.insert(
+            "voices.yaml",
+            "narrator: {provider: mimo, voice: 青柠, rate: 1.0}\nnarrator_b: {provider: mimo, voice: 苏打, rate: 1.0}\nnarrator_c: {provider: mimo, voice: 茉莉, rate: 1.0}\n"
+                .to_string(),
+        );
+        let p2 = load(&src2).unwrap();
+        let second = propose(
+            &src2,
+            vec![gen_op(
+                "video",
+                gen_spec(&[("subject", "报表")]),
+                "S2.b2.visual[0]",
+            )],
+            "human",
+            "",
+        )
+        .unwrap();
+        let a2 = apply_ops(&p2, &src2, &second.ops, "human").unwrap();
+        let gens_after = a2.src.get("generators.yaml").unwrap();
+        // 已锁定的第一条目逐字节不变（换服务商只影响新槽位，D23）；
+        // TTS 锁文件同样逐字节不变。
+        let v_before: serde_yaml_ng::Value = serde_yaml_ng::from_str(&gens_before).unwrap();
+        let v_after: serde_yaml_ng::Value = serde_yaml_ng::from_str(gens_after).unwrap();
+        assert_eq!(v_after["generators"][0], v_before["generators"][0]);
+        assert_eq!(v_after["generators"].as_sequence().unwrap().len(), 2);
+        assert_eq!(a2.src.get("locks/tts.lock.json").unwrap(), &lock_before);
     }
 
     #[test]

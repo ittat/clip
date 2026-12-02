@@ -244,6 +244,69 @@ mod raw {
         /// 素材来源哈希（阶段 6 C-M1）：{media/<文件>: <fnv 内容哈希>}。
         #[serde(default)]
         pub sources: BTreeMap<String, String>,
+        /// 来源元数据（阶段 6 C-M3，设计 §7.2 D38）：{src: {source_url,
+        /// source_platform, author, license, license_url, attribution, risk,
+        /// fetched_at, content_id?, tags?}}。只为容忍该表存在——`Media`
+        /// 是 `deny_unknown_fields`，没有这一项时新索引（带 provenance 表）
+        /// 会整文件读盘失败；读写口径在 `crates/clip/src/ingest/index.rs`。
+        /// 缺省 = 空表，旧索引没有也不报错。
+        #[serde(default)]
+        pub provenance: BTreeMap<String, Provenance>,
+    }
+
+    /// 来源元数据一行（C-M3 D39/D56/U12）：全部字段可选（缺省补齐见
+    /// `crates/clip/src/ingest/index.rs` 的 `parse_provenance`）。
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Provenance {
+        #[serde(default)]
+        pub source_url: String,
+        #[serde(default)]
+        pub source_platform: String,
+        #[serde(default)]
+        pub author: String,
+        #[serde(default)]
+        pub license: String,
+        #[serde(default)]
+        pub license_url: String,
+        #[serde(default)]
+        pub attribution: String,
+        #[serde(default)]
+        pub risk: String,
+        #[serde(default)]
+        pub fetched_at: String,
+        #[serde(default)]
+        pub content_id: Option<bool>,
+        #[serde(default)]
+        pub tags: Vec<String>,
+    }
+
+    /// 静帧图片库文件（C-M3，U3 定夺后落地）：`media/images.yaml`，可选
+    /// （旧工程没有也不报错）。顶层只有 `images:` 一个键。
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Images {
+        #[serde(default)]
+        pub images: BTreeMap<String, Image>,
+    }
+
+    /// 静帧图片一行（C-M3，U3）：id 形如 `img:sea`（stem 与入库 sanitize_stem
+    /// 同口径）；src 必填；desc 四字段缺省空（缺描述不进候选，D71 同款）；
+    /// w/h 可选；authorized 缺省 None（未标注视为已授权，C-M2 D1 同款）。
+    /// 向量与风险不在这里：向量归 `media/vectors.bin`（键是图片 id），风险
+    /// 归索引 provenance 表（键是 src）。
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Image {
+        pub src: String,
+        #[serde(default)]
+        pub desc: BTreeMap<String, String>,
+        #[serde(default)]
+        pub w: Option<u32>,
+        #[serde(default)]
+        pub h: Option<u32>,
+        #[serde(default)]
+        pub authorized: Option<bool>,
     }
 
     #[derive(Deserialize)]
@@ -494,6 +557,8 @@ pub fn load(src: &SourceSet) -> Result<Project, LoadErrors> {
     let narration: Option<BTreeMap<String, raw::Narration>> =
         parse_yaml(src, &mut cx, "narration.yaml", true);
     let media: Option<raw::Media> = parse_yaml(src, &mut cx, "media/index.yaml", true);
+    // C-M3，U3：静帧图片库是独立文件，可选（旧工程没有也不报错）。
+    let images: Option<raw::Images> = parse_yaml(src, &mut cx, "media/images.yaml", false);
     let tts: Option<raw::TtsLock> = parse_json(src, &mut cx, "locks/tts.lock.json", true);
     let overrides: Option<BTreeMap<String, raw::Override>> =
         parse_yaml(src, &mut cx, "overrides.yaml", false);
@@ -520,7 +585,11 @@ pub fn load(src: &SourceSet) -> Result<Project, LoadErrors> {
 
     let narration = build_narration(&mut cx, narration);
     let tts = build_tts(&mut cx, tts, &narration);
-    let media = build_media(&mut cx, media, &fps);
+    let mut media = build_media(&mut cx, media, &fps);
+    // C-M3，U3：图片库独立建表（不进 shots 表）。
+    if let Some(images) = images {
+        media.images = build_images(&mut cx, images);
+    }
     let intent = build_intent(&mut cx, intent, &fps, &tts);
     let (sequence, sections) = build_structure(&mut cx, structure, &fps);
     let beats = build_beats(&mut cx, content, &fps, &narration, &tts, &media);
@@ -712,6 +781,28 @@ fn build_media(cx: &mut Ctx, raw: raw::Media, fps: &Fps) -> Media {
         sources: raw.sources,
         ..Default::default()
     };
+    // C-M3，U3：来源元数据原样进内部模型（图片的 risk 从这里读）。
+    m.provenance = raw
+        .provenance
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k,
+                Provenance {
+                    source_url: v.source_url,
+                    source_platform: v.source_platform,
+                    author: v.author,
+                    license: v.license,
+                    license_url: v.license_url,
+                    attribution: v.attribution,
+                    risk: v.risk,
+                    fetched_at: v.fetched_at,
+                    content_id: v.content_id,
+                    tags: v.tags,
+                },
+            )
+        })
+        .collect();
     for (k, s) in raw.shots {
         let id = cx.id(F, &k, ShotId::parse(&k));
         let a = cx.dur(F, &format!("{k}.in"), &s.src_in, fps);
@@ -942,6 +1033,29 @@ fn check_word(
         }
         Some(_) => true,
     }
+}
+
+/// 静帧图片库建表（C-M3，U3）：`media/images.yaml` → `Media.images`。
+/// id 非法时记错、跳过该行（与镜头建表同口径）；其余字段原样搬运。
+fn build_images(cx: &mut Ctx, raw: raw::Images) -> BTreeMap<ImageId, Image> {
+    const F: &str = "media/images.yaml";
+    let mut out = BTreeMap::new();
+    for (k, img) in raw.images {
+        let Some(id) = cx.id(F, &k, ImageId::parse(&k)) else {
+            continue;
+        };
+        out.insert(
+            id,
+            Image {
+                src: img.src,
+                desc: img.desc,
+                w: img.w,
+                h: img.h,
+                authorized: img.authorized,
+            },
+        );
+    }
+    out
 }
 
 fn build_intent(
