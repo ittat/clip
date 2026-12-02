@@ -8,7 +8,9 @@ use std::fmt;
 
 use core_model::*;
 use serde::de::DeserializeOwned;
+use serde::Deserialize;
 
+use crate::entry_hash::{entry_hash, LibraryEntry};
 use crate::source::{is_frozen_file, SourceSet, SOLVER_LOCK};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +48,7 @@ impl std::error::Error for LoadErrors {}
 #[derive(Default)]
 struct Ctx {
     errors: Vec<LoadError>,
+    warnings: Vec<LoadWarning>,
 }
 
 impl Ctx {
@@ -55,6 +58,15 @@ impl Ctx {
             at: at.to_string(),
             message: msg.to_string(),
             fix: fix.map(str::to_string),
+        });
+    }
+
+    fn warn(&mut self, code: &str, file: &str, at: &str, msg: impl fmt::Display) {
+        self.warnings.push(LoadWarning {
+            code: code.to_string(),
+            file: file.to_string(),
+            at: at.to_string(),
+            message: msg.to_string(),
         });
     }
 
@@ -187,7 +199,14 @@ mod raw {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct Visual {
-        pub shot: String,
+        /// 直接写的镜头 id（U4 前的唯一写法）；与 `gen` 二选一。
+        #[serde(default)]
+        pub shot: Option<String>,
+        /// `{gen:}` 引用（U4）：已锁定的生成素材，如 `gen:vid.S2.2`。
+        /// 解析时按 `generators.yaml` 条目的 `lock_ref` 找到锁记录，再由锁记录的
+        /// `entry_ref` 找到库条目；模型里仍是 `ShotId`，不另造编译路径。
+        #[serde(default)]
+        pub gen: Option<String>,
         pub role: String,
         #[serde(default)]
         pub fit: Option<String>,
@@ -202,7 +221,13 @@ mod raw {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct MusicUse {
-        pub cue: String,
+        /// 直接写的配乐 id（如 `M1`）；与 `gen` 二选一（U4：`cue` 与 `gen` 是
+        /// 两个命名空间，不把 gen id 塞进 `cue` 里靠前缀猜，原则⑦）。
+        #[serde(default)]
+        pub cue: Option<String>,
+        /// `{gen:}` 引用（U4）：如 `gen:mus.S2`，解析口径与 visual 的 `gen` 相同。
+        #[serde(default)]
+        pub gen: Option<String>,
         pub fit: String,
         #[serde(default)]
         pub start: Option<String>,
@@ -548,7 +573,402 @@ fn parse_json<T: DeserializeOwned>(
     }
 }
 
+/// `{gen:}` 引用解析用的两张表（U4）。
+///
+/// 只读解析需要的字段：`generators.yaml` 条目的 `lock_ref`（指针），与
+/// `locks/generate.lock.json` 里对应记录的 `entry_ref`（锁定的库条目 id）
+/// 与 `entry_hash`（锁定时的内容哈希快照）。锁记录是锁定事实的主人——解析以
+/// 锁记录的 `entry_ref` 为准，不以条目的 `candidate` 为准（`candidate` 是
+/// commit 时的挑选，锁才是锁定后的事实；原则⑤）。
+struct GenTables {
+    /// gen id → `lock_ref`（`None` = 未锁定）。
+    lock_refs: BTreeMap<String, Option<String>>,
+    /// gen id → （锁定的库条目 id，锁定时的 `entry_hash`）。
+    locks: BTreeMap<String, (String, String)>,
+}
+
+/// 锁文件 `locks/generate.lock.json` 的最小读视图（U22 形状 `{entries, format}`）。
+/// 只读 `entry_ref` 与 `entry_hash`，其余字段（provider/model/fingerprint/
+/// kind/slot/pick/provenance/check）一律忽略——锁记录会演进，load 不拥有它，
+/// 所以不用 `deny_unknown_fields`（拥有它的是 `core-collab::generate::LockRecord`）。
+#[derive(Deserialize)]
+struct GenLockFile {
+    #[serde(default)]
+    format: u32,
+    #[serde(default)]
+    entries: BTreeMap<String, GenLockRecord>,
+}
+
+/// 一条锁记录的最小读视图。
+#[derive(Deserialize)]
+struct GenLockRecord {
+    /// 锁定的库条目 id；缺失 = 不是库引用锁（U4 只支持库引用锁）。
+    #[serde(default)]
+    entry_ref: Option<String>,
+    /// 锁定时的内容哈希快照；缺失（空串）= 无快照，漂移无法判定。
+    #[serde(default)]
+    entry_hash: String,
+}
+
+/// `{gen:}` 引用的解析方式（U4 ②）：三种状态在 `load` 里一次定死，
+/// 不在每个槽位里重判。
+enum GenMode<'a> {
+    /// content.yaml 里有 `{gen:}`：表已解析，严格解析。
+    Resolve(&'a GenTables),
+    /// content.yaml 里没有 `{gen:}`：不读表，`shot:`/`cue:` 仍必填（旧行为不变）。
+    Direct,
+    /// 严格模式但表建不起来（generators.yaml/锁文件本身的错误已记进 cx）：
+    /// 带 `{gen:}` 的槽位直接跳过、不另记错——加载本来就会因表错误而失败。
+    TablesFailed,
+    /// `clip execute` 专用：`gen` 键不解析（execute 只读库、不消费节拍，
+    /// 且它正是生产锁的命令——严格解析会死锁：锁还没造出来，load 先拒绝）。
+    /// 但槽位要保留：补丁/规则按槽位寻址（`S2.b2.visual[0]`），删槽位会让
+    /// 它们的校验失败——所以 gen 槽位填一个结构占位 id（候选条目；候选不可
+    /// 用时取库里第一条；库是空的才删槽位）。占位 id 只保结构，execute
+    /// 不消费节拍，绝不能把它当成解析结果用。
+    Skip(BTreeMap<String, String>),
+}
+
+/// 容错读 `generators.yaml` 里的 `candidate`（gen id → 候选库条目 id），
+///
+/// 只供 `GenMode::Skip` 的结构占位用：文件缺失/损坏/缺字段时返回空表，
+/// 不记错——execute 自己会严格读这份文件并报错，这里不能抢它的错。
+fn read_gen_candidates(src: &SourceSet) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(text) = src.get("generators.yaml") else {
+        return out;
+    };
+    let Ok(v) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) else {
+        return out;
+    };
+    let Some(seq) = v.get("generators").and_then(|g| g.as_sequence()) else {
+        return out;
+    };
+    for g in seq {
+        let Some(m) = g.as_mapping() else {
+            continue;
+        };
+        let key = |k: &str| serde_yaml_ng::Value::String(k.to_string());
+        if let (Some(id), Some(cand)) = (
+            m.get(key("id")).and_then(|x| x.as_str()),
+            m.get(key("candidate")).and_then(|x| x.as_str()),
+        ) {
+            out.insert(id.to_string(), cand.to_string());
+        }
+    }
+    out
+}
+
+/// Skip 模式的结构占位镜头：候选条目可用就用它（就是将要锁定的那条），
+/// 否则取库里第一条（BTreeMap 顺序，确定）；库是空的返回 None（槽位留不住）。
+fn stand_in_shot(candidate: Option<&String>, media: &Media) -> Option<ShotId> {
+    if let Some(c) = candidate {
+        if let Ok(id) = ShotId::parse(c) {
+            if media.shots.contains_key(&id) {
+                return Some(id);
+            }
+        }
+    }
+    media.shots.keys().next().cloned()
+}
+
+/// Skip 模式的结构占位配乐（同 `stand_in_shot` 的口径）。
+fn stand_in_music(candidate: Option<&String>, media: &Media) -> Option<MusicId> {
+    if let Some(c) = candidate {
+        if let Ok(id) = MusicId::parse(c) {
+            if media.music.contains_key(&id) {
+                return Some(id);
+            }
+        }
+    }
+    media.music.keys().next().cloned()
+}
+
+/// `generators.yaml` 里有 `{gen:}` 引用吗（预扫已解析的 content.yaml）。
+/// 有才读表；没有就不碰 `generators.yaml` 与锁文件——旧工程的行为一字节不变。
+fn content_has_gen_ref(content: &raw::Content) -> bool {
+    content.beats.values().any(|b| {
+        b.visual.iter().any(|v| v.gen.is_some())
+            || b.music.as_ref().is_some_and(|m| m.gen.is_some())
+    })
+}
+
+/// 建 `{gen:}` 解析用的两张表。只在 content.yaml 里真有 `{gen:}` 引用时调用。
+/// 锁文件只在任一条目已锁定（`lock_ref` 非空）时才读——全是未锁定时锁文件
+/// 本就不存在，报错口径应是“未锁定”，不要先报“锁文件缺失”。
+fn build_gen_tables(src: &SourceSet, cx: &mut Ctx) -> Option<GenTables> {
+    const GENS: &str = "generators.yaml";
+    const LOCK: &str = "locks/generate.lock.json";
+    let Some(text) = src.get(GENS) else {
+        cx.err(
+            GENS,
+            "文件",
+            "content.yaml 里有 {gen:} 引用，但缺少 generators.yaml",
+            Some("先用 clip generate 生成该素材，或把槽位改回 shot:/cue:"),
+        );
+        return None;
+    };
+    let v: serde_yaml_ng::Value = match serde_yaml_ng::from_str(text) {
+        Ok(v) => v,
+        Err(e) => {
+            cx.err(GENS, "文件", format!("解析失败：{e}"), None);
+            return None;
+        }
+    };
+    let Some(seq) = v.get("generators").and_then(|g| g.as_sequence()) else {
+        cx.err(GENS, "generators", "顶层须有 generators 序列", None);
+        return None;
+    };
+    let mut lock_refs: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut ok = true;
+    for g in seq {
+        let Some(m) = g.as_mapping() else {
+            cx.err(GENS, "generators", "条目须为映射", None);
+            ok = false;
+            continue;
+        };
+        let key = serde_yaml_ng::Value::String("id".to_string());
+        let Some(id) = m.get(&key).and_then(|x| x.as_str()) else {
+            cx.err(GENS, "generators", "条目缺字符串 id", None);
+            ok = false;
+            continue;
+        };
+        let lr_key = serde_yaml_ng::Value::String("lock_ref".to_string());
+        let lr = match m.get(&lr_key) {
+            None | Some(serde_yaml_ng::Value::Null) => None,
+            Some(v) => match v.as_str() {
+                Some(s) => Some(s.to_string()),
+                None => {
+                    cx.err(
+                        GENS,
+                        &format!("generators.{id}.lock_ref"),
+                        "lock_ref 须为字符串或 null",
+                        None,
+                    );
+                    ok = false;
+                    None
+                }
+            },
+        };
+        lock_refs.insert(id.to_string(), lr);
+    }
+    if !ok {
+        return None;
+    }
+    let locked: Vec<&str> = lock_refs
+        .iter()
+        .filter(|(_, lr)| lr.is_some())
+        .map(|(id, _)| id.as_str())
+        .collect();
+    let mut locks: BTreeMap<String, (String, String)> = BTreeMap::new();
+    if !locked.is_empty() {
+        let Some(text) = src.get(LOCK) else {
+            cx.err(
+                LOCK,
+                "文件",
+                format!(
+                    "gen 引用 {} 已指向锁文件，但 {LOCK} 不存在",
+                    locked.join("、")
+                ),
+                Some("跑 clip execute 重新锁定"),
+            );
+            return None;
+        };
+        let file: GenLockFile = match serde_json::from_str(text) {
+            Ok(f) => f,
+            Err(e) => {
+                cx.err(LOCK, "文件", format!("锁文件解析失败：{e}"), None);
+                return None;
+            }
+        };
+        if file.format != 1 {
+            cx.err(
+                LOCK,
+                "format",
+                format!("不支持的锁文件格式版本 {}（当前只支持 1）", file.format),
+                None,
+            );
+            return None;
+        }
+        for (id, rec) in file.entries {
+            if let Some(entry_ref) = rec.entry_ref {
+                locks.insert(id, (entry_ref, rec.entry_hash));
+            }
+        }
+    }
+    Some(GenTables { lock_refs, locks })
+}
+
+/// `{gen:}` 解析的目标槽位：visual 只接受镜头，music 只接受配乐。
+/// 两种 id 是不同命名空间，靠 `ShotId`/`MusicId` 的解析分流，不靠前缀猜（原则⑦）。
+enum GenSlot {
+    Visual,
+    Music,
+}
+
+/// 解析一个 `{gen:}` 引用：gen id → 锁定的库条目 id（字符串）。
+/// 锁链缺任一环都报错（不静默当成普通镜头/配乐用——占位是 generators.yaml 里的
+/// 状态、由 execute 写，load 不写占位）；漂移只记 warning，不阻塞（§5.2）。
+/// 返回 `None` 时错误已记进 cx。
+fn resolve_gen_entry(
+    cx: &mut Ctx,
+    file: &str,
+    at: &str,
+    gen_id: &str,
+    tables: &GenTables,
+    media: &Media,
+    slot: GenSlot,
+) -> Option<String> {
+    let direct = match slot {
+        GenSlot::Visual => "shot:",
+        GenSlot::Music => "cue:",
+    };
+    let Some(lock_ref) = tables.lock_refs.get(gen_id) else {
+        cx.err(
+            file,
+            at,
+            format!("gen 引用 {gen_id} 在 generators.yaml 里没有对应条目"),
+            Some(&format!(
+                "先用 clip generate 生成该素材，或把槽位改回 {direct}"
+            )),
+        );
+        return None;
+    };
+    let Some(lr) = lock_ref else {
+        cx.err(
+            file,
+            at,
+            format!("gen 引用 {gen_id} 还没锁定（lock_ref 为空）"),
+            Some("跑 clip execute 锁定后再编译"),
+        );
+        return None;
+    };
+    let Some(frag) = lr.strip_prefix("locks/generate.lock.json#") else {
+        cx.err(
+            file,
+            at,
+            format!("gen 条目 {gen_id} 的 lock_ref 指针格式不对：{lr}（应为 locks/generate.lock.json#<gen id>）"),
+            Some("检查 generators.yaml 里该条目的 lock_ref"),
+        );
+        return None;
+    };
+    if frag != gen_id {
+        cx.err(
+            file,
+            at,
+            format!("gen 条目 {gen_id} 的 lock_ref 指针指向了 {frag}，与条目 id 不一致"),
+            Some("检查 generators.yaml 里该条目的 lock_ref"),
+        );
+        return None;
+    }
+    let Some((entry_ref, snap_hash)) = tables.locks.get(gen_id) else {
+        cx.err(
+            file,
+            at,
+            format!("锁文件里没有 {gen_id} 的记录"),
+            Some("跑 clip execute 重新锁定"),
+        );
+        return None;
+    };
+    // 槽位定库表：visual 只查 shots，music 只查 music；id 类型不对
+    // （如 visual 槽位锁的是图片 `img:…`）直接报清，不猜、不混。
+    let entry = match slot {
+        GenSlot::Visual => match ShotId::parse(entry_ref) {
+            Ok(id) => match media.shots.get(&id) {
+                Some(shot) => LibraryEntry::Video(shot),
+                None => {
+                    cx.err(
+                        file,
+                        at,
+                        format!("gen 引用 {gen_id} 锁定的库条目 {entry_ref} 已不在库里"),
+                        Some("重新 Generate 挑选，或把槽位改回其他镜头"),
+                    );
+                    return None;
+                }
+            },
+            Err(_) => {
+                if entry_ref.starts_with("img:") {
+                    cx.err(
+                        file,
+                        at,
+                        format!(
+                            "gen 引用 {gen_id} 锁的是图片条目 {entry_ref}，visual 槽位只接受镜头（shot:…）——图片进时间线暂未接线（见 U24）"
+                        ),
+                        Some("改用视频镜头，或等图片进时间线接线"),
+                    );
+                } else {
+                    cx.err(
+                        file,
+                        at,
+                        format!("gen 引用 {gen_id} 锁定的条目 {entry_ref} 不是镜头 id"),
+                        Some("检查锁记录的 entry_ref"),
+                    );
+                }
+                return None;
+            }
+        },
+        GenSlot::Music => match MusicId::parse(entry_ref) {
+            Ok(id) => match media.music.get(&id) {
+                Some(m) => LibraryEntry::Music(m),
+                None => {
+                    cx.err(
+                        file,
+                        at,
+                        format!("gen 引用 {gen_id} 锁定的库条目 {entry_ref} 已不在库里"),
+                        Some("重新 Generate 挑选，或把槽位改回其他配乐"),
+                    );
+                    return None;
+                }
+            },
+            Err(_) => {
+                cx.err(
+                    file,
+                    at,
+                    format!("gen 引用 {gen_id} 锁定的条目 {entry_ref} 不是配乐 id"),
+                    Some("检查锁记录的 entry_ref"),
+                );
+                return None;
+            }
+        },
+    };
+    // 漂移（§5.2）：entry_hash 变了但条目还在 → 不阻塞，默认继续用旧版引用
+    // （解析结果仍是锁定的 entry_ref，不重新挑选、不跟随新版，§5.8 惯性），
+    // 只记一条 warning（进编译报告的 warnings，复用既有通道）。
+    if snap_hash.is_empty() {
+        cx.warn(
+            "gen_entry_hash_missing",
+            file,
+            at,
+            format!("gen 引用 {gen_id} 的锁记录里没有 entry_hash，无法判定库条目 {entry_ref} 是否漂移；继续用锁定的引用"),
+        );
+    } else {
+        let cur = entry_hash(&entry, entry_ref, media);
+        if cur != *snap_hash {
+            cx.warn(
+                "gen_entry_drifted",
+                file,
+                at,
+                format!(
+                    "gen 引用 {gen_id} 锁定的库条目 {entry_ref} 已变（entry_hash 与锁记录快照不一致），继续用锁定的旧版引用（§5.2 默认）；如需跟随新版，重新 Generate 该槽位并执行锁定"
+                ),
+            );
+        }
+    }
+    Some(entry_ref.clone())
+}
+
 pub fn load(src: &SourceSet) -> Result<Project, LoadErrors> {
+    load_inner(src, true)
+}
+
+/// 仅供 `clip execute`：跳过 `{gen:}` 解析的加载（见 `GenMode::Skip`）。
+/// execute 只读库（`p.media`），不消费节拍；它正是生产锁的命令，严格解析
+/// 会死锁——锁还没造出来，load 先因“未锁定”拒绝。其他入口一律用严格的 `load()`。
+pub fn load_for_execute(src: &SourceSet) -> Result<Project, LoadErrors> {
+    load_inner(src, false)
+}
+
+fn load_inner(src: &SourceSet, resolve_gen: bool) -> Result<Project, LoadErrors> {
     let mut cx = Ctx::default();
     let project: Option<raw::Project> = parse_yaml(src, &mut cx, "project.yaml", true);
     let intent: Option<raw::Intent> = parse_yaml(src, &mut cx, "intent.yaml", true);
@@ -592,7 +1012,25 @@ pub fn load(src: &SourceSet) -> Result<Project, LoadErrors> {
     }
     let intent = build_intent(&mut cx, intent, &fps, &tts);
     let (sequence, sections) = build_structure(&mut cx, structure, &fps);
-    let beats = build_beats(&mut cx, content, &fps, &narration, &tts, &media);
+    // U4：`{gen:}` 引用只在 content.yaml 里真有时才读表（懒读）；execute
+    // 专用入口跳过解析（见 load_for_execute）。
+    let has_gen = content_has_gen_ref(&content);
+    let tables: Option<GenTables> = if resolve_gen && has_gen {
+        build_gen_tables(src, &mut cx)
+    } else {
+        None
+    };
+    let gen_mode = if !resolve_gen {
+        GenMode::Skip(read_gen_candidates(src))
+    } else if has_gen {
+        match &tables {
+            Some(t) => GenMode::Resolve(t),
+            None => GenMode::TablesFailed,
+        }
+    } else {
+        GenMode::Direct
+    };
+    let beats = build_beats(&mut cx, content, &fps, &narration, &tts, &media, &gen_mode);
     check_membership(&mut cx, &sections, &beats);
     let overrides = overrides
         .map(|o| build_overrides(&mut cx, o, &fps, &tts, &media, &beats))
@@ -619,6 +1057,7 @@ pub fn load(src: &SourceSet) -> Result<Project, LoadErrors> {
         rules,
         frozen,
         solver_lock,
+        warnings: cx.warnings,
     })
 }
 
@@ -1187,6 +1626,7 @@ fn build_beats(
     narration: &BTreeMap<NarrationId, Narration>,
     tts: &BTreeMap<NarrationId, TtsEntry>,
     media: &Media,
+    gen_mode: &GenMode<'_>,
 ) -> BTreeMap<BeatId, Beat> {
     const F: &str = "content.yaml";
     let mut out = BTreeMap::new();
@@ -1226,7 +1666,53 @@ fn build_beats(
         let mut visual = Vec::new();
         for (i, v) in b.visual.iter().enumerate() {
             let at = format!("{p}.visual[{i}]");
-            let Some(shot) = cx.id(F, &format!("{at}.shot"), ShotId::parse(&v.shot)) else {
+            // U4：visual 槽位写 `shot:` 或 `{gen:}`，二选一（混写拒绝，不猜）。
+            // `{gen:}` 解析出的就是 ShotId，走与直接写 shot 完全相同的下游路径。
+            let shot = match (gen_mode, &v.shot, &v.gen) {
+                (GenMode::Skip(_), Some(s), _) => cx.id(F, &format!("{at}.shot"), ShotId::parse(s)),
+                (GenMode::Skip(cands), None, Some(g)) => stand_in_shot(cands.get(g), media),
+                (GenMode::Skip(_), None, None) => continue,
+                (GenMode::Resolve(t), None, Some(g)) => {
+                    let gat = format!("{at}.gen");
+                    match resolve_gen_entry(cx, F, &gat, g, t, media, GenSlot::Visual) {
+                        // 已验证：entry_ref 是镜头 id 且在库里，parse 不会失败。
+                        Some(entry_ref) => ShotId::parse(&entry_ref).ok(),
+                        None => None,
+                    }
+                }
+                (_, Some(s), None) => cx.id(F, &format!("{at}.shot"), ShotId::parse(s)),
+                (_, Some(_), Some(_)) => {
+                    cx.err(
+                        F,
+                        &at,
+                        "visual 槽位同时写了 shot: 与 gen:，只能写一个",
+                        Some("只留一个，另一个删掉"),
+                    );
+                    None
+                }
+                (_, None, None) => {
+                    cx.err(
+                        F,
+                        &at,
+                        "visual 槽位须写 shot: 或 gen: 之一",
+                        Some("直接写 shot:，或写 {gen:} 引用已锁定的生成素材"),
+                    );
+                    None
+                }
+                (GenMode::Direct, None, Some(g)) => {
+                    // 预扫保证到不了这里（有 gen 键时模式一定是 Resolve 或
+                    // TablesFailed）；真到了就是内部错误，报错不静默。
+                    cx.err(
+                        F,
+                        &at,
+                        format!("gen 引用 {g} 没有对应的解析表（内部错误）"),
+                        None,
+                    );
+                    None
+                }
+                (GenMode::TablesFailed, None, Some(_)) => continue,
+            };
+            let Some(shot) = shot else {
                 continue;
             };
             if !media.shots.contains_key(&shot) {
@@ -1330,7 +1816,53 @@ fn build_beats(
             None => None,
             Some(m) => {
                 let at = format!("{p}.music");
-                let cue = cx.id(F, &format!("{at}.cue"), MusicId::parse(&m.cue));
+                // U4：music 槽位写 `cue:` 或 `{gen:}`，二选一（混写拒绝，不猜）；
+                // `{gen:}` 是与 visual 平行的独立键，不把 gen id 塞进 `cue:` 里。
+                let cue = match (gen_mode, &m.cue, &m.gen) {
+                    (GenMode::Skip(_), Some(c), _) => {
+                        cx.id(F, &format!("{at}.cue"), MusicId::parse(c))
+                    }
+                    (GenMode::Skip(cands), None, Some(g)) => stand_in_music(cands.get(g), media),
+                    (GenMode::Skip(_), None, None) => None,
+                    (GenMode::Resolve(t), None, Some(g)) => {
+                        let gat = format!("{at}.gen");
+                        match resolve_gen_entry(cx, F, &gat, g, t, media, GenSlot::Music) {
+                            // 已验证：entry_ref 是配乐 id 且在库里，parse 不会失败。
+                            Some(entry_ref) => MusicId::parse(&entry_ref).ok(),
+                            None => None,
+                        }
+                    }
+                    (_, Some(c), None) => cx.id(F, &format!("{at}.cue"), MusicId::parse(c)),
+                    (_, Some(_), Some(_)) => {
+                        cx.err(
+                            F,
+                            &at,
+                            "music 槽位同时写了 cue: 与 gen:，只能写一个",
+                            Some("只留一个，另一个删掉"),
+                        );
+                        None
+                    }
+                    (_, None, None) => {
+                        cx.err(
+                            F,
+                            &at,
+                            "music 槽位须写 cue: 或 gen: 之一",
+                            Some("直接写 cue:，或写 {gen:} 引用已锁定的生成配乐"),
+                        );
+                        None
+                    }
+                    (GenMode::Direct, None, Some(g)) => {
+                        // 预扫保证到不了这里；真到了就是内部错误，报错不静默。
+                        cx.err(
+                            F,
+                            &at,
+                            format!("gen 引用 {g} 没有对应的解析表（内部错误）"),
+                            None,
+                        );
+                        None
+                    }
+                    (GenMode::TablesFailed, None, Some(_)) => None,
+                };
                 let fit = parse_fit(cx, F, &format!("{at}.fit"), &m.fit);
                 if let Some(c) = &cue {
                     if !media.music.contains_key(c) {
@@ -2025,5 +2557,456 @@ mod tests {
         assert!(shot.words.is_empty());
         assert!(p.media.analysis.is_empty());
         assert!(p.media.sources.is_empty());
+    }
+
+    // ---- U4：`{gen:}` 引用解析 ----
+
+    /// 带 `{gen:}` 引用的最小工程：S1.b1 一个 visual + 一个 music。
+    const GEN_INDEX: &str = "shots:\n  \"shot:A.1\": {src: media/a.mp4, in: 0s, out: 20s, desc: {景别: 中, 主体: 主持人, 动作: 讲述, 环境: 演播室}}\n  \"shot:B.2\": {src: media/b.mp4, in: 3s, out: 5.5s, desc: {景别: 远, 主体: 工厂, 动作: 静止, 环境: 黄昏}}\nevents: {}\nmusic:\n  M1: {src: media/m1.wav, bpm: 120, meter: 4, first_bar: 0s, bars: 16}\n  M2: {src: media/m2.wav, bpm: 100, meter: 4, first_bar: 0s, bars: 24}\nmarks: {}\nsources: {media/a.mp4: aaaa000000000000, media/b.mp4: bbbb111111111111, media/m1.wav: cccc222222222222, media/m2.wav: dddd333333333333}\n";
+
+    const GEN_CONTENT_BOTH: &str = "beats:\n  S1.b1:\n    visual:\n      - {gen: \"gen:vid.S1.1\", role: a-roll}\n    music: {gen: \"gen:mus.S1\", fit: bars}\n    pause: {after: 1s, flex: 0.5s..2s}\n";
+
+    const GEN_CONTENT_DIRECT: &str = "beats:\n  S1.b1:\n    visual:\n      - {shot: \"shot:B.2\", role: a-roll}\n    music: {cue: M1, fit: bars}\n    pause: {after: 1s, flex: 0.5s..2s}\n";
+
+    fn gen_src(
+        content: &str,
+        gens: Option<&str>,
+        lock: Option<&str>,
+        images: Option<&str>,
+    ) -> SourceSet {
+        let mut src = SourceSet::default();
+        src.insert(
+            "project.yaml",
+            "format: 1\nfps: 25\nsample_rate: 48000\nsolver: \"0.0.1\"\n".to_string(),
+        );
+        src.insert(
+            "intent.yaml",
+            "goal: 测试\nduration: {target: 10s, tol: 10%}\nmust: []\nforbid: []\n".to_string(),
+        );
+        src.insert(
+            "structure.yaml",
+            "sequence: [S1]\nsections:\n  S1:\n    role: opening\n    beats: [S1.b1]\n".to_string(),
+        );
+        src.insert("content.yaml", content.to_string());
+        src.insert("narration.yaml", "{}\n".to_string());
+        src.insert("media/index.yaml", GEN_INDEX.to_string());
+        src.insert(
+            "locks/tts.lock.json",
+            "{\n  \"entries\": {},\n  \"format\": 1\n}\n".to_string(),
+        );
+        if let Some(g) = gens {
+            src.insert("generators.yaml", g.to_string());
+        }
+        if let Some(l) = lock {
+            src.insert("locks/generate.lock.json", l.to_string());
+        }
+        if let Some(i) = images {
+            src.insert("media/images.yaml", i.to_string());
+        }
+        src
+    }
+
+    /// 与 `GEN_INDEX` 同值的 `Media`，供 `entry_hash` 用（算锁记录里正确的快照）。
+    fn media_for_gen_hash() -> Media {
+        let fps = Fps::parse("25").unwrap();
+        let mut media = Media::default();
+        media.shots.insert(
+            ShotId::parse("shot:B.2").unwrap(),
+            Shot {
+                src: "media/b.mp4".to_string(),
+                src_in: parse_duration("3s", Some(&fps)).unwrap(),
+                src_out: parse_duration("5.5s", Some(&fps)).unwrap(),
+                cut_points: vec![],
+                focus: None,
+                authorized: None,
+                desc: [
+                    ("景别".to_string(), "远".to_string()),
+                    ("主体".to_string(), "工厂".to_string()),
+                    ("动作".to_string(), "静止".to_string()),
+                    ("环境".to_string(), "黄昏".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                quality: None,
+                words: vec![],
+            },
+        );
+        media.music.insert(
+            MusicId::parse("M1").unwrap(),
+            Music {
+                src: "media/m1.wav".to_string(),
+                bpm: 120,
+                meter: 4,
+                first_bar: Tick::ZERO,
+                bars: 16,
+                beat: Tick(60 * FLICKS_PER_SECOND / 120),
+            },
+        );
+        media
+            .sources
+            .insert("media/b.mp4".to_string(), "bbbb111111111111".to_string());
+        media
+            .sources
+            .insert("media/m1.wav".to_string(), "cccc222222222222".to_string());
+        media
+    }
+
+    fn gen_tables_yaml(lock_ref_vid: &str, lock_ref_mus: &str) -> String {
+        format!(
+            "format: 1\ngenerators:\n  - id: gen:vid.S1.1\n    kind: video\n    status: library_hit\n    candidate: shot:B.2\n    lock_ref: {lock_ref_vid}\n  - id: gen:mus.S1\n    kind: music\n    status: library_hit\n    candidate: M1\n    lock_ref: {lock_ref_mus}\nplaceholders: []\n"
+        )
+    }
+
+    fn gen_lock_json(vid_hash: &str, mus_hash: &str) -> String {
+        serde_json::json!({
+            "entries": {
+                "gen:vid.S1.1": {"provider": "lib-video", "model": "lib-video", "fingerprint": "lib-video:0000000000000000", "kind": "video", "slot": "S1.b1.visual[0]", "entry_ref": "shot:B.2", "created_by": "human", "entry_hash": vid_hash, "library_version": "0000000000000000", "pick": 1},
+                "gen:mus.S1": {"provider": "lib-music", "model": "lib-music", "fingerprint": "lib-music:0000000000000000", "kind": "music", "slot": "S1.b1.music", "entry_ref": "M1", "created_by": "human", "entry_hash": mus_hash, "library_version": "0000000000000000", "pick": 1}
+            },
+            "format": 1
+        })
+        .to_string()
+    }
+
+    /// 两条都锁定的标准夹具（哈希正确，无漂移警告）。
+    fn gen_locked_src(content: &str) -> SourceSet {
+        let media = media_for_gen_hash();
+        let vid = crate::entry_hash::entry_hash(
+            &LibraryEntry::Video(&media.shots[&ShotId::parse("shot:B.2").unwrap()]),
+            "shot:B.2",
+            &media,
+        );
+        let mus = crate::entry_hash::entry_hash(
+            &LibraryEntry::Music(&media.music[&MusicId::parse("M1").unwrap()]),
+            "M1",
+            &media,
+        );
+        let gens = gen_tables_yaml(
+            "locks/generate.lock.json#gen:vid.S1.1",
+            "locks/generate.lock.json#gen:mus.S1",
+        );
+        gen_src(content, Some(&gens), Some(&gen_lock_json(&vid, &mus)), None)
+    }
+
+    fn beat_id() -> BeatId {
+        BeatId::parse("S1.b1").unwrap()
+    }
+
+    #[test]
+    fn gen_visual_and_music_resolve_to_locked_entries() {
+        let p = load(&gen_locked_src(GEN_CONTENT_BOTH)).unwrap();
+        assert!(
+            p.warnings.is_empty(),
+            "哈希正确时不应有警告：{:?}",
+            p.warnings
+        );
+        let b = &p.beats[&beat_id()];
+        assert_eq!(b.visual.len(), 1);
+        assert_eq!(
+            b.visual[0].shot,
+            ShotId::parse("shot:B.2").unwrap(),
+            "visual {{gen:}} 应解析成锁定的 shot"
+        );
+        assert_eq!(b.visual[0].role, Role::ARoll);
+        assert_eq!(
+            b.music.as_ref().unwrap().cue,
+            MusicId::parse("M1").unwrap(),
+            "music {{gen:}} 应解析成锁定的 cue"
+        );
+    }
+
+    #[test]
+    fn gen_resolved_beat_matches_direct_shot_and_cue() {
+        // 同一下游路径：`{gen:}` 解析出的节拍与直接写 shot/cue 的节拍一致。
+        let via_gen = load(&gen_locked_src(GEN_CONTENT_BOTH)).unwrap();
+        let direct = load(&gen_src(GEN_CONTENT_DIRECT, None, None, None)).unwrap();
+        let g = &via_gen.beats[&beat_id()];
+        let d = &direct.beats[&beat_id()];
+        assert_eq!(g.visual[0].shot, d.visual[0].shot);
+        assert_eq!(g.visual[0].role, d.visual[0].role);
+        assert_eq!(g.visual[0].fit, d.visual[0].fit);
+        assert_eq!(g.music.as_ref().unwrap().cue, d.music.as_ref().unwrap().cue);
+        assert_eq!(g.music.as_ref().unwrap().fit, d.music.as_ref().unwrap().fit);
+    }
+
+    #[test]
+    fn gen_unlocked_is_rejected_with_execute_hint() {
+        let gens = gen_tables_yaml("null", "locks/generate.lock.json#gen:mus.S1");
+        let media = media_for_gen_hash();
+        let mus = crate::entry_hash::entry_hash(
+            &LibraryEntry::Music(&media.music[&MusicId::parse("M1").unwrap()]),
+            "M1",
+            &media,
+        );
+        let src = gen_src(
+            GEN_CONTENT_BOTH,
+            Some(&gens),
+            Some(&gen_lock_json("0000000000000000", &mus)),
+            None,
+        );
+        let err = load(&src).unwrap_err();
+        assert!(
+            err.0.iter().any(|e| e.message.contains("gen:vid.S1.1")
+                && e.message.contains("还没锁定")
+                && e.fix.as_deref().unwrap_or("").contains("clip execute")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn gen_missing_lock_file_is_rejected() {
+        // lock_ref 已指向锁文件，但 SourceSet 里没有锁文件。
+        let gens = gen_tables_yaml(
+            "locks/generate.lock.json#gen:vid.S1.1",
+            "locks/generate.lock.json#gen:mus.S1",
+        );
+        let src = gen_src(GEN_CONTENT_BOTH, Some(&gens), None, None);
+        let err = load(&src).unwrap_err();
+        assert!(
+            err.0
+                .iter()
+                .any(|e| e.file == "locks/generate.lock.json" && e.message.contains("不存在")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn gen_missing_lock_record_is_rejected() {
+        let gens = gen_tables_yaml(
+            "locks/generate.lock.json#gen:vid.S1.1",
+            "locks/generate.lock.json#gen:mus.S1",
+        );
+        // 锁文件在，但 entries 是空表。
+        let src = gen_src(
+            GEN_CONTENT_BOTH,
+            Some(&gens),
+            Some("{\"entries\": {}, \"format\": 1}"),
+            None,
+        );
+        let err = load(&src).unwrap_err();
+        assert!(
+            err.0
+                .iter()
+                .any(|e| e.message.contains("锁文件里没有 gen:vid.S1.1 的记录")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn gen_deleted_entry_is_rejected() {
+        let gens = gen_tables_yaml(
+            "locks/generate.lock.json#gen:vid.S1.1",
+            "locks/generate.lock.json#gen:mus.S1",
+        );
+        let media = media_for_gen_hash();
+        let mus = crate::entry_hash::entry_hash(
+            &LibraryEntry::Music(&media.music[&MusicId::parse("M1").unwrap()]),
+            "M1",
+            &media,
+        );
+        // 锁记录的 entry_ref 指向库里没有的镜头。
+        let lock = serde_json::json!({
+            "entries": {
+                "gen:vid.S1.1": {"entry_ref": "shot:Z.9", "entry_hash": "aaaaaaaaaaaaaaaa"},
+                "gen:mus.S1": {"entry_ref": "M1", "entry_hash": mus}
+            },
+            "format": 1
+        })
+        .to_string();
+        let src = gen_src(GEN_CONTENT_BOTH, Some(&gens), Some(&lock), None);
+        let err = load(&src).unwrap_err();
+        assert!(
+            err.0
+                .iter()
+                .any(|e| e.message.contains("shot:Z.9") && e.message.contains("已不在库里")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn gen_unknown_id_is_rejected() {
+        let content = "beats:\n  S1.b1:\n    visual:\n      - {gen: \"gen:vid.S9.9\", role: a-roll}\n    pause: {after: 1s, flex: 0.5s..2s}\n";
+        let gens = gen_tables_yaml(
+            "locks/generate.lock.json#gen:vid.S1.1",
+            "locks/generate.lock.json#gen:mus.S1",
+        );
+        let src = gen_src(content, Some(&gens), Some(&gen_lock_json("a", "b")), None);
+        let err = load(&src).unwrap_err();
+        assert!(
+            err.0
+                .iter()
+                .any(|e| e.message.contains("gen:vid.S9.9") && e.message.contains("没有对应条目")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn gen_mixed_with_shot_or_cue_is_rejected() {
+        let content = "beats:\n  S1.b1:\n    visual:\n      - {shot: \"shot:B.2\", gen: \"gen:vid.S1.1\", role: a-roll}\n    music: {cue: M1, gen: \"gen:mus.S1\", fit: bars}\n    pause: {after: 1s, flex: 0.5s..2s}\n";
+        let src = gen_locked_src(content);
+        let err = load(&src).unwrap_err();
+        assert!(
+            err.0
+                .iter()
+                .any(|e| e.message.contains("同时写了 shot: 与 gen:")),
+            "{err}"
+        );
+        assert!(
+            err.0
+                .iter()
+                .any(|e| e.message.contains("同时写了 cue: 与 gen:")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn gen_image_entry_in_visual_is_rejected() {
+        let content = "beats:\n  S1.b1:\n    visual:\n      - {gen: \"gen:img.S1.1\", role: a-roll}\n    pause: {after: 1s, flex: 0.5s..2s}\n";
+        let gens = "format: 1\ngenerators:\n  - id: gen:img.S1.1\n    kind: image\n    status: library_hit\n    candidate: img:factory\n    lock_ref: locks/generate.lock.json#gen:img.S1.1\nplaceholders: []\n";
+        let lock = serde_json::json!({
+            "entries": {"gen:img.S1.1": {"entry_ref": "img:factory", "entry_hash": "aaaaaaaaaaaaaaaa"}},
+            "format": 1
+        })
+        .to_string();
+        let images = "images:\n  \"img:factory\":\n    src: media/pixabay/factory.jpg\n    desc: {景别: 远, 主体: 工厂, 动作: 静止, 环境: 黄昏}\n    authorized: true\n";
+        let src = gen_src(content, Some(gens), Some(&lock), Some(images));
+        let err = load(&src).unwrap_err();
+        assert!(
+            err.0.iter().any(|e| e.message.contains("img:factory")
+                && e.message.contains("visual 槽位只接受镜头")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn gen_drift_warns_but_compiles_with_locked_entry() {
+        let media = media_for_gen_hash();
+        let mus = crate::entry_hash::entry_hash(
+            &LibraryEntry::Music(&media.music[&MusicId::parse("M1").unwrap()]),
+            "M1",
+            &media,
+        );
+        let gens = gen_tables_yaml(
+            "locks/generate.lock.json#gen:vid.S1.1",
+            "locks/generate.lock.json#gen:mus.S1",
+        );
+        // video 的哈希故意写错（库条目已变），music 的写对。
+        let src = gen_src(
+            GEN_CONTENT_BOTH,
+            Some(&gens),
+            Some(&gen_lock_json("0000000000000000", &mus)),
+            None,
+        );
+        let p = load(&src).unwrap();
+        assert_eq!(
+            p.beats[&beat_id()].visual[0].shot,
+            ShotId::parse("shot:B.2").unwrap(),
+            "漂移不阻塞：仍用锁定的旧版引用"
+        );
+        assert!(
+            p.warnings.iter().any(|w| w.code == "gen_entry_drifted"
+                && w.message.contains("gen:vid.S1.1")
+                && w.message.contains("shot:B.2")),
+            "漂移须记一条 warning：{:?}",
+            p.warnings
+        );
+        assert!(
+            p.warnings
+                .iter()
+                .all(|w| w.code != "gen_entry_drifted" || !w.message.contains("gen:mus.S1")),
+            "没漂移的 music 不应有漂移警告：{:?}",
+            p.warnings
+        );
+    }
+
+    #[test]
+    fn gen_missing_entry_hash_warns_but_compiles() {
+        let media = media_for_gen_hash();
+        let vid = crate::entry_hash::entry_hash(
+            &LibraryEntry::Video(&media.shots[&ShotId::parse("shot:B.2").unwrap()]),
+            "shot:B.2",
+            &media,
+        );
+        let gens = gen_tables_yaml(
+            "locks/generate.lock.json#gen:vid.S1.1",
+            "locks/generate.lock.json#gen:mus.S1",
+        );
+        // music 的锁记录没有 entry_hash：无法判定漂移，警告后继续。
+        let lock = serde_json::json!({
+            "entries": {
+                "gen:vid.S1.1": {"entry_ref": "shot:B.2", "entry_hash": vid},
+                "gen:mus.S1": {"entry_ref": "M1"}
+            },
+            "format": 1
+        })
+        .to_string();
+        let src = gen_src(GEN_CONTENT_BOTH, Some(&gens), Some(&lock), None);
+        let p = load(&src).unwrap();
+        assert!(
+            p.warnings
+                .iter()
+                .any(|w| w.code == "gen_entry_hash_missing" && w.message.contains("gen:mus.S1")),
+            "{:?}",
+            p.warnings
+        );
+    }
+
+    #[test]
+    fn load_for_execute_ignores_unresolved_gen() {
+        // 未锁定的 gen 引用：严格 load 拒绝，execute 专用入口放行（它只读库）。
+        // 槽位保留（补丁按槽位寻址），shot/cue 填结构占位：候选条目就是将要
+        // 锁定的那条（gen_tables_yaml 里 candidate 写了 shot:B.2 / M1）。
+        let gens = gen_tables_yaml("null", "null");
+        let src = gen_src(GEN_CONTENT_BOTH, Some(&gens), None, None);
+        let err = load(&src).unwrap_err();
+        assert!(
+            err.0.iter().any(|e| e.message.contains("还没锁定")),
+            "{err}"
+        );
+        let p = load_for_execute(&src).unwrap();
+        assert_eq!(
+            p.beats[&beat_id()].visual[0].shot,
+            ShotId::parse("shot:B.2").unwrap(),
+            "占位 id 取候选条目"
+        );
+        assert_eq!(
+            p.beats[&beat_id()].music.as_ref().unwrap().cue,
+            MusicId::parse("M1").unwrap(),
+            "占位 id 取候选条目"
+        );
+        assert_eq!(p.media.shots.len(), 2, "库照常读到");
+        assert_eq!(p.media.music.len(), 2);
+    }
+
+    #[test]
+    fn generators_yaml_ignored_without_gen_refs() {
+        // 没有 `{gen:}` 引用的工程：generators.yaml 即使损坏也不影响加载（懒读）。
+        let mut src = gen_src(GEN_CONTENT_DIRECT, None, None, None);
+        src.insert("generators.yaml", "这不是合法的 YAML：[[[".to_string());
+        src.insert("locks/generate.lock.json", "这不是合法的 JSON".to_string());
+        let p = load(&src).unwrap();
+        assert_eq!(
+            p.beats[&beat_id()].visual[0].shot,
+            ShotId::parse("shot:B.2").unwrap()
+        );
+        assert!(p.warnings.is_empty());
+    }
+
+    #[test]
+    fn gen_malformed_generators_yaml_is_rejected() {
+        // Tab 缩进是非法的 YAML，解析必须失败（不是“缺 generators 序列”）。
+        let src = gen_src(
+            GEN_CONTENT_BOTH,
+            Some("format: 1\ngenerators:\n\t- id: gen:vid.S1.1\n"),
+            None,
+            None,
+        );
+        let err = load(&src).unwrap_err();
+        assert!(
+            err.0
+                .iter()
+                .any(|e| e.file == "generators.yaml" && e.message.contains("解析失败")),
+            "{err}"
+        );
     }
 }

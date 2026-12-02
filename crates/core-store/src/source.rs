@@ -21,6 +21,11 @@ pub const SOURCE_FILES: &[&str] = &[
     "media/images.yaml",
     "locks/tts.lock.json",
     "locks/solver.lock.json",
+    // C-M3 U4：`{gen:}` 引用的锁文件（`locks/generate.lock.json`，设计 §5.2、U22）。
+    // 编译器只读它（`load` 解析 `{gen:}` 时按 `lock_ref` 指针找锁记录），
+    // 从不写它——写锁文件是 `clip execute` 的事（见 `write_generate_lock` 的守卫）。
+    // 无此文件的工程照常加载（只有 content.yaml 里真有 `{gen:}` 引用时才读它）。
+    "locks/generate.lock.json",
     // C-M3：Generate 的意图记录（`generators.yaml`，设计 §4.4、D22）。
     // 编译器不读它（`load` 只解析已知文件），但 propose/commit 必须能
     // 读回它——否则同一工程第二次 Generate 认不出已有条目、占位卡也查不到。

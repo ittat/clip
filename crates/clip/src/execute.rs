@@ -22,8 +22,10 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use core_collab::generate::{self, LockCheck, LockRecord, ProvenanceSnapshot};
-use core_model::{Image, ImageId, Music, MusicId, Project, Shot, ShotId};
-use core_store::{load, write_edited, write_generate_lock, SourceSet};
+use core_model::{ImageId, Music, MusicId, Project, ShotId};
+use core_store::{
+    entry_hash, load_for_execute, write_edited, write_generate_lock, LibraryEntry, SourceSet,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -77,20 +79,6 @@ fn get_mapping<'a>(m: &'a YamlMapping, key: &str) -> Option<&'a YamlMapping> {
     m.get(yaml_key(key)).and_then(|v| v.as_mapping())
 }
 
-fn opt_bool_str(v: Option<bool>) -> &'static str {
-    match v {
-        None => "none",
-        Some(true) => "true",
-        Some(false) => "false",
-    }
-}
-
-/// FNV-1a 64 hex（复用 `generate::fnv_mix`，与指纹同款确定性哈希，不依赖 Rust 版本）。
-fn fnv_hex(bytes: &[u8]) -> String {
-    let h = generate::fnv_mix(0xcbf2_9ce4_8422_2325, bytes);
-    format!("{h:016x}")
-}
-
 /// 库版本（U22）：FNV-1a hex，对 `media/index.yaml` 字节 + 有
 /// `media/images.yaml` 时其字节做哈希；只作审计，不做漂移判定（漂移只看 entry_hash）。
 fn library_version(index_bytes: &[u8], images_bytes: Option<&[u8]>) -> String {
@@ -100,124 +88,6 @@ fn library_version(index_bytes: &[u8], images_bytes: Option<&[u8]>) -> String {
         h = generate::fnv_mix(h, b);
     }
     format!("{h:016x}")
-}
-
-/// 条目索引记录的规范化文本（video）：字段按固定顺序、desc 按键排序
-/// （BTreeMap 已排序），末尾附 `media.sources` 表里的 src 内容哈希。
-/// 同一条目同一文本 → 同一哈希（原则⑦）；任一字段变 → 文本变 → 哈希变。
-fn canonical_shot(id: &str, shot: &Shot, src_hash: &str) -> String {
-    let mut s = String::from("kind=video\n");
-    s.push_str(&format!("id={id}\n"));
-    s.push_str(&format!("src={}\n", shot.src));
-    s.push_str(&format!("src_in={}\n", shot.src_in.0));
-    s.push_str(&format!("src_out={}\n", shot.src_out.0));
-    s.push_str("cut_points=");
-    for (i, cp) in shot.cut_points.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        s.push_str(&cp.0.to_string());
-    }
-    s.push('\n');
-    s.push_str(&format!("authorized={}\n", opt_bool_str(shot.authorized)));
-    for (k, v) in &shot.desc {
-        s.push_str(&format!("desc.{k}={v}\n"));
-    }
-    if let Some(f) = shot.focus {
-        s.push_str(&format!("focus={f}\n"));
-    }
-    if let Some(q) = &shot.quality {
-        s.push_str(&format!(
-            "quality.blur={}\nquality.shake={}\nquality.luma={}\nquality.clipped={}\n",
-            q.blur, q.shake, q.luma, q.clipped
-        ));
-    }
-    s.push_str(&format!("src_hash={src_hash}\n"));
-    s
-}
-
-/// 条目索引记录的规范化文本（image）：同 `canonical_shot` 的口径。
-fn canonical_image(id: &str, img: &Image, src_hash: &str) -> String {
-    let mut s = String::from("kind=image\n");
-    s.push_str(&format!("id={id}\n"));
-    s.push_str(&format!("src={}\n", img.src));
-    for (k, v) in &img.desc {
-        s.push_str(&format!("desc.{k}={v}\n"));
-    }
-    if let Some(w) = img.w {
-        s.push_str(&format!("w={w}\n"));
-    }
-    if let Some(h) = img.h {
-        s.push_str(&format!("h={h}\n"));
-    }
-    s.push_str(&format!("authorized={}\n", opt_bool_str(img.authorized)));
-    s.push_str(&format!("src_hash={src_hash}\n"));
-    s
-}
-
-/// 条目索引记录的规范化文本（music）：同 `canonical_shot` 的口径。
-fn canonical_music(id: &str, m: &Music, src_hash: &str) -> String {
-    let mut s = String::from("kind=music\n");
-    s.push_str(&format!("id={id}\n"));
-    s.push_str(&format!("src={}\n", m.src));
-    s.push_str(&format!("bpm={}\n", m.bpm));
-    s.push_str(&format!("meter={}\n", m.meter));
-    s.push_str(&format!("first_bar={}\n", m.first_bar.0));
-    s.push_str(&format!("bars={}\n", m.bars));
-    s.push_str(&format!("beat={}\n", m.beat.0));
-    s.push_str(&format!("src_hash={src_hash}\n"));
-    s
-}
-
-/// 库里解出的条目（candidate 已按 kind 解析成对应 ID 并查到表里）。
-enum Resolved<'a> {
-    Image(&'a Image),
-    Video(&'a Shot),
-    Music(&'a Music),
-}
-
-impl<'a> Resolved<'a> {
-    fn src(&self) -> &'a str {
-        match self {
-            Resolved::Image(img) => &img.src,
-            Resolved::Video(shot) => &shot.src,
-            Resolved::Music(m) => &m.src,
-        }
-    }
-}
-
-/// 条目内容哈希（U22）：FNV-1a hex，对条目索引记录的规范化文本做哈希。
-fn entry_hash(resolved: &Resolved<'_>, candidate: &str, p: &Project) -> String {
-    let text = match resolved {
-        Resolved::Image(img) => {
-            let src_hash = p
-                .media
-                .sources
-                .get(&img.src)
-                .map(String::as_str)
-                .unwrap_or("");
-            canonical_image(candidate, img, src_hash)
-        }
-        Resolved::Video(shot) => {
-            let src_hash = p
-                .media
-                .sources
-                .get(&shot.src)
-                .map(String::as_str)
-                .unwrap_or("");
-            canonical_shot(candidate, shot, src_hash)
-        }
-        Resolved::Music(m) => {
-            let src_hash = p
-                .media
-                .sources
-                .get(&m.src)
-                .map(String::as_str)
-                .unwrap_or("");
-            canonical_music(candidate, m, src_hash)
-        }
-    };
-    fnv_hex(text.as_bytes())
 }
 
 /// spec duration 的下限秒数：`60` → 60，`30-120` → 30（与 core-collab 的
@@ -451,7 +321,7 @@ fn decide(
                 return stale(&format!("候选 id `{candidate}` 不是合法的图片 id"));
             };
             match p.media.images.get(&id) {
-                Some(img) => Resolved::Image(img),
+                Some(img) => LibraryEntry::Image(img),
                 None => return stale("库条目已删"),
             }
         }
@@ -460,7 +330,7 @@ fn decide(
                 return stale(&format!("候选 id `{candidate}` 不是合法的镜头 id"));
             };
             match p.media.shots.get(&id) {
-                Some(shot) => Resolved::Video(shot),
+                Some(shot) => LibraryEntry::Video(shot),
                 None => return stale("库条目已删"),
             }
         }
@@ -469,7 +339,7 @@ fn decide(
                 return stale(&format!("候选 id `{candidate}` 不是合法的配乐 id"));
             };
             match p.media.music.get(&id) {
-                Some(m) => Resolved::Music(m),
+                Some(m) => LibraryEntry::Music(m),
                 None => return stale("库条目已删"),
             }
         }
@@ -483,7 +353,7 @@ fn decide(
 
     // 反向检查（用 `generate_check.rs` 的纯函数；检查结果写进锁记录或条目 check）。
     let check = match resolved {
-        Resolved::Image(img) => {
+        LibraryEntry::Image(img) => {
             let brief = ImageBrief {
                 subject: get_str(spec, "subject").unwrap_or("").to_string(),
                 action: get_str(spec, "action").unwrap_or("").to_string(),
@@ -551,7 +421,7 @@ fn decide(
                 },
             }
         }
-        Resolved::Video(_) => {
+        LibraryEntry::Video(_) => {
             // D70：视频不新增检查；只验条目仍在库里即可锁，入库结果即检查结果。
             LockCheck {
                 kind: kind.to_string(),
@@ -560,7 +430,7 @@ fn decide(
                 ..LockCheck::default()
             }
         }
-        Resolved::Music(m) => {
+        LibraryEntry::Music(m) => {
             let required_bars = match get_str(spec, "duration") {
                 None => 1,
                 Some(d) => match parse_min_duration_secs(d) {
@@ -635,7 +505,7 @@ fn decide(
             slot,
             entry_ref: Some(candidate.clone()),
             created_by,
-            entry_hash: entry_hash(&resolved, &candidate, p),
+            entry_hash: entry_hash(&resolved, &candidate, &p.media),
             library_version: library_version.to_string(),
             pick,
             provenance: snapshot,
@@ -789,7 +659,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
             return ExitCode::from(EXIT_INTERNAL);
         }
     };
-    let p = match load(&src) {
+    let p = match load_for_execute(&src) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("工程无效：{e}");
@@ -974,58 +844,6 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_model::tick::Tick;
-    use core_model::{Quality, ShotWord};
-
-    fn shot_fixture() -> Shot {
-        Shot {
-            src: "media/b.mp4".to_string(),
-            src_in: Tick(0),
-            src_out: Tick(20 * 705_600_000),
-            cut_points: vec![Tick(5 * 705_600_000)],
-            focus: Some(0.8),
-            authorized: Some(true),
-            desc: [
-                ("景别".to_string(), "远".to_string()),
-                ("主体".to_string(), "工厂".to_string()),
-                ("动作".to_string(), "静止".to_string()),
-                ("环境".to_string(), "黄昏".to_string()),
-            ]
-            .into_iter()
-            .collect(),
-            quality: Some(Quality {
-                blur: 12.5,
-                shake: 0.3,
-                luma: 120.0,
-                clipped: 0.01,
-            }),
-            words: vec![ShotWord {
-                at: Tick(0),
-                text: "工厂".to_string(),
-            }],
-        }
-    }
-
-    #[test]
-    fn entry_hash_is_deterministic_and_sensitive() {
-        let shot = shot_fixture();
-        let a = fnv_hex(canonical_shot("shot:B.2", &shot, "aaaa0000").as_bytes());
-        let b = fnv_hex(canonical_shot("shot:B.2", &shot, "aaaa0000").as_bytes());
-        assert_eq!(a, b, "同一输入两次 entry_hash 相同");
-        assert_eq!(a.len(), 16);
-        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
-        // 换一个条目描述则 entry_hash 变。
-        let mut shot2 = shot.clone();
-        shot2.desc.insert("主体".to_string(), "夜市".to_string());
-        let c = fnv_hex(canonical_shot("shot:B.2", &shot2, "aaaa0000").as_bytes());
-        assert_ne!(a, c, "描述变了 entry_hash 必须变");
-        // src 内容哈希变了也变（sources 表是哈希输入的一部分）。
-        let d = fnv_hex(canonical_shot("shot:B.2", &shot, "bbbb1111").as_bytes());
-        assert_ne!(a, d, "src 内容哈希变了 entry_hash 必须变");
-        // 换一个条目 id 也变（id 是规范化文本的一部分）。
-        let e = fnv_hex(canonical_shot("shot:B.3", &shot, "aaaa0000").as_bytes());
-        assert_ne!(a, e, "条目 id 变了 entry_hash 必须变");
-    }
 
     #[test]
     fn library_version_is_deterministic_and_sensitive() {

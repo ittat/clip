@@ -21,6 +21,21 @@ pub struct Project {
     /// 冻结的段落：所有权归 L1，编译时当作硬盒子原样输出
     pub frozen: BTreeMap<SectionId, Frozen>,
     pub solver_lock: Option<SolverLock>,
+    /// 加载时记下的非阻塞警告（U4：`{gen:}` 引用漂移等）。编译时由
+    /// `core-compile` 并进求解报告的 `warnings`（复用既有通道，不另造输出面）；
+    /// 不进 `LoadErrors`——警告不是错误，加载成功时也要能带出来。
+    pub warnings: Vec<LoadWarning>,
+}
+
+/// 加载时的非阻塞警告（与 [`LoadError`] 同形，但不阻塞加载）。
+/// `code` 是稳定码（报告文本只打印它，见 `core-compile` 的报告渲染）；
+/// `message` 写给人看，含 gen id、怎么回事、默认怎么处理。
+#[derive(Clone, Debug)]
+pub struct LoadWarning {
+    pub code: String,
+    pub file: String,
+    pub at: String,
+    pub message: String,
 }
 
 impl Project {
