@@ -694,10 +694,10 @@ fn to_cs(flicks: i64) -> i64 {
 ///（分支 B：geo-base 插件未接入）与未知 kind（列出已接通的 kind）。
 fn generate_missing(kind: &str) -> String {
     match canonical_kind(kind) {
-        Some("chart") => "生成图表：geo-base 确定型生成插件未接入（待用户确认）。图表/地图暂不支持生成；可先用图片库查找找一张现成的图，或等插件接入后再生成。"
+        Some("chart") => "生成图表：geo-base 确定型生成插件未接入。图表/地图暂不支持生成；可先用图片库查找找一张现成的图。"
             .to_string(),
         _ => format!(
-            "生成 {kind}：没有对应的包；目前已接通 tts（改声音）、image / video / music（库查找），chart 待用户确认 geo-base 接入。"
+            "生成 {kind}：没有对应的包；目前已接通 tts（改声音）、image / video / music（库查找），chart 未接入。"
         ),
     }
 }
@@ -1523,7 +1523,7 @@ fn apply_generate(
                 k,
                 "unsupported",
                 generate_missing(kind),
-                Some("Generate 目前接通的 kind：tts、image、video、music；chart 待用户确认 geo-base 接入"),
+                Some("Generate 目前接通的 kind：tts、image、video、music；chart 未接入"),
             ));
         }
         Some("chart") => {
@@ -4218,8 +4218,7 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.code, "unsupported", "{kind}");
             assert!(
-                err.message
-                    .contains("geo-base 确定型生成插件未接入（待用户确认）"),
+                err.message.contains("geo-base 确定型生成插件未接入。"),
                 "{kind}: {}",
                 err.message
             );
