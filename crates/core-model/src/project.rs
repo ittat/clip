@@ -104,9 +104,12 @@ pub struct Voice {
     pub fit: Fit,
 }
 
+/// 画面槽位（U24，D90）：`shot` 与 `image` 恰好一个——镜头或静帧图片。
+/// `None`/`None` 与两者都有都在 load 时拒绝，不猜。
 #[derive(Clone, Debug)]
 pub struct Visual {
-    pub shot: ShotId,
+    pub shot: Option<ShotId>,
+    pub image: Option<ImageId>,
     pub role: Role,
     pub fit: Fit,
     /// 从本节拍旁白的第几个词开始

@@ -452,30 +452,76 @@ fn frozen_section_music_execute_still_writes_ref() {
 }
 
 #[test]
-fn image_execute_locks_but_writes_no_ref() {
-    let dir = fresh_dir("image-noref");
+fn image_execute_locks_and_writes_ref() {
+    let dir = fresh_dir("image-ref");
     write_test_library(&dir);
     let gen_id = generate_one(
         &dir,
-        "image-noref",
+        "image-ref",
         "image",
         serde_json::json!({"subject": "工厂"}),
         "S2.b1.visual[1]",
     );
     assert_eq!(gen_id, "gen:img.S2.1");
-    // 图片进时间线未接线（U24）：锁照常落，引用不写。
+    // U24，D95：image 锁定后引用照常写进 visual 槽位（与 video 同款行编辑）。
     let out = execute_ok(&dir, &[]);
     assert!(out.contains("gen:img.S2.1 locked"), "{out}");
-    assert!(out.contains("U24"), "{out}");
-    assert!(!content(&dir).contains("gen:img"), "{}", content(&dir));
+    assert!(out.contains("引用已写入 S2.b1.visual[1]"), "{out}");
+    let after = content(&dir);
     assert!(
-        content(&dir).contains("{shot: \"shot:A.2\", role: a-roll}"),
-        "{}",
-        content(&dir)
+        after.contains("{gen: \"gen:img.S2.1\", role: b-roll, fit: fill, from: \"n:S2.1.w5\"}"),
+        "{after}"
     );
+    assert!(!after.contains("shot:B.2"), "{after}");
+    // 旧 shot 记进条目 replaced。
+    let gens = generators(&dir);
+    assert_eq!(
+        gen_entry(&gens, "gen:img.S2.1")["replaced"]["S2.b1.visual[1]"],
+        "shot:B.2",
+        "{gens}"
+    );
+    // 锁定后 compile → export 全流程通过，OTIO 里有图片片段。
     compile_ok(&dir);
+    let out = run_clip(&["export", dir.to_str().unwrap(), "--json"]);
+    assert!(
+        out.status.success(),
+        "export 应成功：stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let otio = std::fs::read_to_string(dir.join("build/export.otio")).unwrap();
+    assert!(
+        otio.contains("media/pixabay/factory.jpg"),
+        "OTIO 里应有图片片段：{otio}"
+    );
+    let timeline = std::fs::read(dir.join("build/timeline.json")).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&timeline).contains("gen:"),
+        "时间线里不应有 gen: 引用"
+    );
+
+    // 与直接写 `{image: img:factory}` 的对照组逐字节相同（同一条下游路径）。
+    let control = fresh_dir("image-ref-control");
+    write_test_library(&control);
+    let text = std::fs::read_to_string(control.join("content.yaml")).unwrap();
+    std::fs::write(
+        control.join("content.yaml"),
+        text.replace(
+            "{shot: \"shot:B.2\", role: b-roll, fit: fill, from: \"n:S2.1.w5\"}",
+            "{image: img:factory, role: b-roll, fit: fill, from: \"n:S2.1.w5\"}",
+        ),
+    )
+    .unwrap();
+    compile_ok(&control);
+    assert_eq!(
+        std::fs::read(control.join("build/timeline.json")).unwrap(),
+        timeline,
+        "时间线须与直接写 image 的对照组逐字节相同"
+    );
     std::fs::remove_dir_all(&dir).ok();
-    std::fs::remove_dir_all(tmp_dir("image-noref")).ok();
+    std::fs::remove_dir_all(&control).ok();
+    std::fs::remove_dir_all(tmp_dir("image-ref")).ok();
+    std::fs::remove_dir_all(tmp_dir("image-ref-control")).ok();
 }
 
 #[test]

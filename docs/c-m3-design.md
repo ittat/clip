@@ -18,7 +18,7 @@
 > - **待定①**：geo-base 接不接确定型生成插件（stage6-plan.md 决策表第 7 行，建议接）。
 > - **待定②**：样片题材沿不沿用 §15 混合解说片（stage6-plan.md 决策表第 6 行，题材待定）。
 >
-> 决策编号：D1–D89（每条写清原则依据）；未决：U3–U23（U1、U2 已定，见 §12）；验收：A1–A10（见 §10）。
+> 决策编号：D1–D95（每条写清原则依据）；未决：U5–U23（U1–U4、U22、U24 已定，见 §12）；验收：A1–A10（见 §10）。
 
 ## 1. 定位与推导链：为什么是“库优先”
 
@@ -399,11 +399,9 @@ narration 式的“引用层”可改。执行后写两处：
    平行的独立键，不沿用 `{cue: …}` 形状塞 gen id——`cue` id（如 `M1`）与 gen id
    （如 `gen:mus.S2`）是两个命名空间，塞进同一个键要靠前缀猜，违反原则⑦）。
 
-   读侧边界（U4 核实后定，见 U24）：visual 槽位的 `{gen:}` 只接受锁向 video 镜头
-   （`shot:…`）的引用；锁向图片条目（`img:…`）的引用 load 时拒绝并报清——编译模型里
-   `Visual` 只认 `ShotId`，没有图片轨，把图片硬塞进镜头 id 是编造（原则⑦）。图片进时间线
-   是另一个 lane 的事，不在本 lane 另造编译路径。写引用的时机见 D88：不是 Generate 当场写，
-   而是 `clip execute` 在锁定成功时写。
+   读侧边界（U4 核实后定，U24 已接线，见 D90）：visual 槽位的 `{gen:}` 接受锁向 video 镜头
+   （`shot:…`）或图片条目（`img:…`）的引用，按锁记录 `entry_ref` 的 id 前缀分辨；模型里
+   `Visual` 的 `shot` / `image` 二选一，图片按 D91/D92 的口径进时间线。
 
 **D22——`Generate` 写 `generators.yaml`（源描述是事实）与 `content.yaml` 的引用（选择是事实），
 不直接写锁文件、不调网络、不生成字节。** 真正的生成/查找与锁定由 `clip resynth` 的通用化版本
@@ -438,7 +436,7 @@ generators.yaml 里的状态、由 execute 写，load 不写占位；`{gen:}` �
 - 形状：visual 槽位（`S2.b1.visual[0]`）把行内映射里的 `shot:` 原位换成 `gen:`，role/fit/from/len/brief 不动；music 槽位（段落 id，如 `S2`）写进该段落全部带 music 的节拍（gen_ref_cli 的口径：`gen:mus.S2 → M1（两处 music）`），各自 `cue:` 原位换成 `gen:`，fit/start/level 不动。`shot:`/`cue:` 与 `gen:` 二选一（U4 读侧混写拒绝），旧值不留槽位里，记进条目 `replaced`（见下）。非行内写法的槽位不猜，报错请人手动改（与 `edit_field` 的既有口径一致）。
 - 旧值留档：execute 写引用时，把被换掉的旧 id 记进 generators.yaml 条目的 `replaced` 字段（地址 → 旧 id：visual 如 `{"S2.b1.visual[0]": "shot:B.3"}`；music 按节拍记，如 `{"S2.b1": "M1", "S2.b2": "M1"}`；槽位上原来就是 `{gen:}` 时记旧 gen id）。原则⑨：记忆存在工程里，换掉的东西可回溯、可改回。
 - 冻结：visual 引用写进已冻结段落时，整条锁定跳过（不写锁、不删占位卡，reason 写明“段落已冻结，先解冻再执行”）——冻结段归 L1 所有，锁与引用是一次操作，写不进就不锁（否则锁了也落不了引用，二次 execute 又因“已锁定”跳过，引用永远落不了）；music 不冻结（D87/D-10），冻结段里的 music 引用照常写、改动即生效。
-- image 不写引用：visual 的 `{gen:}` 只接受锁向 video 镜头的引用（U24），image 条目即使锁定成功也不写引用（reason 写明“图片进时间线未接线（U24），引用暂不写入”）；锁本身照常落（资产记录有效），引用等 U24 接线后再议。
+- image 写引用：U24 已接线（D95），image 条目锁定成功后引用照常写进 visual 槽位（`write_gen_ref` 的 "image" 臂，与 "video" 同款行编辑）。
 - 槽位已不存在（Generate 之后槽位被删）：锁照常落（锁是对库条目的事实），引用跳过不写，reason 写明槽位不存在；不编造槽位。
 - 写盘：content.yaml 行编辑（core-collab 的 yedit Doc，行内注释与未改动的键原样保留；generators.yaml 是机器文件、整文件重写，两者口径不同是既有事实）；只在真写了引用时才写盘；写函数内自验——重读改后文本确认目标槽位确为该 gen id，否则报错不写盘；不重跑严格 load（工程里可能另有手写的未锁定引用，重跑会把别人的错算到本次头上）。
 - 幂等：已锁定条目再次 execute 时跳过（既有口径），不补写引用——引用被手删后需重新 Generate 或手写（残留，见 U4 残留）。
@@ -447,6 +445,32 @@ generators.yaml 里的状态、由 execute 写，load 不写占位；`{gen:}` �
 - Generate 时，同一 slot 已有未锁定（`lock_ref` 为 null）条目、且本次新条目是 library_hit：旧条目 `status` 改为 `superseded`，其占位卡从 placeholders 表删除；已锁定条目不动（它是历史，引用可能还在 content.yaml 里；执行新条目会覆盖引用，旧 gen id 记进 `replaced`）。
 - 本次新条目是 library_miss 时不取代（没挑出东西就没资格取代旧挑选；旧 hit 仍可执行）。
 - 原则⑤：一个槽位的当前意图只有一个主人；旧占位卡留着会让 D27 出口检查永远拦住“正在生成中”，而新挑选已取代了它——取代后删卡，出口检查只认当前意图。execute 对 `superseded` 条目跳过（`status` 不在 library_hit/library_miss 之列，既有口径）。
+
+**D90——图片槽位形态（U24 ①，已定 2026-12-03）：** visual 槽位仍走 `Visual`，`shot` 改为可空 + 另存 `image: Option<ImageId>`，两者恰好一个（load 时强制；混写、双空都拒绝，与 U4 的二选一口径同构，现在是三选一：`shot:` / `image:` / `{gen:}`）。直接写法也平行：槽位可直接写 `{image: img:sea}`（与 `{shot: …}` 对称）。`{gen:}` 指向图片还是视频，靠锁记录 `entry_ref` 的 id 前缀分辨（`img:` → 图片，`shot:` → 镜头；前缀是 id 命名空间本身，不是另造的标记，原则⑦不猜）。`{gen:}` 解析出的就是真实 id，走与直接写完全相同的下游路径（D85 口径不变）。原则⑤：一个槽位里 shot/image 二选一，事实只有一个主人。`load_for_execute` 的结构占位同款：图片 gen 引用占位填图片（候选图片；候选不可用时取库里第一张图；图片库与镜头库都空才删槽位）。
+
+**D91——图片时长（U24 ②，已定 2026-12-03）：** 静帧没有天然时长，时长必须有显式主人：
+- `fit: fill` / `bars`：图片是求解器的新 kind `VisualKind::Still`——对节拍自然长度贡献为 0（只贡献入画 offset），只填满节拍给出的空位（rec_len = slot，src_len = rec_len，1x 持有，永不 Short/Retime）；时长主人是节拍里的其他元素（旁白/视频镜头/固定长度），即原则⑥时间轴跟最不能伸缩的元素走。
+- `fit: fixed` + `len`：时长主人是槽位的 `len`（显式事实），求解器按 Fixed(len) 走；图片可持有任意时长，have 检查永不触发（have 记为 len 本身）。
+- `fit: rigid`：load 时拒绝并报清——rigid 的含义是“按素材原长播放”，静帧没有原长，写 rigid 是无意义的事实。
+- 兜底：一个节拍里没有旁白、没有视频镜头、没有 fixed 长度——只有 fill 图片时，时长无人定（求解器 body 会是 0，图片会被静默丢掉）→ load 时拒绝并报清“至少一个图片槽位用 fit: fixed + len 定时长，或加旁白/视频镜头”。原则⑤⑦：不让无主人的时长静默归零。
+- 授权失效的图片（`authorized == Some(false)`）在 load 时直接拒绝（与视频的编译期 `replace_needed` 不同——图片没有考试要求的冲突流程，fail fast 并报清；Generate 的 `lookup_images` 本来就硬过滤授权失效，直接写是唯一能把它带进槽位的路）。
+
+**D92——图片的编译与导出（U24 ③，已定 2026-12-03）：**
+- `VisualKind::Still`（core-solver 新增）：`locked_len` → None（不决定节拍长度）；`fill()` → rec_len = slot、src_len = slot、FillKind::Exact（1x 持有）；`elastic_max` 的 fit_all 跳过 Still（静帧不限定拉伸上限）；`elastic_natural` 里 Still 按 have=0 计（只贡献 offset）。
+- assemble：image 槽位分支——src 取图片 src，src_in = 0，src_len = rec_len；跳过可剪点吸附（无 cut_points）与 visual_shortfall（静帧永不缺）；`Clip` 补 `image: Option<ImageId>` 字段（与 `shot` 平行；timeline.json 不序列化它——`to_json` 本来就不含 shot；`shot_pos` 只按 shot 匹配，图片片段不参与事件/标记锚点解析，图片本来就没有事件/标记）。
+- OTIO：不改——导出只读 timeline.json 的通用 Clip 形状，图片片段就是一条 `src` 指向 .jpg、source_range.start=0、duration=rec_len 的 Clip.2（OTIO 读端按整段媒体理解；available_range 本来就不写）。验证：OTIO 可读回。
+- 冻结：`shot_of_clip` 旁另建 `image_of_clip`（clip id → ImageId）；冻结比对：图片片段比 `p.media.images[image].src` 与快照 src，不一致 → `frozen_visual_changed`，槽位被删 → `frozen_visual_missing`（与视频同一对警告码）；冻结快照本身不存 image id（与不存 shot id 同款）。freeze() = load + compile，同一条路径，图片片段自动进快照。
+- 补丁与规则：Trim op 拒绝图片槽位（静帧没有媒体窗口可修整；改时长用 fit: fixed + len）；CutIn/CutOut 补丁与强拍吸附的 cut_in 对图片片段按静帧语义执行（rec_in/rec_len 动，src_in 恒为 0、src_len = rec_len，窗口恒为整图）——手写 overrides 与规则仍可作用于图片片段，但不产生无意义的 src_in。
+
+**D93——图片的召回与反向检查（U24 ④，已定 2026-12-03）：** 现状已够，不补：
+- 库查找：`lookup_images`（确定性文本匹配 + 硬过滤：authorized、risk unknown、景别明确冲突、缺描述），与 `recall()` 的 ShotView 路平行但不复用（U3 定案见 D94）。
+- 反向检查：D66/D67/D68 已实现（`compare_image_desc`，interim 阈值 500‰，execute 时跑；景别冲突拒绝，其余低于阈值降级警告）。U24 不改阈值（U20 未校准，仍是 interim）。
+- `clip find`：镜头专用，不返回图片（本 lane 不改；图片查找走 Generate 的 lib-image produce；如需统一查找另开 lane）。find 默认 clean/attribution 的口径在图片路同样适用——`lookup_images` 里 risk unknown 硬过滤（D32/D36 同款）。
+- 向量：图片向量尚未进 vectors.bin（Image 文档原话“将来由 embed 扩展填”）；`lookup_images` 是纯文本匹配，U24 不接向量召回（另开 lane）。
+
+**D94——U3 定案（图片库不复用 `recall()`，已定 2026-12-03）：** 静帧不进 `media/index.yaml` 的 shots 表（不造假镜头/假向量）；独立 `media/images.yaml`（描述四字段 + 尺寸 + 授权档）+ `media/vectors.bin` sidecar（键是图片 id，将来由 embed 填）+ provenance 表管风险。查找走独立的 `lookup_images`（确定性文本匹配），不走 `recall()` 的 ShotView/向量/时间/规则四路。原则⑤：图片库与镜头库是两个事实主人，各自有自己的索引与查找；原则③：描述一次入库永久复用（`lookup_images` 读 desc，不重新描述）。U3 结掉。
+
+**D95——写侧衔接（U24 ⑤，已定 2026-12-03）：** execute 的 D88 写引用对 image 放开：`write_gen_ref` 加 "image" 臂，与 "video" 同款行编辑（旧键以槽位现有的为准：`shot:` 或 `image:` 原位换成 `gen:`，kind 只决定 gen 指向镜头还是图片）；冻结段 visual 整条跳过的口径对图片同样适用（decide() 的冻结检查本来就含 image）；`replaced` 记旧 shot id（与 video 同款）；rigid 槽位拒绝锁定（decide() 里查槽位 fit：image + rigid → Refused，理由写明“图片没有天然时长，fit: rigid 不适用，改 fit: fixed + len 或 fit: fill”——与冻结检查并列，锁定的最后一道门）。
 
 **执行命令 `clip execute`（U22 已定，2026-12-02 落地）**：上面说的“同等手动触发命令”就是它。
 
@@ -1406,7 +1430,19 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | `gen_deleted_entry_is_rejected` | U4：锁记录的 `entry_ref` 指向的库条目已不在库里，拒绝并报清（2026-12-02 U4 新增） |
 | `gen_unknown_id_is_rejected` | U4：generators.yaml 里没有该 gen id，拒绝并报清（2026-12-02 U4 新增） |
 | `gen_mixed_with_shot_or_cue_is_rejected` | U4：`{gen:}` 与 `shot:`/`cue:` 同一槽位混写，拒绝并报清，不猜（2026-12-02 U4 新增） |
-| `gen_image_entry_in_visual_is_rejected` | U4：锁向图片条目（`img:…`）的 `{gen:}` 写进 visual 槽位，拒绝并报清（图片进时间线见 U24；2026-12-02 U4 新增） |
+| `gen_image_entry_in_visual_resolves_to_image` | U24/D90：锁向图片条目（`img:…`）的 `{gen:}` 写进 visual 槽位，解析到图片（U4 的拒绝断言已翻转；2026-12-03 U24 新增，`core-store/load.rs`） |
+| `direct_image_visual_loads_and_rigid_is_rejected` | U24/D90/D91：槽位可直接写 `{image: img:…}`；rigid 图片拒绝（2026-12-03 U24 新增） |
+| `image_only_beat_without_duration_source_is_rejected` | U24/D91：节拍里只有 fill 图片、没有旁白/视频/fixed 时拒绝；给 fixed + len 就放行（2026-12-03 U24 新增） |
+| `unauthorized_image_is_rejected_at_load` | U24/D91：authorized=false 的图片 load 时直接拒绝（2026-12-03 U24 新增） |
+| `visual_shot_and_image_mixed_is_rejected` | U24/D90：同一槽位同时写 `shot:` 与 `image:` 拒绝（三选一；2026-12-03 U24 新增） |
+| `still_fills_slot_and_never_shorts` | U24/D91：求解器 Still 填满节拍给出的空位（rec_len = src_len = 节拍长，Exact，不缺；2026-12-03 U24 新增，`core-solver`） |
+| `still_does_not_drive_beat_length` | U24/D91：Still 不决定节拍长度（旁白 4s + still 仍是 4s；Rigid 视频 10s 会撑到 10s，对照组；2026-12-03 U24 新增，`core-solver`） |
+| `still_does_not_cap_elastic_max` | U24/D91：elastic_max 的 fit_all 跳过 Still（2026-12-03 U24 新增，`core-solver`） |
+| `image_visual_fills_voice_beat_like_video` | U24/D91/D92：fill 图片填满旁白节拍，总长与直接用视频时一致，不报 visual_shortfall（2026-12-03 U24 新增，`core-compile`） |
+| `image_fixed_visual_holds_its_len` | U24/D91：fixed 图片按槽位 len 持有 3s（src_len = rec_len = 3s，src_in = 0；2026-12-03 U24 新增，`core-compile`） |
+| `frozen_image_visual_warns_on_changed_ref` | U24/D92：冻结段里的图片槽位改指另一张图 → `frozen_visual_changed`，画面仍以冻结快照为准（2026-12-03 U24 新增，`core-compile`） |
+| `image_replaces_image_in_place` | U24/D95：image 臂与 video 同款行编辑（`image:` 原位换成 `gen:`，`replaced` 记旧图片 id）；旧键以槽位现有的为准（video 写图片槽位、image 写镜头槽位都照常写；2026-12-03 U24 新增，`core-collab/gen_ref.rs`） |
+| `image_rigid_slot_is_refused_at_decide` | U24/D95：image + rigid 槽位在锁定决策时拒绝（decide 层的独立守卫；2026-12-03 U24 新增，`clip/src/execute.rs`） |
 | `gen_drift_warns_but_compiles_with_locked_entry` | U4：`entry_hash` 变了仍编译通过，报告带 `gen_entry_drifted` warning，时间线仍用锁定的旧版引用（2026-12-02 U4 新增） |
 | `gen_missing_entry_hash_warns_but_compiles` | U4：锁记录缺 `entry_hash` 时无法判定漂移，记 `gen_entry_hash_missing` 警告后继续，不报错（2026-12-02 U4 新增） |
 | `load_for_execute_ignores_unresolved_gen` | U4：未锁定的 gen 引用，严格 load 拒绝，`load_for_execute` 放行；槽位保留，shot/cue 填结构占位 id（候选条目）（2026-12-02 U4 新增） |
@@ -1432,7 +1468,13 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | `repeat_generate_miss_does_not_supersede_hit` | 写侧 D89：同槽位重复 Generate 但新条目未命中，旧 hit 不动、仍可执行锁定（2026-12-03 写侧新增） |
 | `frozen_section_visual_execute_skips_whole_lock` | 写侧 D88：visual 槽位所在段落已冻结，整条锁定跳过（不写锁、不删占位卡、不改 content.yaml）（2026-12-03 写侧新增） |
 | `frozen_section_music_execute_still_writes_ref` | 写侧 D88：音乐不冻结，冻结段里的 music 引用照常写、改动即生效（2026-12-03 写侧新增） |
-| `image_execute_locks_but_writes_no_ref` | 写侧 D88：image 锁定成功但不写引用（U24），槽位保持旧 shot、编译通过（2026-12-03 写侧新增） |
+| `image_execute_locks_and_writes_ref` | 写侧 D88/U24/D95：image 锁定成功后引用照常写进 visual 槽位（旧键 `shot:` 原位换成 `gen:`，`replaced` 记旧 shot）；compile → export 全流程通过，OTIO 里有图片片段；时间线与直接写 `{image:}` 的对照组逐字节相同（2026-12-03 U24 新增，原 `image_execute_locks_but_writes_no_ref` 翻转） |
+| `direct_image_fills_voice_beat_and_exports_otio` | U24/D90–D92：直接写 `{image:}`，fill 图片填满旁白节拍，compile → export 通过，OTIO 里有图片片段（src_in=0；2026-12-03 U24 新增，`image_timeline_cli.rs`） |
+| `fixed_image_holds_three_seconds` | U24/D91：fit: fixed + len: 3s 的图片按槽位 len 持有 3s（2026-12-03 U24 新增，`image_timeline_cli.rs`） |
+| `image_only_beat_without_duration_is_refused` | U24/D91：节拍里只有 fill 图片、没有旁白/视频/fixed 时拒绝编译（2026-12-03 U24 新增，`image_timeline_cli.rs`） |
+| `rigid_image_is_refused` | U24/D91：图片 fit: rigid 拒绝编译（2026-12-03 U24 新增，`image_timeline_cli.rs`） |
+| `frozen_image_slot_change_and_delete_warn` | U24/D92：冻结段里的图片槽位改指另一张图 → `frozen_visual_changed`；删槽位 → `frozen_visual_missing`；画面仍以冻结快照为准（2026-12-03 U24 新增，`image_timeline_cli.rs`） |
+| `trim_on_image_slot_is_rejected` | U24/D92：Trim 拒绝图片槽位（静帧没有媒体窗口可修整；2026-12-03 U24 新增，`image_timeline_cli.rs`） |
 | `execute_twice_is_idempotent_and_ref_stays` | 写侧 D88：已锁定条目再次 execute 时跳过，content.yaml 与 generators.yaml 一字不动（2026-12-03 写侧新增） |
 | `frozen_section_visual_slot_deleted_warns` | U4：冻结后删掉 visual 槽位，报告带 `frozen_visual_missing` 警告（2026-12-02 U4 新增，`core-compile`） |
 
@@ -1472,16 +1514,15 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 
 - **U1（geo-base 接不接，已定 2026-12-02，用户点选分支 B：不接）**：chart kind 保持拒绝（D82 文案，分支 B；A6 只验这一支）。定案理由：clip 的定位是通用型编辑器（原文记事、Vlog、新闻、任何形式都有可能），不定位用户的具体使用环境；geo-base 是地理垂直的确定型生成器，让它当 chart 的唯一实现等于让通用工具绑在一个题材上。D80 插件槽位本身是通用的，以后如有通用 chart 插件再议；geo-base 只作其中一个可选插件的候选，不作默认。原先“建议：接”的口径作废——那是从 §15 样片复用角度提的，不是 clip 需要它。
 - **U2（样片题材，已定 2026-12-02，用户点选新闻类）**：新闻类样片——开罗环城路大火三机位实拍；A7 已通过，验收报告见 `~/workspace/clip-acceptance/a7-news/ACCEPTANCE-REPORT.md`。
-- **U3（图片库能否复用 `recall()`）**：静帧是否以与视频镜头相同的形状进 `media/index.yaml`
-  （描述 + 向量 sidecar），还是另建图片索引？影响 `lib-image` 的 `produce` 实现。待实现阶段核实
-  （先看图片入库的落地形态再定）。
+- **U3（图片库能否复用 `recall()`，已定 2026-12-03，见 D94）**：不复用。静帧不进 `media/index.yaml`
+  的 shots 表；独立 `media/images.yaml` + `media/vectors.bin` sidecar（键是图片 id）+ provenance 表管风险；查找走独立的 `lookup_images`（确定性文本匹配），不走 `recall()` 的 ShotView/向量/时间/规则四路。
 - **U4（已定 2026-12-02）——`{gen:}` 引用怎么进 `content.yaml`、编译器怎么读：**
   ① 引用落点与形状（D84）：visual 槽位接受独立的 `{gen: <gen-id>}` 键，`shot:` 改为可选；music 槽位
   接受独立的 `{gen: <gen-id>}` 键，`cue:` 改为可选（与 visual 平行）。同一槽位只许一个：两者都写 →
   拒绝，两个都不写 → 拒绝。不把 gen id 塞进 `{cue:}`——cue id（如 `M1`）与 gen id（如 `gen:mus.S2`）
-  是两个命名空间，塞进同一个键要靠前缀猜，违反原则⑦。模型里的 `Visual`/`MusicUse` 不变，仍是
-  `ShotId`/`MusicId`；槽位修饰照常，走与直接写 `shot:`/`{cue:}` 完全相同的下游路径。边界：visual 的
-  `{gen:}` 只解析到 video 镜头；锁向图片条目（`img:…`）的引用拒绝并报清（见 U24）。
+  是两个命名空间，塞进同一个键要靠前缀猜，违反原则⑦。模型里的 `Visual` 是 `shot` / `image` 二选一
+  （U24，D90）；槽位修饰照常，走与直接写 `shot:`/`{cue:}` 完全相同的下游路径。边界：visual 的
+  `{gen:}` 按锁记录 `entry_ref` 前缀分辨，`shot:…` 解析到镜头、`img:…` 解析到图片（U24 已接线）。
   ② 编译器在哪一步解析（D85）：`load()` 时解析（唯一入口），compile 只认真实 id。解析链：
   generators.yaml 条目的 `lock_ref` 指针 → 锁记录 → 锁记录的 `entry_ref`（以它为准，不以条目的
   `candidate` 为准）→ 库表。读盘：`SourceSet` 已有 `generators.yaml`（复用）；`locks/generate.lock.json`
@@ -1505,12 +1546,14 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
   §5.2 原文“条目被删 → 占位卡 + 待决项，编译不阻塞”与本 lane 的“load 阶段拒绝”看似冲突，实为两条口径：
   前者是 execute 发现删除时写 `stale_ref` 占位卡的处置（见 §6.1），后者是编译入口遇到已删的锁定引用时
   的诚实拒绝。写侧已结（2026-12-03，D88/D89）：引用由 execute 在锁定成功时写进 content.yaml（Generate 当场写行不通：未锁定引用 load 即拒绝，见 D88）；同槽位重复 Generate 时新命中取代未锁定旧条目（D89）；旧 shot/cue 记进条目 `replaced`。残留：已锁定条目再次 execute 时跳过、不补写引用——引用被手删后需重新 Generate 或手写。D27 的导出阻塞 hook 不在本 lane（见 D27 残留）。
-- **U24（未决）——图片条目怎么进 visual 槽位 / 图片进时间线：** U4 核实发现：visual 的 `{gen:}` 只解析
-  到 video 镜头，锁向图片条目（`img:…`）的引用目前 load 时拒绝（`Visual` 只认 `ShotId`，编译没有图片轨，
-  `compile` 从不读 `p.media.images`）。要让图片进时间线，得先定：图片槽位是 visual 里的新 kind
-  （仍走 `Visual` 但 `shot` 改为可空 + 另存 image id），还是另起一种槽位；图片时长从哪来（`dur` 字段、
-  默认时长、还是 `from`/`len` 换算）；冻结 JSON 与 `shot_of_clip` 怎么对待图片片段。原则依据待定——
-  找不到 §1 依据前先停下，不硬编。
+- **U24（图片条目怎么进 visual 槽位 / 图片进时间线，已定 2026-12-03，见 D90–D95）：** visual 槽位仍走
+  `Visual`，`shot` 改为可空 + 另存 `image: Option<ImageId>`，三选一（`shot:` / `image:` / `{gen:}`）；`{gen:}`
+  按锁记录 `entry_ref` 前缀分辨图片还是视频。图片时长：`fit: fill`/`bars` 走求解器新 kind `VisualKind::Still`
+  （对节拍自然长度贡献 0，只填满节拍给出的空位）；`fit: fixed` + `len` 按 Fixed(len) 走，时长主人是槽位的 `len`；
+  `fit: rigid` 拒绝；只有 fill 图片、无旁白、无视频、无 fixed 的节拍 load 时拒绝（时长无人定）。编译：assemble
+  图片分支（src 取图片 src，src_in = 0，src_len = rec_len，跳过可剪点与 shortfall）；`Clip` 补 `image` 字段；
+  OTIO 不改（通用 Clip 形状）；冻结比对另建 `image_of_clip`，警告码与视频同一对。反向检查与库查找现状已够（D66–D68、
+  `lookup_images`），U24 不补；`clip find` 镜头专用，不返回图片；图片向量尚未进 vectors.bin。
 - **U5（Lyria 3 Pro 的 SynthID 不可闻水印与成片“不带 AI 标识”口径的关系）**：调研文档只确认了
   “每条音轨带不可闻 SynthID 水印”；Veo 3.1 的可见水印已被调研明确标为“与用户成片不带 AI 标识的口径冲突，
   须用户定夺”，Lyria 的不可闻水印是否同样冲突，由用户定夺，不在本文定。
