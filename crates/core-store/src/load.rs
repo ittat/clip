@@ -406,6 +406,12 @@ mod raw {
         pub meter: u32,
         pub first_bar: String,
         pub bars: u32,
+        /// U13：入库时实测的综合响度（LUFS）；旧库行无此字段（`#[serde(default)]` → None）。
+        #[serde(default)]
+        pub loudness_lufs: Option<f64>,
+        /// U13：入库时实测的真峰（dBTP）；旧库行无此字段 → None。
+        #[serde(default)]
+        pub true_peak_db: Option<f64>,
     }
 
     #[derive(Deserialize)]
@@ -1463,6 +1469,8 @@ fn build_media(cx: &mut Ctx, raw: raw::Media, fps: &Fps) -> Media {
                     first_bar: first,
                     bars: mu.bars,
                     beat,
+                    loudness_lufs: mu.loudness_lufs,
+                    true_peak_db: mu.true_peak_db,
                 },
             );
         }
@@ -2735,6 +2743,8 @@ mod tests {
                 first_bar: Tick::ZERO,
                 bars: 16,
                 beat: Tick(60 * FLICKS_PER_SECOND / 120),
+                loudness_lufs: None,
+                true_peak_db: None,
             },
         );
         media

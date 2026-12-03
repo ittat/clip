@@ -34,16 +34,21 @@ use serde_json::json;
 use super::{EXIT_FORMAT, EXIT_INTERNAL};
 use crate::generate_check::{
     check_music_beats, classify_loudness, compare_image_desc, FramingOutcome, ImageBrief,
-    ImageCheckVerdict, ImageDesc, LoudnessVerdict, MusicBeatCheck, MusicBeatInfo,
+    ImageCheckVerdict, ImageDesc, LoudnessMeasurement, LoudnessVerdict, MusicBeatCheck,
+    MusicBeatInfo, LOUDNESS_CLIP_TRUE_PEAK_DB, LOUDNESS_MAX_ATTEN_DB, LOUDNESS_SILENCE_FLOOR_LUFS,
+    LOUDNESS_TARGET_LUFS,
 };
 
 /// 锁文件相对路径（U22 已定：`locks/generate.lock.json`，与 TTS 锁同族）。
 const GENERATE_LOCK_FILE: &str = "locks/generate.lock.json";
 
-/// 生图比对的 interim 阈值（U20 未校准前的临时值，与 resynth 的
-/// `ALIGN_MIN_PERMILLE = 500` 同量级；必须写进锁记录的 check 里，校准后重定，
-/// 不静默冻结假阈值）。
-pub const IMAGE_CHECK_THRESHOLD_PERMILLE: i64 = 500;
+/// 生图比对的阈值（U20 已校准，D97，2026-12-03）：300‰。
+/// 校准样本：真实 VLM 描述（A7 样片 5 镜头 + C-M1 验收库 + U24 真帧）；
+/// 匹配（同义改写）总分 [0, 166, 166, 400, 428, 500, 545, 555, 571, 1000]，
+/// 跨事件不匹配 58 对全部恰好 0；阈值 300 时匹配通过 7/10、跨事件误通过 0/58，
+/// interim 500 时匹配仅通过 5/10。300 落在平台区（166, 400] 正中。
+/// 必须写进锁记录的 check 里；换描述模型重校准（D68）。
+pub const IMAGE_CHECK_THRESHOLD_PERMILLE: i64 = 300;
 
 type YamlValue = serde_yaml_ng::Value;
 type YamlMapping = serde_yaml_ng::Mapping;
@@ -533,23 +538,79 @@ fn decide(
                     );
                 }
                 MusicBeatCheck::Ok { bars } => {
-                    // 响度：不调 ffmpeg 实测——D63 定响度在入库时量、检查只读存量，
-                    // 但 IndexMusic 无响度字段、入库时根本没量，所以本次响度一律
-                    // 走 `classify_loudness(None, …)` 的 NotMeasured → Incomplete
-                    // （D10：标注后继续锁定）。阈值参数在未测量时不起作用
-                    // （函数先短路返回 NotMeasured），传 0.0 占位、不冻结任何真实阈值。
-                    let loudness = classify_loudness(None, 0.0, 0.0, 0.0, 0.0);
-                    debug_assert!(matches!(loudness, LoudnessVerdict::NotMeasured));
-                    LockCheck {
+                    // 响度：D63——入库时量一次（`Music.loudness_lufs` / `true_peak_db`），
+                    // 检查只读存量，不对音频重算。旧库无字段 → NotMeasured → Incomplete
+                    // （D10：标注后继续锁定；回填走 `clip ingest --force`）。
+                    // 阈值是已校准常量（U13，D96）：目标 -16 LUFS、可补 12 dB、
+                    // 静音下限 -60 LUFS、削波上限 +1.0 dBTP。
+                    let stored = match (m.loudness_lufs, m.true_peak_db) {
+                        (Some(l), Some(t)) => Some(LoudnessMeasurement {
+                            integrated_lufs: l,
+                            true_peak_db: t,
+                        }),
+                        _ => None,
+                    };
+                    let loudness = classify_loudness(
+                        stored.as_ref(),
+                        LOUDNESS_TARGET_LUFS,
+                        LOUDNESS_MAX_ATTEN_DB,
+                        LOUDNESS_SILENCE_FLOOR_LUFS,
+                        LOUDNESS_CLIP_TRUE_PEAK_DB,
+                    );
+                    let base = LockCheck {
                         kind: kind.to_string(),
-                        verdict: "incomplete".to_string(),
-                        note: format!(
-                            "节拍通过（{bars} 小节 ≥ 需 {required_bars} 小节）；响度未实测（U13）：入库时未量响度，本次不阻塞锁定"
-                        ),
+                        verdict: String::new(),
+                        note: String::new(),
                         required_bars: Some(required_bars),
                         actual_bars: Some(bars),
-                        loudness: Some("not_measured".to_string()),
+                        loudness_lufs: m.loudness_lufs,
+                        true_peak_db: m.true_peak_db,
                         ..LockCheck::default()
+                    };
+                    let beat_note = format!("节拍通过（{bars} 小节 ≥ 需 {required_bars} 小节）");
+                    match loudness {
+                        LoudnessVerdict::Pass => LockCheck {
+                            verdict: "pass".to_string(),
+                            note: format!(
+                                "{beat_note}；响度通过（{:.1} LUFS，目标 {:.1} LUFS）",
+                                m.loudness_lufs.unwrap_or(f64::NAN),
+                                LOUDNESS_TARGET_LUFS
+                            ),
+                            loudness: Some("pass".to_string()),
+                            ..base
+                        },
+                        LoudnessVerdict::WarnCorrectable {
+                            suggested_level_db,
+                        } => LockCheck {
+                            verdict: "warn".to_string(),
+                            note: format!(
+                                "{beat_note}；响度偏响（{:.1} LUFS，比目标 {:.1} LUFS 高），建议 level {suggested_level_db}dB",
+                                m.loudness_lufs.unwrap_or(f64::NAN),
+                                LOUDNESS_TARGET_LUFS
+                            ),
+                            loudness: Some("warn".to_string()),
+                            suggested_level_db: Some(suggested_level_db),
+                            ..base
+                        },
+                        LoudnessVerdict::NotMeasured => LockCheck {
+                            verdict: "incomplete".to_string(),
+                            note: format!(
+                                "{beat_note}；响度未实测：旧库无响度字段（`clip ingest --force` 回填），本次不阻塞锁定"
+                            ),
+                            loudness: Some("not_measured".to_string()),
+                            ..base
+                        },
+                        LoudnessVerdict::Reject { reason } => {
+                            return refused(
+                                LockCheck {
+                                    verdict: "refused".to_string(),
+                                    note: format!("{beat_note}；响度拒绝锁定：{reason}"),
+                                    loudness: Some("reject".to_string()),
+                                    ..base
+                                },
+                                &reason,
+                            );
+                        }
                     }
                 }
             }

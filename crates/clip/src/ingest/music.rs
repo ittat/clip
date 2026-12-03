@@ -144,6 +144,8 @@ fn draft_from_detection(
             meter: METER,
             first_bar_s,
             bars,
+            loudness_lufs: None,
+            true_peak_db: None,
             confidence,
         });
     }
@@ -164,6 +166,8 @@ fn draft_from_detection(
         meter: METER,
         first_bar_s,
         bars: bars_for(duration_s, first_bar_s, bpm),
+        loudness_lufs: None,
+        true_peak_db: None,
         confidence,
     })
 }
@@ -201,7 +205,7 @@ pub fn analyze(path: &Path, work: &Path, bpm_override: Option<u32>) -> Result<Mu
     let _ = fs::remove_file(&script_path);
     let text = fs::read_to_string(&out_path).ok();
     let _ = fs::remove_file(&out_path);
-    match text {
+    let mut draft = match text {
         Some(text) => {
             let v: Value =
                 serde_json::from_str(&text).map_err(|e| format!("节拍检测结果解析失败：{e}"))?;
@@ -219,6 +223,8 @@ pub fn analyze(path: &Path, work: &Path, bpm_override: Option<u32>) -> Result<Mu
                     meter: METER,
                     first_bar_s: 0.0,
                     bars: 1,
+                    loudness_lufs: None,
+                    true_peak_db: None,
                     confidence: 0.0,
                 })
             }
@@ -226,6 +232,21 @@ pub fn analyze(path: &Path, work: &Path, bpm_override: Option<u32>) -> Result<Mu
                 .err()
                 .unwrap_or_else(|| "读节拍检测结果失败：out.json 不存在".to_string())),
         },
+    }?;
+    // U13：入库时量一次响度（loudnorm 综合响度 + 真峰），与 bpm 同口径存字段；
+    // 检查侧只读这个数、不对音频重算。测不出不改草稿（None），不拦入库。
+    attach_loudness(&mut draft, path);
+    Ok(draft)
+}
+
+/// U13：入库时量一次响度并写进草稿（只读存量、不重算的源头）。
+/// 测不出（无 ffmpeg / 数字静音的 -inf）不改草稿（None），不拦入库。
+pub fn attach_loudness(draft: &mut MusicDraft, path: &Path) {
+    if let Ok(m) = crate::generate_check::measure_loudness_lufs(path) {
+        if m.integrated_lufs.is_finite() && m.true_peak_db.is_finite() {
+            draft.loudness_lufs = Some(m.integrated_lufs);
+            draft.true_peak_db = Some(m.true_peak_db);
+        }
     }
 }
 
@@ -509,6 +530,58 @@ mod tests {
         assert_eq!(d.bpm, 100);
         // 8 秒、first_bar≈0.06、小节 2.4 秒 → floor((8-0.06)/2.4)=3。
         assert_eq!(d.bars, 3, "first_bar={}", d.first_bar_s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attach_loudness_measures_and_stores_lufs() {
+        // U13：入库时量一次响度并存进草稿；无 ffmpeg 时跳过（CI 与本机都有 ffmpeg）。
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = e2e_dir("loudness");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("sine.wav");
+        let samples: Vec<f64> = (0..16000)
+            .map(|i| 0.5 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 16000.0).sin())
+            .collect();
+        write_wav(&wav, &samples);
+        let mut draft = MusicDraft {
+            src_file: "sine.wav".to_string(),
+            bpm: 120,
+            meter: 4,
+            first_bar_s: 0.0,
+            bars: 1,
+            loudness_lufs: None,
+            true_peak_db: None,
+            confidence: 0.0,
+        };
+        attach_loudness(&mut draft, &wav);
+        let lufs = draft.loudness_lufs.expect("应量出响度");
+        assert!((-10.0..-8.0).contains(&lufs), "lufs: {lufs}");
+        let tp = draft.true_peak_db.expect("应量出真峰");
+        assert!((-7.0..-5.0).contains(&tp), "tp: {tp}");
+        // 数字静音：loudnorm 给 -inf，草稿保持 None（不拦入库）。
+        let silent = dir.join("silent.wav");
+        write_wav(&silent, &vec![0.0f64; 16000]);
+        let mut draft2 = MusicDraft {
+            src_file: "silent.wav".to_string(),
+            bpm: 120,
+            meter: 4,
+            first_bar_s: 0.0,
+            bars: 1,
+            loudness_lufs: None,
+            true_peak_db: None,
+            confidence: 0.0,
+        };
+        attach_loudness(&mut draft2, &silent);
+        assert!(draft2.loudness_lufs.is_none());
+        assert!(draft2.true_peak_db.is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }
