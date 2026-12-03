@@ -257,7 +257,17 @@ fn render(p: &Project, r: &Value, only: Option<&SectionId>, beats: bool, head: S
                 .as_ref()
                 .map(|v| format!("{} ", v.narration))
                 .unwrap_or_default();
-            let vis: Vec<&str> = b.visual.iter().map(|v| v.shot.as_str()).collect();
+            let vis: Vec<&str> = b
+                .visual
+                .iter()
+                .map(|v| {
+                    v.shot
+                        .as_ref()
+                        .map(ShotId::as_str)
+                        .or_else(|| v.image.as_ref().map(ImageId::as_str))
+                        .unwrap_or("?")
+                })
+                .collect();
             let music = b
                 .music
                 .as_ref()
@@ -309,7 +319,11 @@ fn render(p: &Project, r: &Value, only: Option<&SectionId>, beats: bool, head: S
                     let brief = brief.map_or(String::new(), |s| format!("  简述{s}"));
                     out.push_str(&format!(
                         "    visual[{i}] {} {}  {}  {}{brief}\n",
-                        v.shot,
+                        v.shot
+                            .as_ref()
+                            .map(ShotId::as_str)
+                            .or_else(|| v.image.as_ref().map(ImageId::as_str))
+                            .unwrap_or("?"),
                         role_text(v.role),
                         rv["fill"].as_str().unwrap_or("?"),
                         secs(num(&rv["rec_len"]))
@@ -576,10 +590,12 @@ pub fn media_list(src: &SourceSet, q: &str) -> Result<Value, Reject> {
     let mut used_by: BTreeMap<&ShotId, Vec<String>> = BTreeMap::new();
     for (b, bt) in &p.beats {
         for (i, v) in bt.visual.iter().enumerate() {
-            used_by
-                .entry(&v.shot)
-                .or_default()
-                .push(format!("{b}.visual[{i}]"));
+            if let Some(s) = &v.shot {
+                used_by
+                    .entry(s)
+                    .or_default()
+                    .push(format!("{b}.visual[{i}]"));
+            }
         }
     }
     let needle = q.trim().to_lowercase();
@@ -631,24 +647,34 @@ pub fn query(src: &SourceSet, slot: &str, n: usize) -> Result<Value, Reject> {
                 Some("先用 view 看现有的节拍"),
             )
         })?;
+    // U24，D92：query 找的是镜头候选——图片槽位没有镜头候选，直接报清。
+    if cur.image.is_some() {
+        return Err(Reject::global(
+            "invalid",
+            format!("{slot} 是图片槽位：没有镜头候选可查"),
+            Some("图片槽位改图用 Generate 重新挑选"),
+        ));
+    }
     let need = num(&r["beats"][beat]["visuals"][idx]["rec_len"]);
     let index = yaml(src, "media/index.yaml");
     let desc = |id: &ShotId| shot_desc(&index, id);
-    let cur_desc = desc(&cur.shot);
+    let cur_desc = desc(cur.shot.as_ref().expect("图片槽位已在上面拒绝"));
     let mut uses: Vec<(&ShotId, &BeatId)> = Vec::new();
     // 镜头在工程里被当作什么角色用过（没用过的不算不一致）
     let mut roles: BTreeMap<&ShotId, Role> = BTreeMap::new();
     for (b, bt) in &p.beats {
         for (i, v) in bt.visual.iter().enumerate() {
             if *b != bid || i != idx {
-                uses.push((&v.shot, b));
-                roles.insert(&v.shot, v.role);
+                if let Some(s) = &v.shot {
+                    uses.push((s, b));
+                    roles.insert(s, v.role);
+                }
             }
         }
     }
     let mut cands = Vec::new();
     for (sid, shot) in &p.media.shots {
-        if *sid == cur.shot {
+        if Some(sid) == cur.shot.as_ref() {
             continue;
         }
         // 硬过滤（设计 §5.3）：授权失效的镜头直接不出现
@@ -706,7 +732,7 @@ pub fn query(src: &SourceSet, slot: &str, n: usize) -> Result<Value, Reject> {
     let list: Vec<Value> = cands.into_iter().take(n).map(|(_, v)| v).collect();
     Ok(json!({
         "slot": slot,
-        "current": cur.shot.as_str(),
+        "current": cur.shot.as_ref().expect("图片槽位已在上面拒绝").as_str(),
         "current_desc": cur_desc,
         "need": need,
         "candidates": list,
@@ -837,7 +863,7 @@ pub fn inspect(src: &SourceSet, target: &str) -> Result<Value, Reject> {
         let mut used_by = Vec::new();
         for (bid, b) in &p.beats {
             for (i, v) in b.visual.iter().enumerate() {
-                if v.shot == shot {
+                if v.shot.as_ref() == Some(&shot) {
                     used_by.push(format!("{bid}.visual[{i}]"));
                 }
             }
@@ -889,7 +915,8 @@ pub fn inspect(src: &SourceSet, target: &str) -> Result<Value, Reject> {
         return Ok(json!({
             "kind": "visual",
             "target": target,
-            "shot": v.shot.as_str(),
+            "shot": v.shot.as_ref().map(ShotId::as_str),
+            "image": v.image.as_ref().map(ImageId::as_str),
             "role": role_text(v.role),
             "brief": v.brief,
             "content": yaml_json(src, "content.yaml")["beats"][beat]["visual"][idx],

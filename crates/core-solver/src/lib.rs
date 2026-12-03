@@ -39,6 +39,9 @@ pub enum VisualKind {
     Rigid,
     /// 人工固定的长度，参与决定节拍长度
     Fixed(Tick),
+    /// 静帧图片（U24，D91）：没有天然时长，对节拍自然长度贡献为 0，
+    /// 只填满节拍给出的空位（1x 持有，永不 Short/Retime）。
+    Still,
 }
 
 /// 节拍里的一条画面。
@@ -363,9 +366,11 @@ fn elastic_min(b: &BeatInput) -> Tick {
 
 /// 纯画面节拍主体的最大长度：每条画面都能靠慢放（≤20%）撑满。
 fn elastic_max(b: &BeatInput) -> Tick {
+    // Still 不限定拉伸上限（静帧可持有任意时长），不参与 fit_all 的 min。
     let fit_all = b
         .visuals
         .iter()
+        .filter(|v| v.kind != VisualKind::Still)
         .map(|v| v.offset + retime_limit(v.have))
         .min()
         .unwrap_or(Tick::ZERO);
@@ -400,7 +405,7 @@ fn scaled_offset(b: &BeatInput, voice: Option<Tick>, offset: Tick) -> Tick {
 
 fn locked_len(v: &VisualInput) -> Option<Tick> {
     match v.kind {
-        VisualKind::Elastic => None,
+        VisualKind::Elastic | VisualKind::Still => None,
         VisualKind::Rigid => Some(v.have),
         VisualKind::Fixed(len) => Some(len),
     }
@@ -704,6 +709,10 @@ fn fill(v: &VisualInput, offset: Tick, dur: Tick) -> VisualPlacement {
         missing,
     };
     match v.kind {
+        VisualKind::Still => {
+            // 静帧：填满节拍给出的空位，1x 持有（src_len = rec_len），永不缺。
+            placed(slot, slot, FillKind::Exact, Tick::ZERO)
+        }
         VisualKind::Rigid => {
             let len = v.have.min(slot);
             placed(len, len, FillKind::Exact, Tick::ZERO)
@@ -1336,6 +1345,75 @@ mod tests {
         assert_eq!(v[3].rec_len, ms(2400));
         assert_eq!(v[3].missing, ms(600));
         assert_eq!(out.cost.trim, to_cost(ms(800)));
+    }
+
+    #[test]
+    fn still_fills_slot_and_never_shorts() {
+        // 静帧（U24，D91）：4s 旁白 + 一张填满的 still，rec_len = src_len = 4s，
+        // Exact，不缺、不慢放、不参与代价。
+        let input = wide(vec![zone(
+            "S1",
+            None,
+            vec![beat(
+                "S1.b1",
+                Some(s(4)),
+                vec![vis(Tick::ZERO, Tick::ZERO, VisualKind::Still)],
+                pause(0, 0),
+            )],
+        )]);
+        let out = solve(&input, None);
+        let v = &out.zones[0].beats[0].visuals;
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].fill, FillKind::Exact);
+        assert_eq!(v[0].rec_len, s(4));
+        assert_eq!(v[0].src_len, s(4));
+        assert_eq!(v[0].missing, Tick::ZERO);
+        assert_eq!(out.cost.trim, 0);
+    }
+
+    #[test]
+    fn still_does_not_drive_beat_length() {
+        // 静帧不决定节拍长度：旁白 4s + still，节拍主体仍是旁白的 4s；
+        // 换成 Rigid 视频（have 10s）时主体会被撑到 10s——对照组。
+        let still = wide(vec![zone(
+            "S1",
+            None,
+            vec![beat(
+                "S1.b1",
+                Some(s(4)),
+                vec![vis(Tick::ZERO, Tick::ZERO, VisualKind::Still)],
+                pause(0, 0),
+            )],
+        )]);
+        assert_eq!(solve(&still, None).zones[0].beats[0].body, s(4));
+        let rigid = wide(vec![zone(
+            "S1",
+            None,
+            vec![beat(
+                "S1.b1",
+                Some(s(4)),
+                vec![vis(Tick::ZERO, s(10), VisualKind::Rigid)],
+                pause(0, 0),
+            )],
+        )]);
+        assert_eq!(solve(&rigid, None).zones[0].beats[0].body, s(10));
+    }
+
+    #[test]
+    fn still_does_not_cap_elastic_max() {
+        // elastic_max 的 fit_all 跳过 Still：纯画面节拍（still + 10s Elastic
+        // 视频）拉伸上限由视频决定，不被 still 的 offset 钳住。
+        let b = beat(
+            "S1.b1",
+            None,
+            vec![
+                vis(Tick::ZERO, Tick::ZERO, VisualKind::Still),
+                vis(Tick::ZERO, s(10), VisualKind::Elastic),
+            ],
+            pause(0, 0),
+        );
+        assert_eq!(elastic_max(&b), s(12)); // retime 上限 10s × 1.2
+        assert_eq!(elastic_natural(&b), s(10));
     }
 
     #[test]

@@ -190,7 +190,8 @@ fn project_json(dir: &Path) -> Result<Value, Reject> {
                     let txt = |k: &str| rv.and_then(|v| v[k].as_str()).unwrap_or("");
                     json!({
                         "index": i,
-                        "shot": vis.shot.as_str(),
+                        "shot": vis.shot.as_ref().map(|s| s.as_str()),
+                        "image": vis.image.as_ref().map(|m| m.as_str()),
                         "role": match vis.role {
                             Role::ARoll => "a-roll",
                             Role::BRoll => "b-roll",
@@ -480,12 +481,26 @@ fn build_trim_op(dir: &Path, body: &[u8]) -> Result<core_collab::Op, Reject> {
         })
         .ok_or_else(|| rj("invalid", format!("片段 {clip} 不是画面槽位"), None))?;
     let bid = core_model::BeatId::parse(beat_id).map_err(|e| rj("invalid", e.to_string(), None))?;
-    let shot = p
+    let vis = p
         .beats
         .get(&bid)
         .and_then(|b| b.visual.get(idx))
-        .map(|v| v.shot.clone())
         .ok_or_else(|| rj("invalid", format!("节拍 {bid} 没有 visual[{idx}]"), None))?;
+    // U24，D92：图片片段没有媒体窗口可修整（Trim 只针对镜头）。
+    if vis.image.is_some() {
+        return Err(rj(
+            "invalid",
+            "图片片段没有媒体窗口可修整：改时长用 fit: fixed + len".to_string(),
+            None,
+        ));
+    }
+    let shot = vis.shot.clone().ok_or_else(|| {
+        rj(
+            "internal",
+            "visual 槽位既无 shot 也无 image（内部错误）".to_string(),
+            None,
+        )
+    })?;
     let s = p
         .media
         .shots

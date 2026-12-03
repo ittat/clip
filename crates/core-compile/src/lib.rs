@@ -142,11 +142,31 @@ fn beat_input(p: &Project, id: &BeatId) -> BeatInput {
         .visual
         .iter()
         .map(|vis| {
-            let have = p.media.shots[&vis.shot].duration();
-            let kind = match vis.fit {
-                Fit::Rigid => VisualKind::Rigid,
-                Fit::Fixed => VisualKind::Fixed(vis.len.unwrap_or(have)),
-                Fit::Fill | Fit::Bars => VisualKind::Elastic,
+            // U24，D91：图片静帧没有天然时长——fit: fill/bars 走 Still（have=0，
+            // 只贡献 offset）；fit: fixed 的时长主人是槽位的 len；fit: rigid 的
+            // 图片 load 时已拒绝，到不了（兜底也按 Still 计，不编造时长）。
+            let (have, kind) = if vis.image.is_some() {
+                match vis.fit {
+                    Fit::Fixed => {
+                        let len = vis
+                            .len
+                            .expect("fit: fixed 的图片槽位必有 len（load 已校验）");
+                        (len, VisualKind::Fixed(len))
+                    }
+                    Fit::Fill | Fit::Bars | Fit::Rigid => (Tick::ZERO, VisualKind::Still),
+                }
+            } else {
+                let have = p.media.shots[vis
+                    .shot
+                    .as_ref()
+                    .expect("visual 槽位必有 shot 或 image（load 已校验）")]
+                .duration();
+                let kind = match vis.fit {
+                    Fit::Rigid => VisualKind::Rigid,
+                    Fit::Fixed => VisualKind::Fixed(vis.len.unwrap_or(have)),
+                    Fit::Fill | Fit::Bars => VisualKind::Elastic,
+                };
+                (have, kind)
             };
             VisualInput {
                 offset: visual_offset(p, vis),
@@ -261,6 +281,8 @@ struct Clip {
     track: &'static str,
     src: String,
     shot: Option<ShotId>,
+    /// 静帧图片（U24，D92）：与 `shot` 二选一（旁白片段两者都无）。
+    image: Option<ImageId>,
     /// 素材文件里的入点
     src_in: Tick,
     src_len: Tick,
@@ -606,7 +628,12 @@ type RankKey = (u8, bool, bool, std::cmp::Reverse<usize>, ShotId);
 /// 授权失效的镜头（硬过滤）直接不出现。
 fn rank_shots(p: &Project, beat: &BeatId, idx: usize, need: Tick) -> Vec<(RankKey, ShotId)> {
     let cur = &p.beats[beat].visual[idx];
-    let cur_desc = &p.media.shots[&cur.shot].desc;
+    // 只在 replace_needed 块里调用，那里已跳过图片槽位——cur 必是镜头。
+    let cur_desc = &p.media.shots[cur
+        .shot
+        .as_ref()
+        .expect("rank_shots 只处理镜头槽位（图片已跳过）")]
+    .desc;
     // 镜头在工程里被当作什么角色用过（没用过的不算不一致）；除目标槽位外
     let mut uses: Vec<(&ShotId, &BeatId)> = Vec::new();
     let mut roles: BTreeMap<&ShotId, Role> = BTreeMap::new();
@@ -615,13 +642,15 @@ fn rank_shots(p: &Project, beat: &BeatId, idx: usize, need: Tick) -> Vec<(RankKe
             if *b == *beat && i == idx {
                 continue;
             }
-            uses.push((&v.shot, b));
-            roles.insert(&v.shot, v.role);
+            if let Some(s) = &v.shot {
+                uses.push((s, b));
+                roles.insert(s, v.role);
+            }
         }
     }
     let mut cands: Vec<(RankKey, ShotId)> = Vec::new();
     for (sid, shot) in &p.media.shots {
-        if *sid == cur.shot || shot.authorized == Some(false) {
+        if Some(sid) == cur.shot.as_ref() || shot.authorized == Some(false) {
             continue;
         }
         let dur = shot.duration().0;
@@ -770,7 +799,18 @@ fn apply_patch(c: &mut Clip, patch: &Patch, at: Tick, id: &str) -> Applied {
                 return Applied::OutOfRange(c.rec_in, c.rec_out());
             }
             let keep_head = at - c.rec_in;
-            if *patch == Patch::CutIn {
+            if c.image.is_some() {
+                // U24，D92：图片是静帧，窗口恒为整图——只动时间线位置/长度，
+                // src_in 恒为 0、src_len = rec_len。
+                if *patch == Patch::CutIn {
+                    c.rec_in = at;
+                    c.rec_len = c.rec_len - keep_head;
+                    c.src_len = c.rec_len;
+                } else {
+                    c.rec_len = keep_head;
+                    c.src_len = keep_head;
+                }
+            } else if *patch == Patch::CutIn {
                 let d_src = mul_div(keep_head, c.src_len, c.rec_len);
                 c.src_in = c.src_in + d_src;
                 c.src_len = c.src_len - d_src;
@@ -883,6 +923,13 @@ fn has_cut_patch(p: &Project, c: &Clip) -> bool {
 /// 裁头到 `at`：画面帧在时间线上的位置不变。
 fn cut_in(c: &mut Clip, at: Tick) {
     let keep_head = at - c.rec_in;
+    if c.image.is_some() {
+        // U24，D92：静帧的窗口恒为整图——只动时间线位置/长度。
+        c.rec_in = at;
+        c.rec_len = c.rec_len - keep_head;
+        c.src_len = c.rec_len;
+        return;
+    }
     let d_src = mul_div(keep_head, c.src_len, c.rec_len);
     c.src_in = c.src_in + d_src;
     c.src_len = c.src_len - d_src;
@@ -1000,6 +1047,7 @@ fn assemble(p: &Project, out: &SolveOutput, warnings: &mut Vec<Value>) -> Assemb
                 track: "A1",
                 src: p.tts[&v.narration].audio.clone(),
                 shot: None,
+                image: None,
                 src_in: Tick::ZERO,
                 src_len: vp.natural,
                 rec_in: pl.start,
@@ -1012,12 +1060,42 @@ fn assemble(p: &Project, out: &SolveOutput, warnings: &mut Vec<Value>) -> Assemb
             });
         }
         for (i, (vis, vp)) in b.visual.iter().zip(&pl.visuals).enumerate() {
-            let shot = &p.media.shots[&vis.shot];
+            // U24，D92：图片分支——src 取图片 src，src_in = 0，src_len = rec_len
+            // （窗口恒为整图）；跳过可剪点吸附（无 cut_points）与 shortfall
+            // （Still 永不缺；fill() 恒为 Exact）。
+            if let Some(img) = &vis.image {
+                let src = p.media.images[img].src.clone();
+                clips.push(Clip {
+                    id: clip_key(&pl.id, Slot::Visual(i)),
+                    origin: pl.id.clone(),
+                    track: match vis.role {
+                        Role::ARoll => "V1",
+                        Role::BRoll => "V2",
+                    },
+                    src,
+                    shot: None,
+                    image: Some(img.clone()),
+                    src_in: Tick::ZERO,
+                    src_len: vp.rec_len,
+                    rec_in: pl.start + vp.offset,
+                    rec_len: vp.rec_len,
+                    attrs: BTreeMap::new(),
+                    patches: Vec::new(),
+                    role: Some(vis.role),
+                    frozen: false,
+                    rules: Vec::new(),
+                });
+                continue;
+            }
+            let shot = &p.media.shots[vis
+                .shot
+                .as_ref()
+                .expect("visual 槽位必有 shot 或 image（load 已校验）")];
             if vp.fill == FillKind::Short {
                 warnings.push(json!({
                     "code": "visual_shortfall",
                     "beat": pl.id.as_str(),
-                    "shot": vis.shot.as_str(),
+                    "shot": vis.shot.as_ref().expect("visual 槽位必有 shot 或 image（load 已校验）").as_str(),
                     "missing": t(vp.missing),
                 }));
             }
@@ -1036,7 +1114,7 @@ fn assemble(p: &Project, out: &SolveOutput, warnings: &mut Vec<Value>) -> Assemb
                     slips.insert(
                         clip_key(&pl.id, Slot::Visual(i)),
                         json!({
-                            "shot": vis.shot.as_str(),
+                            "shot": vis.shot.as_ref().expect("visual 槽位必有 shot 或 image（load 已校验）").as_str(),
                             "cut_point": t(cp),
                             "shift": t(cp - out0),
                             "src_in": [t(shot.src_in), t(src_in)],
@@ -1052,7 +1130,8 @@ fn assemble(p: &Project, out: &SolveOutput, warnings: &mut Vec<Value>) -> Assemb
                     Role::BRoll => "V2",
                 },
                 src: shot.src.clone(),
-                shot: Some(vis.shot.clone()),
+                shot: vis.shot.clone(),
+                image: None,
                 src_in,
                 src_len: vp.src_len,
                 rec_in: pl.start + vp.offset,
@@ -1066,16 +1145,29 @@ fn assemble(p: &Project, out: &SolveOutput, warnings: &mut Vec<Value>) -> Assemb
         }
     }
     // 冻结段：原样放回，只按段落起点整体平移
-    // 画面槽位 → 镜头：冻结快照里不存镜头，冻结片段重建时靠这张表恢复 shot，
-    // 否则指到冻结段的镜头/事件/标记锚点在 shot_pos 里找不到片段，会误报 unanchored。
+    // 画面槽位 → 镜头/图片：冻结快照里不存镜头与图片 id，冻结片段重建时靠这两张
+    // 表恢复 shot/image，否则指到冻结段的镜头/事件/标记锚点在 shot_pos 里找不到
+    // 片段，会误报 unanchored。图片片段不在 shot_pos 里（图片没有事件/标记）。
     let shot_of_clip: BTreeMap<String, ShotId> = p
         .beats
         .iter()
         .flat_map(|(bid, b)| {
-            b.visual
-                .iter()
-                .enumerate()
-                .map(move |(i, vis)| (clip_key(bid, Slot::Visual(i)), vis.shot.clone()))
+            b.visual.iter().enumerate().filter_map(move |(i, vis)| {
+                vis.shot
+                    .clone()
+                    .map(|s| (clip_key(bid, Slot::Visual(i)), s))
+            })
+        })
+        .collect();
+    let image_of_clip: BTreeMap<String, ImageId> = p
+        .beats
+        .iter()
+        .flat_map(|(bid, b)| {
+            b.visual.iter().enumerate().filter_map(move |(i, vis)| {
+                vis.image
+                    .clone()
+                    .map(|m| (clip_key(bid, Slot::Visual(i)), m))
+            })
         })
         .collect();
     for z in out.zones.iter().filter(|z| z.frozen) {
@@ -1088,8 +1180,10 @@ fn assemble(p: &Project, out: &SolveOutput, warnings: &mut Vec<Value>) -> Assemb
             // src 就对不上了——画面本身不变（仍按快照输出），只记一条 warning，
             // 不静默（音乐不进 frozen、按 D-10 仍读 live 引用，这里只查 V1/V2）。
             if fc.track == "V1" || fc.track == "V2" {
-                match shot_of_clip.get(&fc.id) {
-                    Some(shot) => {
+                // U24，D92：冻结比对按片段类型分流——镜头比 shots src，图片比
+                // images src；警告码与视频同一对（frozen_visual_changed/missing）。
+                match (shot_of_clip.get(&fc.id), image_of_clip.get(&fc.id)) {
+                    (Some(shot), None) => {
                         let src = &p.media.shots[shot].src;
                         if src != &fc.src {
                             warnings.push(json!({
@@ -1103,12 +1197,37 @@ fn assemble(p: &Project, out: &SolveOutput, warnings: &mut Vec<Value>) -> Assemb
                             }));
                         }
                     }
-                    None => {
+                    (None, Some(img)) => {
+                        let src = &p.media.images[img].src;
+                        if src != &fc.src {
+                            warnings.push(json!({
+                                "code": "frozen_visual_changed",
+                                "clip": fc.id,
+                                "image": img.as_str(),
+                                "message": format!(
+                                    "冻结段的画面引用已改动（{} 现在指向 {}，冻结快照里是 {}），画面仍以冻结快照为准",
+                                    fc.id, img.as_str(), fc.src
+                                ),
+                            }));
+                        }
+                    }
+                    (None, None) => {
                         warnings.push(json!({
                             "code": "frozen_visual_missing",
                             "clip": fc.id,
                             "message": format!(
                                 "冻结段的画面引用已被删（{} 在 content.yaml 里找不到对应 visual 槽位），画面仍以冻结快照为准",
+                                fc.id
+                            ),
+                        }));
+                    }
+                    (Some(_), Some(_)) => {
+                        // load 已保证一个槽位只有一个主人，到不了；真到了也不静默。
+                        warnings.push(json!({
+                            "code": "frozen_visual_changed",
+                            "clip": fc.id,
+                            "message": format!(
+                                "冻结段的画面槽位 {} 同时指向镜头与图片（内部错误），画面仍以冻结快照为准",
                                 fc.id
                             ),
                         }));
@@ -1121,6 +1240,7 @@ fn assemble(p: &Project, out: &SolveOutput, warnings: &mut Vec<Value>) -> Assemb
                 track: static_track(&fc.track),
                 src: fc.src.clone(),
                 shot: shot_of_clip.get(&fc.id).cloned(),
+                image: image_of_clip.get(&fc.id).cloned(),
                 src_in: fc.src_in,
                 src_len: fc.src_out - fc.src_in,
                 rec_in: z.start + fc.rec_in,
@@ -1198,7 +1318,15 @@ fn assemble(p: &Project, out: &SolveOutput, warnings: &mut Vec<Value>) -> Assemb
             continue;
         }
         for (i, (vis, vp)) in b.visual.iter().zip(&pl.visuals).enumerate() {
-            let shot = &p.media.shots[&vis.shot];
+            // U24，D92：图片不进 replace_needed——授权失效的图片 load 时已拒绝，
+            // 这里只处理镜头。
+            if vis.image.is_some() {
+                continue;
+            }
+            let shot = &p.media.shots[vis
+                .shot
+                .as_ref()
+                .expect("visual 槽位必有 shot 或 image（load 已校验）")];
             if shot.authorized != Some(false) {
                 continue;
             }
@@ -1265,11 +1393,11 @@ fn assemble(p: &Project, out: &SolveOutput, warnings: &mut Vec<Value>) -> Assemb
                 "assignee": assignee,
                 "beat": pl.id.as_str(),
                 "slot": slot,
-                "shot": vis.shot.as_str(),
+                "shot": vis.shot.as_ref().expect("visual 槽位必有 shot 或 image（load 已校验）").as_str(),
                 "reason": "授权失效",
                 "candidates": candidates,
                 "options": options,
-                "note": format!("镜头 {} 授权失效（硬过滤）：已从候选里去掉。{why}", vis.shot),
+                "note": format!("镜头 {} 授权失效（硬过滤）：已从候选里去掉。{why}", vis.shot.as_ref().expect("visual 槽位必有 shot 或 image（load 已校验）")),
             }));
         }
     }
@@ -1521,6 +1649,15 @@ fn ppm_to_permille(delta_ppm: i64) -> i64 {
 }
 
 /// 本节拍里每一项非零代价的原因。
+/// 报告里画面槽位的标识：镜头 id 或图片 id（U24，D92）。
+fn visual_label(vis: &Visual) -> String {
+    match (&vis.shot, &vis.image) {
+        (Some(s), _) => s.as_str().to_string(),
+        (_, Some(m)) => m.as_str().to_string(),
+        _ => "?".to_string(),
+    }
+}
+
 fn reasons(p: &Project, pl: &BeatPlacement) -> Vec<String> {
     let b = &p.beats[&pl.id];
     let mut out = Vec::new();
@@ -1564,19 +1701,19 @@ fn reasons(p: &Project, pl: &BeatPlacement) -> Vec<String> {
         match vp.fill {
             FillKind::Retime => out.push(format!(
                 "visual[{i}] {} 慢放 {}：素材 {} 撑满 {}",
-                vis.shot,
+                visual_label(vis),
                 percent_text(permille(vp.retime_extra(), vp.src_len)),
                 human(vp.src_len),
                 human(vp.rec_len)
             )),
             FillKind::Short => out.push(format!(
                 "visual[{i}] {} 慢放到上限 {MAX_RETIME_PERCENT}% 仍缺 {}",
-                vis.shot,
+                visual_label(vis),
                 human(vp.missing)
             )),
             FillKind::Fixed if vp.missing > Tick::ZERO => out.push(format!(
                 "visual[{i}] {} 固定长度超出素材 {}",
-                vis.shot,
+                visual_label(vis),
                 human(vp.missing)
             )),
             FillKind::Exact | FillKind::Cut | FillKind::Fixed => {}
@@ -2938,6 +3075,115 @@ mod tests {
         );
         assert_eq!(out.files[REPORT], direct.files[REPORT], "报告须逐字节相同");
         assert!(warning_codes(&out).is_empty(), "无漂移时不应有警告");
+    }
+
+    // ---- U24：图片进时间线 ----
+
+    /// 图片库（U24 夹具）：两张图，第二张只供冻结后改引用用。
+    const U24_IMAGES: &str = "images:\n  \"img:factory\":\n    src: media/pixabay/factory.jpg\n    desc: {景别: 远, 主体: 工厂, 动作: 静止, 环境: 黄昏}\n    authorized: true\n  \"img:other\":\n    src: media/pixabay/other.jpg\n    desc: {景别: 近, 主体: 机器, 动作: 运转, 环境: 车间}\n    authorized: true\n";
+
+    /// 内存夹具：min_explainer + 图片库（不落盘）。
+    fn image_src() -> SourceSet {
+        let mut src = SourceSet::read_dir(&min_explainer_path()).unwrap();
+        src.insert("media/images.yaml", U24_IMAGES.to_string());
+        src
+    }
+
+    /// 时间线里 src 等于给定值的片段（V1/V2/A1/A2 全找）。
+    fn clip_with_src(timeline: &Value, src: &str) -> Value {
+        let tracks = timeline["tracks"].as_object().unwrap();
+        for (_, clips) in tracks {
+            for c in clips.as_array().unwrap() {
+                if c["src"].as_str() == Some(src) {
+                    return c.clone();
+                }
+            }
+        }
+        panic!("时间线里找不到 src={src} 的片段：{timeline}");
+    }
+
+    #[test]
+    fn image_visual_fills_voice_beat_like_video() {
+        // U24，D91/D92：S2.b1 的 B-roll 换成 fill 图片——填满旁白节拍，
+        // 总长与直接用视频时一致，不报 visual_shortfall。
+        let base = SourceSet::read_dir(&min_explainer_path()).unwrap();
+        let direct = compile(&base).unwrap();
+        let mut src = image_src();
+        let content = src.get("content.yaml").unwrap().replace(
+            "{shot: \"shot:B.2\", role: b-roll, fit: fill, from: \"n:S2.1.w5\"}",
+            "{image: img:factory, role: b-roll, fit: fill, from: \"n:S2.1.w5\"}",
+        );
+        src.insert("content.yaml", content);
+        let out = compile(&src).unwrap();
+        assert_eq!(out.status, direct.status);
+        let timeline: Value = serde_json::from_slice(&out.files[TIMELINE]).unwrap();
+        let direct_timeline: Value = serde_json::from_slice(&direct.files[TIMELINE]).unwrap();
+        assert_eq!(timeline["duration"], direct_timeline["duration"]);
+        let clip = clip_with_src(&timeline, "media/pixabay/factory.jpg");
+        assert_eq!(clip["src_in"], json!(0));
+        // 图片窗口恒为整图：src_len == rec_len（源内长度等于时间线长度）。
+        assert_eq!(
+            clip["src_out"].as_i64().unwrap() - clip["src_in"].as_i64().unwrap(),
+            clip["rec_out"].as_i64().unwrap() - clip["rec_in"].as_i64().unwrap()
+        );
+        assert!(!warning_codes(&out).contains(&"visual_shortfall".to_string()));
+    }
+
+    #[test]
+    fn image_fixed_visual_holds_its_len() {
+        // U24，D91：fixed 图片按槽位 len 持有 3s（src_len = rec_len = 3s，
+        // src_in = 0），不报 shortfall。
+        let mut src = image_src();
+        let content = src.get("content.yaml").unwrap().replace(
+            "{shot: \"shot:B.3\", role: b-roll, fit: fill}",
+            "{image: img:factory, role: b-roll, fit: fixed, len: 3s}",
+        );
+        src.insert("content.yaml", content);
+        let out = compile(&src).unwrap();
+        let timeline: Value = serde_json::from_slice(&out.files[TIMELINE]).unwrap();
+        let clip = clip_with_src(&timeline, "media/pixabay/factory.jpg");
+        // 时长单位是 flicks（t() 直接出数字）：3s = 3 × 705600000。
+        let three_secs = 3 * 705_600_000_i64;
+        assert_eq!(clip["src_in"], json!(0));
+        assert_eq!(clip["src_out"], json!(three_secs));
+        assert_eq!(
+            clip["rec_out"].as_i64().unwrap() - clip["rec_in"].as_i64().unwrap(),
+            three_secs
+        );
+        assert!(!warning_codes(&out).contains(&"visual_shortfall".to_string()));
+    }
+
+    #[test]
+    fn frozen_image_visual_warns_on_changed_ref() {
+        // U24，D92：冻结段里的图片槽位改指另一张图 → frozen_visual_changed，
+        // 画面仍以冻结快照为准（警告码与视频同一对）。
+        let dir = fixture_copy("u24-frozen-image");
+        std::fs::write(dir.join("media/images.yaml"), U24_IMAGES).unwrap();
+        let content = std::fs::read_to_string(dir.join("content.yaml"))
+            .unwrap()
+            .replace(
+                "{shot: \"shot:B.2\", role: b-roll, fit: fill, from: \"n:S2.1.w5\"}",
+                "{image: img:factory, role: b-roll, fit: fill, from: \"n:S2.1.w5\"}",
+            );
+        std::fs::write(dir.join("content.yaml"), content).unwrap();
+        freeze_s2(&dir);
+        let content = std::fs::read_to_string(dir.join("content.yaml"))
+            .unwrap()
+            .replace(
+                "{image: img:factory, role: b-roll, fit: fill, from: \"n:S2.1.w5\"}",
+                "{image: img:other, role: b-roll, fit: fill, from: \"n:S2.1.w5\"}",
+            );
+        std::fs::write(dir.join("content.yaml"), content).unwrap();
+        let out = compile(&SourceSet::read_dir(&dir).unwrap()).unwrap();
+        assert!(
+            warning_codes(&out).contains(&"frozen_visual_changed".to_string()),
+            "改引用须报 frozen_visual_changed：{:?}",
+            warnings_of(&out)
+        );
+        let timeline: Value = serde_json::from_slice(&out.files[TIMELINE]).unwrap();
+        // 画面仍以冻结快照为准：时间线里仍是 factory.jpg。
+        let _ = clip_with_src(&timeline, "media/pixabay/factory.jpg");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! 把 `generators.yaml` 里已 commit 的库查找条目锁定：跑反向检查，通过/警告后
 //! 写 `locks/generate.lock.json`、把条目 `lock_ref` 写成指针、删占位卡，
 //! 并把 `{gen:}` 引用写进 `content.yaml` 对应槽位（D88 写侧：锁定成功时写，
-//! 锁与引用同一刻成立，写完后 load 立即可解析；image 不写引用，见 U24）。
+//! 锁与引用同一刻成立，写完后 load 立即可解析；image 引用照常写，见 U24/D95）。
 //!
 //! 五步管线的第④步（锁定）与第⑤步（入库登记）之间的一步：propose/commit 只写
 //! 意图（`generators.yaml` + 占位卡，不写锁，D22），本命令是唯一写
@@ -24,7 +24,7 @@ use std::process::ExitCode;
 
 use core_collab::gen_ref::write_gen_ref;
 use core_collab::generate::{self, LockCheck, LockRecord, ProvenanceSnapshot};
-use core_model::{BeatId, ImageId, Music, MusicId, Project, SectionId, ShotId};
+use core_model::{BeatId, Fit, ImageId, Music, MusicId, Project, SectionId, ShotId};
 use core_store::{
     entry_hash, load_for_execute, write_edited, write_generate_lock, LibraryEntry, SourceSet,
 };
@@ -330,6 +330,24 @@ fn decide(
                         "段落 {sid} 已冻结：锁定后引用写不进 content.yaml，先解冻再执行"
                     ),
                 };
+            }
+        }
+    }
+    // D95：image + rigid 槽位拒绝锁定——图片没有天然时长，rigid 不适用；
+    // 改 fit: fixed + len 或 fit: fill。
+    if kind == "image" {
+        if let Some((beat, rest)) = slot.split_once(".visual[") {
+            if let (Ok(bid), Some(idx)) = (
+                BeatId::parse(beat),
+                rest.strip_suffix(']').and_then(|n| n.parse::<usize>().ok()),
+            ) {
+                if let Some(vis) = p.beats.get(&bid).and_then(|b| b.visual.get(idx)) {
+                    if vis.fit == Fit::Rigid {
+                        let note =
+                            "图片没有天然时长，fit: rigid 不适用，改 fit: fixed + len 或 fit: fill";
+                        return refused(refused_check(kind, note), note);
+                    }
+                }
             }
         }
     }
@@ -802,42 +820,34 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                         gens_changed = true;
                     }
                 }
-                // D88：锁定成功后把 `{gen:}` 引用写进 content.yaml 对应槽位。
-                // image 不写（U24：图片进时间线未接线）；引用写失败不影响锁本身，
-                // reason 写明。
-                let ref_note = if kind == "image" {
-                    "（图片进时间线未接线（U24），引用暂不写入 content.yaml）".to_string()
-                } else {
-                    match &content_text {
-                        None => "（content.yaml 读不到，引用未写入）".to_string(),
-                        Some(text) => {
-                            let beats = section_beats_of_slot(&p, &slot);
-                            match write_gen_ref(text, &kind, &slot, &entry_id, &beats) {
-                                Ok((new_text, replaced)) => {
-                                    // 旧 shot/cue 记进条目 `replaced`（地址 → 旧 id）。
-                                    if !replaced.is_empty() {
-                                        let mut rep = YamlMapping::new();
-                                        for (addr, old) in &replaced {
-                                            rep.insert(
-                                                yaml_key(addr),
-                                                YamlValue::String(old.clone()),
-                                            );
-                                        }
-                                        let entry = root
-                                            .get_mut("generators")
-                                            .and_then(|v| v.as_sequence_mut())
-                                            .and_then(|s| s.get_mut(i))
-                                            .and_then(|v| v.as_mapping_mut())
-                                            .expect("已校验过条目是映射");
-                                        entry.insert(yaml_key("replaced"), YamlValue::Mapping(rep));
-                                        gens_changed = true;
+                // D88/D95：锁定成功后把 `{gen:}` 引用写进 content.yaml 对应槽位
+                // （image 与 video 同款；引用写失败不影响锁本身，reason 写明）。
+                let ref_note = match &content_text {
+                    None => "（content.yaml 读不到，引用未写入）".to_string(),
+                    Some(text) => {
+                        let beats = section_beats_of_slot(&p, &slot);
+                        match write_gen_ref(text, &kind, &slot, &entry_id, &beats) {
+                            Ok((new_text, replaced)) => {
+                                // 旧 shot/image/cue 记进条目 `replaced`（地址 → 旧 id）。
+                                if !replaced.is_empty() {
+                                    let mut rep = YamlMapping::new();
+                                    for (addr, old) in &replaced {
+                                        rep.insert(yaml_key(addr), YamlValue::String(old.clone()));
                                     }
-                                    content_text = Some(new_text);
-                                    content_changed = true;
-                                    format!("，引用已写入 {slot}")
+                                    let entry = root
+                                        .get_mut("generators")
+                                        .and_then(|v| v.as_sequence_mut())
+                                        .and_then(|s| s.get_mut(i))
+                                        .and_then(|v| v.as_mapping_mut())
+                                        .expect("已校验过条目是映射");
+                                    entry.insert(yaml_key("replaced"), YamlValue::Mapping(rep));
+                                    gens_changed = true;
                                 }
-                                Err(e) => format!("（引用未写入：{e}）"),
+                                content_text = Some(new_text);
+                                content_changed = true;
+                                format!("，引用已写入 {slot}")
                             }
+                            Err(e) => format!("（引用未写入：{e}）"),
                         }
                     }
                 };
@@ -986,6 +996,46 @@ mod tests {
         assert!(parse_min_duration_secs("abc").is_err());
         assert!(parse_min_duration_secs("120-30").is_err());
         assert!(parse_min_duration_secs("-5").is_err());
+    }
+
+    #[test]
+    fn image_rigid_slot_is_refused_at_decide() {
+        // U24，D95：image + rigid 槽位在锁定决策时拒绝（锁定的最后一道门；
+        // load 也会拒绝 rigid 图片，这里是 decide 层的独立守卫）。
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../golden/fixtures/min_explainer");
+        let src = core_store::SourceSet::read_dir(&dir).unwrap();
+        let mut p = core_store::load(&src).unwrap();
+        // 内存里把 S2.b1.visual[1] 改成 rigid 图片（load 本身不允许这么写，
+        // 所以直接改内存里的 Project，不走 load）。
+        let bid = core_model::BeatId::parse("S2.b1").unwrap();
+        let vis = &mut p.beats.get_mut(&bid).unwrap().visual[1];
+        vis.shot = None;
+        vis.image = Some(core_model::ImageId::parse("img:factory").unwrap());
+        vis.fit = core_model::Fit::Rigid;
+        let mut entry = YamlMapping::new();
+        for (k, v) in [
+            ("id", "gen:img.S2.1"),
+            ("kind", "image"),
+            ("status", "library_hit"),
+            ("candidate", "img:factory"),
+            ("fingerprint", "lib-image:0000000000000000"),
+            ("package", "lib-image"),
+            ("slot", "S2.b1.visual[1]"),
+        ] {
+            entry.insert(yaml_key(k), YamlValue::String(v.to_string()));
+        }
+        entry.insert(yaml_key("pick"), YamlValue::Number(1.into()));
+        let d = decide(&entry, &[], &p, "test");
+        match d {
+            Decision::Refused {
+                placeholder_reason, ..
+            } => assert!(
+                placeholder_reason.contains("fit: rigid 不适用"),
+                "{placeholder_reason}"
+            ),
+            other => panic!("rigid 图片槽位应拒绝锁定，得到了 {other:?}"),
+        }
     }
 
     #[test]

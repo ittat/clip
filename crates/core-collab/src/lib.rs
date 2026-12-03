@@ -2984,6 +2984,16 @@ fn apply_one(p: &Project, files: &mut Files, op: &Op, by: &str, k: usize) -> Res
             if idx >= p.beats[&bid].visual.len() {
                 return Err(rej(k, "invalid", format!("{bid} 没有 visual[{idx}]"), None));
             }
+            // D92：Trim 拒绝图片槽位——静帧没有媒体窗口可修整；改时长用
+            // fit: fixed + len。
+            if p.beats[&bid].visual[idx].image.is_some() {
+                return Err(rej(
+                    k,
+                    "invalid",
+                    format!("{target} 是图片槽位：静帧没有媒体窗口可修整"),
+                    Some("改时长用 fit: fixed + len"),
+                ));
+            }
             let want_cut_in = match edge.as_str() {
                 "in" => true,
                 "out" => false,
@@ -5181,7 +5191,7 @@ mod tests {
         let beat = &after.beats[&bid];
         assert_eq!(beat.voice.as_ref().unwrap().narration.as_str(), "n:S2.2");
         assert_eq!(beat.visual.len(), 1);
-        assert_eq!(beat.visual[0].shot.as_str(), "shot:B.3");
+        assert_eq!(beat.visual[0].shot.as_ref().unwrap().as_str(), "shot:B.3");
         assert_eq!(beat.visual[0].role, Role::ARoll);
         assert_eq!(beat.visual[0].fit, Fit::Fill);
         assert_eq!(beat.pause.after, parse_duration("0.4s", None).unwrap());

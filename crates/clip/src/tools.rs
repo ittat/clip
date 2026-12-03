@@ -132,7 +132,11 @@ pub fn used_shots(project: &Project) -> BTreeSet<String> {
     project
         .beats
         .values()
-        .flat_map(|b| b.visual.iter().map(|v| v.shot.as_str().to_string()))
+        .flat_map(|b| {
+            b.visual
+                .iter()
+                .filter_map(|v| v.shot.as_ref().map(|s| s.as_str().to_string()))
+        })
         .collect()
 }
 

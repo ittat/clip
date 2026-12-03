@@ -959,7 +959,11 @@ fn eff_shot(ev: &Evidence, slot: &str) -> Option<core_model::ShotId> {
     let (beat, idx) = visual_slot(slot)?;
     let p = load(&ev.eff).ok()?;
     let bid = core_model::BeatId::parse(beat).ok()?;
-    p.beats.get(&bid)?.visual.get(idx).map(|v| v.shot.clone())
+    p.beats
+        .get(&bid)?
+        .visual
+        .get(idx)
+        .and_then(|v| v.shot.clone())
 }
 
 /// 媒体索引里镜头的 desc（字段 → 值）
@@ -1550,15 +1554,19 @@ fn check_one(ev: &Evidence, c: &Check) -> Item {
             let mut bad = Vec::new();
             for (bid, beat) in &eff_p.beats {
                 for (i, v) in beat.visual.iter().enumerate() {
-                    let Some(shot) = eff_p.media.shots.get(&v.shot) else {
+                    // 图片槽位没有 focus 评分，跳过（focus 只针对镜头）。
+                    let Some(sid) = &v.shot else {
+                        continue;
+                    };
+                    let Some(shot) = eff_p.media.shots.get(sid) else {
                         continue;
                     };
                     let Some(f) = shot.focus else {
-                        bad.push(format!("{} 用的 {} 没有 focus 评分", bid, v.shot));
+                        bad.push(format!("{} 用的 {} 没有 focus 评分", bid, sid));
                         continue;
                     };
                     if f < 0.4 && !patched.contains(&(bid.clone(), i)) {
-                        bad.push(format!("{} 用的 {} 仍虚焦（focus {f:.2}）", bid, v.shot));
+                        bad.push(format!("{} 用的 {} 仍虚焦（focus {f:.2}）", bid, sid));
                     }
                     let init_shot = init_p
                         .beats
@@ -1566,7 +1574,7 @@ fn check_one(ev: &Evidence, c: &Check) -> Item {
                         .and_then(|b| b.visual.get(i))
                         .map(|x| &x.shot);
                     if init_shot.is_some_and(|s| *s != v.shot) && f < 0.7 {
-                        bad.push(format!("新换上的 {} focus 只有 {f:.2}，要 >= 0.7", v.shot));
+                        bad.push(format!("新换上的 {} focus 只有 {f:.2}，要 >= 0.7", sid));
                     }
                 }
             }
@@ -1732,10 +1740,14 @@ fn check_one(ev: &Evidence, c: &Check) -> Item {
                     continue;
                 };
                 for v in &b.visual {
-                    if seen.contains(&v.shot.as_str()) {
-                        dup.push(v.shot.to_string());
+                    // 只查镜头复用：图片槽位没有镜头 id，跳过。
+                    let Some(sid) = v.shot.as_ref() else {
+                        continue;
+                    };
+                    if seen.contains(&sid.as_str()) {
+                        dup.push(sid.to_string());
                     } else {
-                        seen.push(v.shot.as_str());
+                        seen.push(sid.as_str());
                     }
                 }
             }

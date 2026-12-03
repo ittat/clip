@@ -2,6 +2,10 @@
 //!
 //! 入口 `write_gen_ref(content_text, kind, slot, gen_id, section_beats)`：
 //! - visual：slot `S2.b1.visual[0]` → 该槽位行内映射里 `shot:` 原位换成 `gen:`。
+//! - image（U24，D95）：同款行编辑，槽位行内映射里 `image:` 原位换成 `gen:`。
+//!   两种 visual 臂的旧键都以槽位现有的键为准：槽位现写 `shot:` 还是 `image:`，
+//!   都原位换成 `gen:`（kind 只决定 gen 指向镜头还是图片，不决定旧键；
+//!   换掉的是槽位当前内容，见 D89 的取代口径）。
 //! - music：slot `S2` → 该段落（`section_beats` 给出的节拍顺序）全部带 music 的
 //!   节拍，各自 `cue:` 原位换成 `gen:`。
 //!
@@ -9,9 +13,8 @@
 //! 行内注释与未改动的键原样保留（yedit 行编辑）；写完后函数内自验——重读改后文本确认
 //! 目标槽位确为该 gen id，否则报错、不写盘（调用方收到 Err 就不写盘）。
 //!
-//! 调用方约束（D88）：image 不调本函数（U24：visual 的 `{gen:}` 只接受锁向 video
-//! 镜头的引用，图片进时间线未接线）；冻结检查也不在这里——调用方（`clip execute`）
-//! 在锁定决策时查 `Project.frozen`，music 不冻结、visual 冻结段整条跳过。
+//! 调用方约束（D88）：冻结检查不在这里——调用方（`clip execute`）在锁定决策时查
+//! `Project.frozen`，music 不冻结、visual 冻结段整条跳过。
 
 use std::collections::BTreeMap;
 
@@ -32,7 +35,9 @@ pub fn write_gen_ref(
     let mut d = Doc::parse(content_text);
     let mut replaced: BTreeMap<String, String> = BTreeMap::new();
     match kind {
-        "video" => {
+        // U24，D95：visual/image 两臂同款行编辑——旧键以槽位现有的为准
+        // （`shot:` 或 `image:`，见 `write_visual_ref`）。
+        "video" | "image" => {
             let (beat, idx) = visual_target(slot).ok_or_else(|| {
                 format!("slot `{slot}` 不是节拍 visual 槽位（应形如 S2.b1.visual[0]）")
             })?;
@@ -74,6 +79,10 @@ fn replace_key_in_map(
     Ok((format_map(&m), old))
 }
 
+/// visual 槽位行内映射里把现有的 `shot:` 或 `image:`（或已有的 `gen:`）
+/// 原位换成 `gen:`，返回旧 id。旧键以槽位现有的为准：有 `shot:` 用 `shot:`，
+/// 只有 `image:` 用 `image:`，只有 `gen:` 时换 gen 本身（重写引用）；
+/// `shot:` 与 `image:` 混写、或三者都没有时拒绝，不猜。
 fn write_visual_ref(
     d: &mut Doc,
     beat: &str,
@@ -89,7 +98,25 @@ fn write_visual_ref(
     let j = *items
         .get(idx)
         .ok_or_else(|| format!("{beat} 没有 visual[{idx}]"))?;
-    let (new_inline, old) = replace_key_in_map(&d.item_value(j), "shot", gen_id)?;
+    let inline = d.item_value(j);
+    let m = parse_map(&inline).ok_or_else(|| "槽位不是行内写法 {a: b}，请手动修改".to_string())?;
+    let has = |k: &str| m.iter().any(|(key, _)| unquote(key) == k);
+    let (has_shot, has_image, has_gen) = (has("shot"), has("image"), has("gen"));
+    if has_shot && has_image {
+        return Err("槽位同时写了 shot: 与 image:，只能写一个".to_string());
+    }
+    // 只有 gen 时传 "shot"：replace_key_in_map 里 has_old 为假、has_gen 为真，
+    // 定位到 gen 键原位替换（重写引用）。
+    let old_key = if has_shot {
+        "shot"
+    } else if has_image {
+        "image"
+    } else if has_gen {
+        "shot"
+    } else {
+        return Err("槽位须写 shot:、image: 或 gen: 之一".to_string());
+    };
+    let (new_inline, old) = replace_key_in_map(&inline, old_key, gen_id)?;
     d.set_item(j, &new_inline);
     replaced.insert(slot.to_string(), old);
     Ok(())
@@ -133,7 +160,8 @@ fn verify_gen_ref(
 ) -> Result<(), String> {
     let d = Doc::parse(text);
     match kind {
-        "video" => {
+        // U24，D95：image 的自验与 video 同款（同一槽位形状）。
+        "video" | "image" => {
             let (beat, idx) =
                 visual_target(slot).ok_or_else(|| format!("slot `{slot}` 不是节拍 visual 槽位"))?;
             let vi = d
@@ -327,7 +355,63 @@ mod tests {
     #[test]
     fn unknown_kind_is_rejected() {
         let err =
-            write_gen_ref(CONTENT, "image", "S2.b1.visual[1]", "gen:img.S2.1", &[]).unwrap_err();
+            write_gen_ref(CONTENT, "audio", "S2.b1.visual[1]", "gen:aud.S2.1", &[]).unwrap_err();
         assert!(err.contains("没有 content.yaml 槽位"), "{err}");
+    }
+
+    #[test]
+    fn image_replaces_image_in_place() {
+        // U24，D95：image 臂与 video 同款行编辑——`image:` 原位换成 `gen:`，
+        // replaced 记旧图片 id。
+        const IMAGE_CONTENT: &str = r#"beats:
+  S2.b1:
+    visual:
+      - {image: img:factory, role: b-roll, fit: fill}
+    pause: {after: 0.4s, flex: 0.2s..0.8s}
+"#;
+        let (text, replaced) = write_gen_ref(
+            IMAGE_CONTENT,
+            "image",
+            "S2.b1.visual[0]",
+            "gen:img.S2.1",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            replaced.get("S2.b1.visual[0]").map(String::as_str),
+            Some("img:factory")
+        );
+        assert!(
+            text.contains("{gen: \"gen:img.S2.1\", role: b-roll, fit: fill}"),
+            "{text}"
+        );
+        // video 臂写图片槽位也照常写（换掉的是槽位当前内容，不论旧键是哪个）。
+        let (text, replaced) = write_gen_ref(
+            IMAGE_CONTENT,
+            "video",
+            "S2.b1.visual[0]",
+            "gen:vid.S2.1",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            replaced.get("S2.b1.visual[0]").map(String::as_str),
+            Some("img:factory")
+        );
+        assert!(
+            text.contains("{gen: \"gen:vid.S2.1\", role: b-roll, fit: fill}"),
+            "{text}"
+        );
+        // image 臂写镜头槽位也照常写（旧键 shot: 原位换成 gen:）。
+        let (text, replaced) =
+            write_gen_ref(CONTENT, "image", "S2.b1.visual[1]", "gen:img.S2.1", &[]).unwrap();
+        assert_eq!(
+            replaced.get("S2.b1.visual[1]").map(String::as_str),
+            Some("shot:B.2")
+        );
+        assert!(
+            text.contains("{gen: \"gen:img.S2.1\", role: b-roll, fit: fill, from: \"n:S2.1.w5\"}"),
+            "{text}"
+        );
     }
 }

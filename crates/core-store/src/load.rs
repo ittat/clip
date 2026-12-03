@@ -199,9 +199,12 @@ mod raw {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct Visual {
-        /// 直接写的镜头 id（U4 前的唯一写法）；与 `gen` 二选一。
+        /// 直接写的镜头 id（U4 前的唯一写法）；与 `gen` / `image` 三选一。
         #[serde(default)]
         pub shot: Option<String>,
+        /// 直接写的图片 id（U24，D90）；与 `shot` / `gen` 三选一。
+        #[serde(default)]
+        pub image: Option<String>,
         /// `{gen:}` 引用（U4）：已锁定的生成素材，如 `gen:vid.S2.2`。
         /// 解析时按 `generators.yaml` 条目的 `lock_ref` 找到锁记录，再由锁记录的
         /// `entry_ref` 找到库条目；模型里仍是 `ShotId`，不另造编译路径。
@@ -661,18 +664,32 @@ fn read_gen_candidates(src: &SourceSet) -> BTreeMap<String, String> {
 
 /// Skip 模式的结构占位镜头：候选条目可用就用它（就是将要锁定的那条），
 /// 否则取库里第一条（BTreeMap 顺序，确定）；库是空的返回 None（槽位留不住）。
-fn stand_in_shot(candidate: Option<&String>, media: &Media) -> Option<ShotId> {
+/// Skip 模式的结构占位画面（U24，D90）：候选是图片 id 时填图片、是镜头 id
+/// 时填镜头；候选不可用时取库里第一条（先镜头、再图片）；两库都空才删槽位。
+/// 只保结构，不保内容（execute 的 stand_in_shot 同口径）。
+fn stand_in_visual(candidate: Option<&String>, media: &Media) -> (Option<ShotId>, Option<ImageId>) {
     if let Some(c) = candidate {
+        if let Ok(id) = ImageId::parse(c) {
+            if media.images.contains_key(&id) {
+                return (None, Some(id));
+            }
+        }
         if let Ok(id) = ShotId::parse(c) {
             if media.shots.contains_key(&id) {
-                return Some(id);
+                return (Some(id), None);
             }
         }
     }
-    media.shots.keys().next().cloned()
+    if let Some(s) = media.shots.keys().next() {
+        return (Some(s.clone()), None);
+    }
+    if let Some(i) = media.images.keys().next() {
+        return (None, Some(i.clone()));
+    }
+    (None, None)
 }
 
-/// Skip 模式的结构占位配乐（同 `stand_in_shot` 的口径）。
+/// Skip 模式的结构占位配乐（同 `stand_in_visual` 的口径）。
 fn stand_in_music(candidate: Option<&String>, media: &Media) -> Option<MusicId> {
     if let Some(c) = candidate {
         if let Ok(id) = MusicId::parse(c) {
@@ -870,43 +887,47 @@ fn resolve_gen_entry(
         );
         return None;
     };
-    // 槽位定库表：visual 只查 shots，music 只查 music；id 类型不对
-    // （如 visual 槽位锁的是图片 `img:…`）直接报清，不猜、不混。
+    // 槽位定库表：visual 查 shots 或 images（U24，D90：按锁记录 `entry_ref`
+    // 的 id 前缀分辨——`shot:…` 是镜头，`img:…` 是图片；前缀是 id 命名空间
+    // 本身，不猜），music 只查 music；id 类型不对直接报清，不猜、不混。
     let entry = match slot {
-        GenSlot::Visual => match ShotId::parse(entry_ref) {
-            Ok(id) => match media.shots.get(&id) {
-                Some(shot) => LibraryEntry::Video(shot),
-                None => {
-                    cx.err(
-                        file,
-                        at,
-                        format!("gen 引用 {gen_id} 锁定的库条目 {entry_ref} 已不在库里"),
-                        Some("重新 Generate 挑选，或把槽位改回其他镜头"),
-                    );
-                    return None;
+        GenSlot::Visual => {
+            if let Ok(id) = ShotId::parse(entry_ref) {
+                match media.shots.get(&id) {
+                    Some(shot) => LibraryEntry::Video(shot),
+                    None => {
+                        cx.err(
+                            file,
+                            at,
+                            format!("gen 引用 {gen_id} 锁定的库条目 {entry_ref} 已不在库里"),
+                            Some("重新 Generate 挑选，或把槽位改回其他镜头"),
+                        );
+                        return None;
+                    }
                 }
-            },
-            Err(_) => {
-                if entry_ref.starts_with("img:") {
-                    cx.err(
-                        file,
-                        at,
-                        format!(
-                            "gen 引用 {gen_id} 锁的是图片条目 {entry_ref}，visual 槽位只接受镜头（shot:…）——图片进时间线暂未接线（见 U24）"
-                        ),
-                        Some("改用视频镜头，或等图片进时间线接线"),
-                    );
-                } else {
-                    cx.err(
-                        file,
-                        at,
-                        format!("gen 引用 {gen_id} 锁定的条目 {entry_ref} 不是镜头 id"),
-                        Some("检查锁记录的 entry_ref"),
-                    );
+            } else if let Ok(id) = ImageId::parse(entry_ref) {
+                match media.images.get(&id) {
+                    Some(img) => LibraryEntry::Image(img),
+                    None => {
+                        cx.err(
+                            file,
+                            at,
+                            format!("gen 引用 {gen_id} 锁定的库条目 {entry_ref} 已不在库里"),
+                            Some("重新 Generate 挑选，或把槽位改回其他图片"),
+                        );
+                        return None;
+                    }
                 }
+            } else {
+                cx.err(
+                    file,
+                    at,
+                    format!("gen 引用 {gen_id} 锁定的条目 {entry_ref} 不是镜头 id 也不是图片 id"),
+                    Some("检查锁记录的 entry_ref"),
+                );
                 return None;
             }
-        },
+        }
         GenSlot::Music => match MusicId::parse(entry_ref) {
             Ok(id) => match media.music.get(&id) {
                 Some(m) => LibraryEntry::Music(m),
@@ -1666,62 +1687,103 @@ fn build_beats(
         let mut visual = Vec::new();
         for (i, v) in b.visual.iter().enumerate() {
             let at = format!("{p}.visual[{i}]");
-            // U4：visual 槽位写 `shot:` 或 `{gen:}`，二选一（混写拒绝，不猜）。
-            // `{gen:}` 解析出的就是 ShotId，走与直接写 shot 完全相同的下游路径。
-            let shot = match (gen_mode, &v.shot, &v.gen) {
-                (GenMode::Skip(_), Some(s), _) => cx.id(F, &format!("{at}.shot"), ShotId::parse(s)),
-                (GenMode::Skip(cands), None, Some(g)) => stand_in_shot(cands.get(g), media),
-                (GenMode::Skip(_), None, None) => continue,
-                (GenMode::Resolve(t), None, Some(g)) => {
-                    let gat = format!("{at}.gen");
-                    match resolve_gen_entry(cx, F, &gat, g, t, media, GenSlot::Visual) {
-                        // 已验证：entry_ref 是镜头 id 且在库里，parse 不会失败。
-                        Some(entry_ref) => ShotId::parse(&entry_ref).ok(),
-                        None => None,
+            // U4/D90：visual 槽位写 `shot:`、`image:`、`{gen:}` 三选一（混写拒绝，不猜）。
+            // `{gen:}` 解析出的就是真实 id（镜头或图片，按锁记录 entry_ref 前缀分辨），
+            // 走与直接写完全相同的下游路径。
+            let (shot, image): (Option<ShotId>, Option<ImageId>) =
+                match (gen_mode, &v.shot, &v.image, &v.gen) {
+                    (GenMode::Skip(_), Some(s), _, _) => {
+                        (cx.id(F, &format!("{at}.shot"), ShotId::parse(s)), None)
                     }
-                }
-                (_, Some(s), None) => cx.id(F, &format!("{at}.shot"), ShotId::parse(s)),
-                (_, Some(_), Some(_)) => {
-                    cx.err(
-                        F,
-                        &at,
-                        "visual 槽位同时写了 shot: 与 gen:，只能写一个",
-                        Some("只留一个，另一个删掉"),
-                    );
-                    None
-                }
-                (_, None, None) => {
-                    cx.err(
-                        F,
-                        &at,
-                        "visual 槽位须写 shot: 或 gen: 之一",
-                        Some("直接写 shot:，或写 {gen:} 引用已锁定的生成素材"),
-                    );
-                    None
-                }
-                (GenMode::Direct, None, Some(g)) => {
-                    // 预扫保证到不了这里（有 gen 键时模式一定是 Resolve 或
-                    // TablesFailed）；真到了就是内部错误，报错不静默。
-                    cx.err(
-                        F,
-                        &at,
-                        format!("gen 引用 {g} 没有对应的解析表（内部错误）"),
-                        None,
-                    );
-                    None
-                }
-                (GenMode::TablesFailed, None, Some(_)) => continue,
-            };
-            let Some(shot) = shot else {
+                    (GenMode::Skip(_), None, Some(m), _) => {
+                        (None, cx.id(F, &format!("{at}.image"), ImageId::parse(m)))
+                    }
+                    (GenMode::Skip(cands), None, None, Some(g)) => {
+                        stand_in_visual(cands.get(g), media)
+                    }
+                    (GenMode::Skip(_), None, None, None) => continue,
+                    (GenMode::Resolve(t), None, None, Some(g)) => {
+                        let gat = format!("{at}.gen");
+                        match resolve_gen_entry(cx, F, &gat, g, t, media, GenSlot::Visual) {
+                            // 已验证：entry_ref 是镜头或图片 id 且在库里，parse 不会失败。
+                            Some(entry_ref) => {
+                                if let Ok(id) = ShotId::parse(&entry_ref) {
+                                    (Some(id), None)
+                                } else {
+                                    (None, ImageId::parse(&entry_ref).ok())
+                                }
+                            }
+                            None => (None, None),
+                        }
+                    }
+                    (_, Some(s), None, None) => {
+                        (cx.id(F, &format!("{at}.shot"), ShotId::parse(s)), None)
+                    }
+                    (_, None, Some(m), None) => {
+                        (None, cx.id(F, &format!("{at}.image"), ImageId::parse(m)))
+                    }
+                    (_, Some(_), _, _) | (_, _, Some(_), Some(_)) => {
+                        cx.err(
+                            F,
+                            &at,
+                            "visual 槽位只能写 shot:、image:、gen: 中的一个",
+                            Some("只留一个，其他删掉"),
+                        );
+                        (None, None)
+                    }
+                    (_, None, None, None) => {
+                        cx.err(
+                            F,
+                            &at,
+                            "visual 槽位须写 shot:、image: 或 gen: 之一",
+                            Some("直接写 shot: 或 image:，或写 {gen:} 引用已锁定的生成素材"),
+                        );
+                        (None, None)
+                    }
+                    (GenMode::Direct, None, None, Some(g)) => {
+                        // 预扫保证到不了这里（有 gen 键时模式一定是 Resolve 或
+                        // TablesFailed）；真到了就是内部错误，报错不静默。
+                        cx.err(
+                            F,
+                            &at,
+                            format!("gen 引用 {g} 没有对应的解析表（内部错误）"),
+                            None,
+                        );
+                        (None, None)
+                    }
+                    (GenMode::TablesFailed, None, None, Some(_)) => continue,
+                };
+            if shot.is_none() && image.is_none() {
                 continue;
-            };
-            if !media.shots.contains_key(&shot) {
-                cx.err(
-                    F,
-                    &at,
-                    format!("镜头 {shot} 不在素材索引中"),
-                    Some("检查 media/index.yaml"),
-                );
+            }
+            if let Some(shot) = &shot {
+                if !media.shots.contains_key(shot) {
+                    cx.err(
+                        F,
+                        &at,
+                        format!("镜头 {shot} 不在素材索引中"),
+                        Some("检查 media/index.yaml"),
+                    );
+                }
+            }
+            if let Some(img) = &image {
+                if !media.images.contains_key(img) {
+                    cx.err(
+                        F,
+                        &at,
+                        format!("图片 {img} 不在图片库中"),
+                        Some("检查 media/images.yaml"),
+                    );
+                } else if media.images[img].authorized == Some(false) {
+                    // D91：授权失效的图片 load 时直接拒绝（图片没有考试要求的
+                    // replace_needed 冲突流程，fail fast 并报清）。
+                    cx.err(
+                        F,
+                        &at,
+                        format!("图片 {img} 已授权失效，不能进时间线"),
+                        Some("换一张已授权的图片，或把该图片从库里去掉"),
+                    );
+                }
             }
             let role = match v.role.as_str() {
                 "a-roll" => Role::ARoll,
@@ -1777,6 +1839,16 @@ fn build_beats(
                     continue;
                 }
             }
+            // D91：图片没有天然时长，rigid 不适用。
+            if image.is_some() && fit == Fit::Rigid {
+                cx.err(
+                    F,
+                    &format!("{at}.fit"),
+                    "图片没有天然时长，fit: rigid 不适用",
+                    Some("改 fit: fixed + len 定时长，或改 fit: fill 跟随节拍"),
+                );
+                continue;
+            }
             let from = match v.from.as_deref() {
                 None => None,
                 Some(s) => {
@@ -1804,6 +1876,7 @@ fn build_beats(
             };
             visual.push(Visual {
                 shot,
+                image,
                 role,
                 fit,
                 from,
@@ -1927,6 +2000,23 @@ fn build_beats(
                 max: Tick::ZERO,
             },
         };
+
+        // D91：一个节拍里没有旁白、没有视频镜头、没有 fixed 长度——只有 fill
+        // 图片时，时长无人定（求解器 body 会是 0，图片会被静默丢掉）→ 拒绝。
+        if voice.is_none()
+            && !visual.is_empty()
+            && visual.iter().all(|v| v.image.is_some())
+            && !visual.iter().any(|v| v.fit == Fit::Fixed)
+        {
+            cx.err(
+                F,
+                &p,
+                format!(
+                    "节拍 {p} 只有图片画面、没有旁白与视频镜头：图片没有天然时长，至少一个图片槽位须用 fit: fixed + len 定时长（或加旁白/视频镜头）"
+                ),
+                Some("给一个图片槽位写 fit: fixed + len，或加旁白/视频镜头"),
+            );
+        }
 
         out.insert(
             id,
@@ -2606,6 +2696,11 @@ mod tests {
         src
     }
 
+    /// 不带 generators.yaml 的图片测试源（直接写 `{image: …}`）。
+    fn image_src(content: &str, images: &str) -> SourceSet {
+        gen_src(content, None, None, Some(images))
+    }
+
     /// 与 `GEN_INDEX` 同值的 `Media`，供 `entry_hash` 用（算锁记录里正确的快照）。
     fn media_for_gen_hash() -> Media {
         let fps = Fps::parse("25").unwrap();
@@ -2704,7 +2799,7 @@ mod tests {
         assert_eq!(b.visual.len(), 1);
         assert_eq!(
             b.visual[0].shot,
-            ShotId::parse("shot:B.2").unwrap(),
+            Some(ShotId::parse("shot:B.2").unwrap()),
             "visual {{gen:}} 应解析成锁定的 shot"
         );
         assert_eq!(b.visual[0].role, Role::ARoll);
@@ -2848,7 +2943,7 @@ mod tests {
         assert!(
             err.0
                 .iter()
-                .any(|e| e.message.contains("同时写了 shot: 与 gen:")),
+                .any(|e| e.message.contains("只能写 shot:、image:、gen: 中的一个")),
             "{err}"
         );
         assert!(
@@ -2860,8 +2955,9 @@ mod tests {
     }
 
     #[test]
-    fn gen_image_entry_in_visual_is_rejected() {
-        let content = "beats:\n  S1.b1:\n    visual:\n      - {gen: \"gen:img.S1.1\", role: a-roll}\n    pause: {after: 1s, flex: 0.5s..2s}\n";
+    fn gen_image_entry_in_visual_resolves_to_image() {
+        // U24，D90：`{gen:}` 锁向图片时解析到图片（不再拒绝）。
+        let content = "beats:\n  S1.b1:\n    visual:\n      - {gen: \"gen:img.S1.1\", role: a-roll, fit: fixed, len: 2s}\n    pause: {after: 1s, flex: 0.5s..2s}\n";
         let gens = "format: 1\ngenerators:\n  - id: gen:img.S1.1\n    kind: image\n    status: library_hit\n    candidate: img:factory\n    lock_ref: locks/generate.lock.json#gen:img.S1.1\nplaceholders: []\n";
         let lock = serde_json::json!({
             "entries": {"gen:img.S1.1": {"entry_ref": "img:factory", "entry_hash": "aaaaaaaaaaaaaaaa"}},
@@ -2870,10 +2966,73 @@ mod tests {
         .to_string();
         let images = "images:\n  \"img:factory\":\n    src: media/pixabay/factory.jpg\n    desc: {景别: 远, 主体: 工厂, 动作: 静止, 环境: 黄昏}\n    authorized: true\n";
         let src = gen_src(content, Some(gens), Some(&lock), Some(images));
-        let err = load(&src).unwrap_err();
+        let p = load(&src).unwrap();
+        let vis = &p.beats[&BeatId::parse("S1.b1").unwrap()].visual[0];
+        assert_eq!(vis.shot, None);
+        assert_eq!(vis.image, Some(ImageId::parse("img:factory").unwrap()));
+        assert_eq!(vis.fit, Fit::Fixed);
+    }
+
+    #[test]
+    fn direct_image_visual_loads_and_rigid_is_rejected() {
+        // U24，D90/D91：槽位可直接写 `{image: img:factory}`；rigid 图片拒绝。
+        let images = "images:\n  \"img:factory\":\n    src: media/pixabay/factory.jpg\n    desc: {景别: 远, 主体: 工厂, 动作: 静止, 环境: 黄昏}\n    authorized: true\n";
+        let direct = "beats:\n  S1.b1:\n    visual:\n      - {image: img:factory, role: b-roll, fit: fixed, len: 2s}\n    pause: {after: 1s, flex: 0.5s..2s}\n";
+        let src = image_src(direct, images);
+        let p = load(&src).unwrap();
+        let vis = &p.beats[&BeatId::parse("S1.b1").unwrap()].visual[0];
+        assert_eq!(vis.image, Some(ImageId::parse("img:factory").unwrap()));
+        let rigid = "beats:\n  S1.b1:\n    visual:\n      - {image: img:factory, role: b-roll, fit: rigid}\n    pause: {after: 1s, flex: 0.5s..2s}\n";
+        let err = load(&image_src(rigid, images)).unwrap_err();
         assert!(
-            err.0.iter().any(|e| e.message.contains("img:factory")
-                && e.message.contains("visual 槽位只接受镜头")),
+            err.0
+                .iter()
+                .any(|e| e.message.contains("fit: rigid 不适用")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn image_only_beat_without_duration_source_is_rejected() {
+        // U24，D91：节拍里只有 fill 图片、没有旁白/视频/fixed 时，时长无人定 → 拒绝。
+        let images = "images:\n  \"img:factory\":\n    src: media/pixabay/factory.jpg\n    desc: {景别: 远, 主体: 工厂, 动作: 静止, 环境: 黄昏}\n    authorized: true\n";
+        let fill_only = "beats:\n  S1.b1:\n    visual:\n      - {image: img:factory, role: b-roll}\n    pause: {after: 1s, flex: 0.5s..2s}\n";
+        let err = load(&image_src(fill_only, images)).unwrap_err();
+        assert!(
+            err.0.iter().any(|e| e.message.contains("只有图片画面")),
+            "{err}"
+        );
+        // 同一节拍给 fixed + len 就放行。
+        let fixed = "beats:\n  S1.b1:\n    visual:\n      - {image: img:factory, role: b-roll, fit: fixed, len: 3s}\n    pause: {after: 1s, flex: 0.5s..2s}\n";
+        let p = load(&image_src(fixed, images)).unwrap();
+        assert_eq!(
+            p.beats[&BeatId::parse("S1.b1").unwrap()].visual[0].fit,
+            Fit::Fixed
+        );
+    }
+
+    #[test]
+    fn unauthorized_image_is_rejected_at_load() {
+        // U24，D91：authorized=false 的图片 load 时直接拒绝。
+        let images = "images:\n  \"img:factory\":\n    src: media/pixabay/factory.jpg\n    desc: {景别: 远, 主体: 工厂, 动作: 静止, 环境: 黄昏}\n    authorized: false\n";
+        let content = "beats:\n  S1.b1:\n    visual:\n      - {image: img:factory, role: b-roll, fit: fixed, len: 2s}\n    pause: {after: 1s, flex: 0.5s..2s}\n";
+        let err = load(&image_src(content, images)).unwrap_err();
+        assert!(
+            err.0.iter().any(|e| e.message.contains("已授权失效")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn visual_shot_and_image_mixed_is_rejected() {
+        // U24，D90：同一槽位同时写 shot: 与 image: 拒绝（三选一）。
+        let images = "images:\n  \"img:factory\":\n    src: media/pixabay/factory.jpg\n    desc: {景别: 远, 主体: 工厂, 动作: 静止, 环境: 黄昏}\n    authorized: true\n";
+        let content = "beats:\n  S1.b1:\n    visual:\n      - {shot: shot:A.1, image: img:factory, role: b-roll}\n    pause: {after: 1s, flex: 0.5s..2s}\n";
+        let err = load(&image_src(content, images)).unwrap_err();
+        assert!(
+            err.0
+                .iter()
+                .any(|e| e.message.contains("只能写 shot:、image:、gen: 中的一个")),
             "{err}"
         );
     }
@@ -2900,7 +3059,7 @@ mod tests {
         let p = load(&src).unwrap();
         assert_eq!(
             p.beats[&beat_id()].visual[0].shot,
-            ShotId::parse("shot:B.2").unwrap(),
+            Some(ShotId::parse("shot:B.2").unwrap()),
             "漂移不阻塞：仍用锁定的旧版引用"
         );
         assert!(
@@ -2966,7 +3125,7 @@ mod tests {
         let p = load_for_execute(&src).unwrap();
         assert_eq!(
             p.beats[&beat_id()].visual[0].shot,
-            ShotId::parse("shot:B.2").unwrap(),
+            Some(ShotId::parse("shot:B.2").unwrap()),
             "占位 id 取候选条目"
         );
         assert_eq!(
@@ -2987,7 +3146,7 @@ mod tests {
         let p = load(&src).unwrap();
         assert_eq!(
             p.beats[&beat_id()].visual[0].shot,
-            ShotId::parse("shot:B.2").unwrap()
+            Some(ShotId::parse("shot:B.2").unwrap())
         );
         assert!(p.warnings.is_empty());
     }

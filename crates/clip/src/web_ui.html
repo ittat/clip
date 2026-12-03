@@ -822,7 +822,7 @@ async function loadCandidates() {
     const frozen = slotFrozen(slot.target);
     const sh = document.createElement('div');
     sh.className = 'slot-head';
-    sh.textContent = slot.target + ' · 当前 ' + slot.visual.shot + '（' + slot.visual.role + '）· 需 ' + fmt(slot.visual.rec_cs) + (frozen ? ' · 已冻结' : '');
+    sh.textContent = slot.target + ' · 当前 ' + (slot.visual.shot || slot.visual.image || '?') + '（' + slot.visual.role + '）· 需 ' + fmt(slot.visual.rec_cs) + (frozen ? ' · 已冻结' : '');
     sh.title = '点击选中这个槽位';
     sh.addEventListener('click', () => {
       selectedSlot = slot.target;
