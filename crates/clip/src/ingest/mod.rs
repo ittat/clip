@@ -22,8 +22,8 @@ use std::time::Duration;
 use serde_json::json;
 
 use self::index::{
-    check_license, check_risk, check_source_platform, derive_risk, IndexEvent, IndexMark,
-    IndexMusic, IndexShot, IndexWord, Provenance,
+    check_license, check_risk, check_source_platform, derive_risk, IndexEvent, IndexImage,
+    IndexMark, IndexMusic, IndexShot, IndexWord, Provenance,
 };
 use self::vectors::{VectorEntry, VectorStore};
 
@@ -401,16 +401,10 @@ fn upload_provenance() -> Provenance {
 ///
 /// 错误分两类（main.rs 按前缀映射退出码）：`输入错误：…` 是用户给的东西
 /// 有问题（文件读不到、无音视频流、label/描述不合法），其余是内部错误。
-pub fn run_ingest(
-    dir: &Path,
-    files: &[PathBuf],
-    opts: &IngestOptions,
-) -> Result<serde_json::Value, String> {
-    if files.is_empty() {
-        return Err("输入错误：没有给入库文件".to_string());
-    }
-    // 1. 工程目录没有 project.yaml 时，用 main.rs 的 INIT_FILES 骨架初始化
-    // （原则 ⑤：骨架只有一个主人，这里不重复写骨架内容）。
+/// 工程目录没有 project.yaml 时，用 main.rs 的 INIT_FILES 骨架初始化
+/// （原则 ⑤：骨架只有一个主人，这里不重复写骨架内容）。
+/// `run_ingest` 与 `run_ingest_images` 共用。
+fn ensure_skeleton(dir: &Path) -> Result<(), String> {
     if !dir.join("project.yaml").exists() {
         for (name, text) in crate::INIT_FILES {
             let path = dir.join(name);
@@ -427,6 +421,18 @@ pub fn run_ingest(
     }
     std::fs::create_dir_all(dir.join("media"))
         .map_err(|e| format!("创建 {} 失败：{e}", dir.join("media").display()))?;
+    Ok(())
+}
+
+pub fn run_ingest(
+    dir: &Path,
+    files: &[PathBuf],
+    opts: &IngestOptions,
+) -> Result<serde_json::Value, String> {
+    if files.is_empty() {
+        return Err("输入错误：没有给入库文件".to_string());
+    }
+    ensure_skeleton(dir)?;
 
     let mut existing = index::read_existing(dir)?;
     let manual_desc = match &opts.desc_file {
@@ -822,6 +828,245 @@ pub fn run_ingest(
         "reused": reused,
         "warnings": warnings,
         "analysis": existing.analysis,
+    }))
+}
+
+/// 图片入库（D98）：`clip ingest-image <DIR> <FILE...>`——给图片入库一条正式命令。
+///
+/// 此前 `clip collect` 只落图片文件 + provenance + sidecar JSON，没有任何命令
+/// 写 `media/images.yaml`（U24 live 的 images.yaml 须手写）；本函数是图片的
+/// 正式入库入口，与 `run_ingest`（视频/音频）平行：
+///
+/// - 文件复制进 `media/<来源子目录>/`（D57 同款：内容哈希去重、同名不同内容改名、
+///   sidecar 定平台与 provenance 行、risk 按 D31 重算）；
+/// - 尺寸用 ffprobe 读宽/高（`probe_image`，图片无时长、不走视频的 `probe`）；
+/// - 描述用 C-M1 已有的 VLM 链路（`describe_image`：同一模型、同一四字段结构、
+///   推理默认关；单图只发一次——3 张相同图是 3 倍 token 买零信息）；
+///   VLM 不可用/失败时 desc 留空并记 warning（与视频同款降级，不中断整批），
+///   缺描述的行不进候选（D71 同款）；
+/// - 行写进 `media/images.yaml`（`index::write_images`，BTreeMap 排序、逐字节确定）；
+///   src→哈希进 index.yaml 的 sources 表、provenance 行合并进 provenance 表
+///   （与视频同款：复用时旧行原样保留，缺失才补）；
+/// - 复用：同一内容哈希已在库里（且有图片行）时复用旧条目、不调 VLM（原则③）；
+///   `--force` 时重描述、重写行；
+/// - risk=unknown 的行照常入库（provenance 如实记），`lookup_images` 默认不返回
+///   unknown（既有口径，不在本函数另设过滤）；
+/// - 向量不写：`clip embed`（`run_embed`）会把 vectors.bin 里非镜头键全清掉，
+///   现在写图片向量会被下一次 `clip embed` 静默删掉；且 `lookup_images` 是纯文本
+///   匹配（D93），向量写了也无人读。图片向量进 vectors.bin 另行定（见 D98 残留）。
+///
+/// 错误分两类（与 `run_ingest` 同款）：`输入错误：…` 是用户给的东西有问题
+/// （空输入、非图片后缀、读不出宽高），其余是内部错误。
+pub fn run_ingest_images(
+    dir: &Path,
+    files: &[PathBuf],
+    opts: &IngestOptions,
+) -> Result<serde_json::Value, String> {
+    if files.is_empty() {
+        return Err("输入错误：没有给入库文件".to_string());
+    }
+    ensure_skeleton(dir)?;
+    let mut existing = index::read_existing(dir)?;
+    let mut images = index::read_images(dir)?;
+    let mut warnings: Vec<String> = Vec::new();
+    let mut vlm_provider = None;
+    if !opts.no_vlm && self::vlm::available() {
+        match self::vlm::VlmProvider::from_env() {
+            Ok(p) => vlm_provider = Some(p),
+            Err(e) => warnings.push(format!("VLM 初始化失败（{e}），描述留空")),
+        }
+    }
+    if !opts.no_vlm && !self::vlm::available() {
+        warnings.push("VLM 不可用（未配置 Magpie 密钥），描述留空".to_string());
+    }
+    let mut vlm_calls = 0usize;
+    let mut used_vlm = false;
+    let mut outcomes: Vec<serde_json::Value> = Vec::new();
+    let mut reused: Vec<String> = Vec::new();
+    let mut seen: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    for file in files {
+        if !seen.insert(file.clone()) {
+            continue; // 同一个文件给两次只跑一次
+        }
+        let ext = file
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !["jpg", "jpeg", "png", "webp"].contains(&ext.as_str()) {
+            return Err(format!(
+                "输入错误：{} 不是图片文件（只支持 jpg/jpeg/png/webp）",
+                file.display()
+            ));
+        }
+        let bytes = std::fs::read(file)
+            .map_err(|e| format!("输入错误：读 {} 失败：{e}", file.display()))?;
+        let hash = fnv_hash_hex(&bytes);
+        let (sidecar_prov, sidecar_warning) = read_sidecar(file)?;
+        if let Some(w) = sidecar_warning {
+            warnings.push(w);
+        }
+        let provenance = sidecar_prov.clone().unwrap_or_else(upload_provenance);
+        let subdir = provenance.source_platform.clone();
+        let orig_name = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("输入错误：文件名不是合法 UTF-8：{}", file.display()))?
+            .to_string();
+        let file_stem = file
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("输入错误：文件名不是合法 UTF-8：{}", file.display()))?
+            .to_string();
+        let media_dir = dir.join("media").join(&subdir);
+        std::fs::create_dir_all(&media_dir)
+            .map_err(|e| format!("创建 {} 失败：{e}", media_dir.display()))?;
+        // 内容寻址去重（D57 同款）：同一内容哈希已在库里且有图片行时复用旧条目。
+        let reuse_src: Option<String> = if opts.force {
+            None
+        } else {
+            existing
+                .sources
+                .iter()
+                .find(|(_, h)| *h == &hash)
+                .map(|(k, _)| k.clone())
+                .filter(|old| images.values().any(|img| &img.src == old))
+        };
+        if let Some(old) = &reuse_src {
+            let new_rel = format!("media/{subdir}/{orig_name}");
+            if old != &new_rel {
+                warnings.push(format!(
+                    "文件内容与已入库的 {old} 相同，复用旧条目，未复制到 {new_rel}"
+                ));
+            }
+        }
+        let mut dest_name = orig_name.clone();
+        let dest = media_dir.join(&dest_name);
+        if reuse_src.is_some() {
+            // 内容已在库里：不复制。
+        } else if dest.exists() {
+            let old =
+                std::fs::read(&dest).map_err(|e| format!("读 {} 失败：{e}", dest.display()))?;
+            if fnv_hash_hex(&old) != hash {
+                dest_name = format!("{}_{}", sanitize_stem(&file_stem), &hash[..8]);
+                if !ext.is_empty() {
+                    dest_name.push('.');
+                    dest_name.push_str(&ext);
+                }
+                let dest2 = media_dir.join(&dest_name);
+                if dest2.exists() {
+                    let old2 = std::fs::read(&dest2)
+                        .map_err(|e| format!("读 {} 失败：{e}", dest2.display()))?;
+                    if fnv_hash_hex(&old2) != hash {
+                        return Err(format!(
+                            "输入错误：{} 与工程里已有的 {} 内容不同且重命名目标也已占用",
+                            file.display(),
+                            dest2.display()
+                        ));
+                    }
+                } else {
+                    std::fs::copy(file, &dest2)
+                        .map_err(|e| format!("复制到 {} 失败：{e}", dest2.display()))?;
+                }
+            }
+            // 同名同内容：直接用，不复制
+        } else {
+            std::fs::copy(file, &dest)
+                .map_err(|e| format!("复制到 {} 失败：{e}", dest.display()))?;
+        }
+        let src_rel = match &reuse_src {
+            Some(old) => old.clone(),
+            None => format!("media/{subdir}/{dest_name}"),
+        };
+        let stem = sanitize_stem(&file_stem);
+        // 复用时词干从旧图片行 id 反推；同名不同内容改名时加 _<hash 前 8 位>。
+        let renamed = dest_name != orig_name;
+        let id_stem = if let Some(old) = &reuse_src {
+            images
+                .iter()
+                .find(|(_, img)| &img.src == old)
+                .and_then(|(id, _)| id.strip_prefix("img:"))
+                .map(str::to_string)
+                .unwrap_or_else(|| stem.clone())
+        } else if renamed {
+            format!("{stem}_{}", &hash[..8])
+        } else {
+            stem.clone()
+        };
+        let id = format!("img:{id_stem}");
+        // 同一 src 同一哈希已入库且有行：复用（不重描述、不重写行；回填走 --force）。
+        if !opts.force
+            && existing.sources.get(&src_rel).is_some_and(|h| h == &hash)
+            && images.contains_key(&id)
+        {
+            reused.push(src_rel.clone());
+            if !existing.provenance.contains_key(&src_rel) {
+                if let Some(p) = sidecar_prov {
+                    existing.provenance.insert(src_rel.clone(), p);
+                }
+            }
+            outcomes.push(json!({"id": id, "src": src_rel, "reused": true, "vlm": false}));
+            continue;
+        }
+        // 尺寸：ffprobe 读宽/高（读不出就是输入错误，不静默入库无尺寸行）。
+        let media_path = media_dir.join(&dest_name);
+        let (w, h) = self::segments::probe_image(&media_path)
+            .map_err(|e| format!("输入错误：{src_rel} 无法入库：{e}"))?;
+        // 描述：VLM 单图一次；失败只记 warning、desc 留空，不中断整批。
+        let mut desc = BTreeMap::new();
+        let mut vlm_used = false;
+        if let Some(p) = &vlm_provider {
+            if vlm_calls > 0 {
+                std::thread::sleep(VLM_SLEEP); // 免费档限流，同视频
+            }
+            vlm_calls += 1;
+            match p.describe_image(&media_path) {
+                Ok(d) if !d.is_empty() => {
+                    desc = d;
+                    vlm_used = true;
+                    used_vlm = true;
+                }
+                Ok(_) => warnings.push(format!("VLM 对 {id} 未返回描述，留空")),
+                Err(e) => warnings.push(format!("VLM 描述 {id} 失败（{e}），留空")),
+            }
+        }
+        images.insert(
+            id.clone(),
+            IndexImage {
+                src: src_rel.clone(),
+                desc,
+                w: Some(w),
+                h: Some(h),
+                authorized: None,
+            },
+        );
+        existing.sources.insert(src_rel.clone(), hash);
+        // provenance：复用旧行原样保留（D44），旧行缺失时才用 sidecar 行补。
+        if !existing.provenance.contains_key(&src_rel) {
+            existing.provenance.insert(src_rel.clone(), provenance);
+        }
+        outcomes.push(json!({"id": id, "src": src_rel, "reused": false, "vlm": vlm_used}));
+    }
+    index::write_images(dir, &images)?;
+    // analysis 的 vlm 键只在新调了 VLM 时才写（与 run_ingest 同款口径）。
+    if used_vlm {
+        existing
+            .analysis
+            .insert("vlm".to_string(), self::vlm::MODEL_ID.to_string());
+    }
+    index::write_index(
+        dir,
+        &existing.shots,
+        &existing.music,
+        &existing.marks,
+        &existing.analysis,
+        &existing.sources,
+        &existing.provenance,
+    )?;
+    Ok(json!({
+        "images": outcomes,
+        "reused": reused,
+        "warnings": warnings,
     }))
 }
 

@@ -425,13 +425,15 @@ fn decide(
                 environment: get_str(spec, "environment").unwrap_or("").to_string(),
             };
             // spec 提供了哪些字段要记明，供人分辨“未指定”与“不匹配”；
-            // 只写了 subject 的一句话 spec，action/environment 留空串，不编造。
+            // D100：一句话 spec 只比写了的字段——没写的字段不参与总分
+            // （`expand_image_brief_fields` 从 spec_fields 算出），不编 0 分。
             let mut spec_fields = Vec::new();
             for k in ["subject", "action", "environment", "framing"] {
                 if spec.get(yaml_key(k)).is_some() {
                     spec_fields.push(k.to_string());
                 }
             }
+            let specified = crate::generate_check::expand_image_brief_fields(&spec_fields);
             let spec_framing = get_str(spec, "framing");
             let desc = ImageDesc {
                 scale: img.desc.get("景别").cloned().unwrap_or_default(),
@@ -439,7 +441,13 @@ fn decide(
                 action: img.desc.get("动作").cloned().unwrap_or_default(),
                 environment: img.desc.get("环境").cloned().unwrap_or_default(),
             };
-            let c = compare_image_desc(&brief, spec_framing, &desc, IMAGE_CHECK_THRESHOLD_PERMILLE);
+            let c = compare_image_desc(
+                &brief,
+                spec_framing,
+                &desc,
+                IMAGE_CHECK_THRESHOLD_PERMILLE,
+                &specified,
+            );
             let framing = match c.framing {
                 FramingOutcome::Equal => "equal",
                 FramingOutcome::Adjacent => "adjacent",
@@ -452,9 +460,9 @@ fn decide(
                 note: String::new(),
                 threshold_permille: Some(IMAGE_CHECK_THRESHOLD_PERMILLE),
                 total_permille: Some(c.total_permille),
-                subject_permille: Some(c.subject_permille),
-                action_permille: Some(c.action_permille),
-                environment_permille: Some(c.environment_permille),
+                subject_permille: c.subject_permille,
+                action_permille: c.action_permille,
+                environment_permille: c.environment_permille,
                 framing: Some(framing),
                 spec_fields,
                 ..LockCheck::default()

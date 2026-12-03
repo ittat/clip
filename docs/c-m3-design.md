@@ -18,7 +18,7 @@
 > - **待定①**：geo-base 接不接确定型生成插件（stage6-plan.md 决策表第 7 行，建议接）。
 > - **待定②**：样片题材沿不沿用 §15 混合解说片（stage6-plan.md 决策表第 6 行，题材待定）。
 >
-> 决策编号：D1–D97（每条写清原则依据）；未决：U5–U23（U1–U4、U13、U20、U22、U24 已定，见 §12）；验收：A1–A10（见 §10）。
+> 决策编号：D1–D101（每条写清原则依据）；未决：U5–U23（U1–U4、U13、U20、U22、U24 已定，见 §12）；验收：A1–A10（见 §10）。
 
 ## 1. 定位与推导链：为什么是“库优先”
 
@@ -445,6 +445,16 @@ generators.yaml 里的状态、由 execute 写，load 不写占位；`{gen:}` �
 - Generate 时，同一 slot 已有未锁定（`lock_ref` 为 null）条目、且本次新条目是 library_hit：旧条目 `status` 改为 `superseded`，其占位卡从 placeholders 表删除；已锁定条目不动（它是历史，引用可能还在 content.yaml 里；执行新条目会覆盖引用，旧 gen id 记进 `replaced`）。
 - 本次新条目是 library_miss 时不取代（没挑出东西就没资格取代旧挑选；旧 hit 仍可执行）。
 - 原则⑤：一个槽位的当前意图只有一个主人；旧占位卡留着会让 D27 出口检查永远拦住“正在生成中”，而新挑选已取代了它——取代后删卡，出口检查只认当前意图。execute 对 `superseded` 条目跳过（`status` 不在 library_hit/library_miss 之列，既有口径）。
+
+**D99——`Op::Swap` 遇到 gen / image 槽位：拒绝，不正确处理（已定 2026-12-03）：**
+- Swap 只写 `shot:`，它能换的只有普通 shot 槽位。槽位上写着 `{gen:}`（画面由已锁定的 Generate 条目决定，D88）或 `{image:}`（shot 与 image 只能写一个，D90 三选一）时，Swap 拒绝并报清，不碰槽位：gen 槽位拒绝文案写明“画面由已锁定的 Generate 条目决定”，fix 指引 `clip discard <gen-id>` 丢弃旧条目再重新 Generate；image 槽位拒绝文案写明“shot 与 image 只能写一个”，fix 指引 Generate image 或手动改槽位；已混写（shot + gen 同槽）同样拒绝不碰。普通 shot 槽位放行（行为一字不变）。
+- 拒绝的落点：`guard_swap_slot` 在 `apply_one` 的 Swap 两处 `map_set("shot", …)` 之前调用（块式与行内式两分支都守），拒绝走既有 `rej()` 通道（code `invalid`，带 fix），与 D88 写引用、D95 image 臂的槽位形态口径一致——同一槽位事实只有一个主人（原则⑤），Swap 不能在不认 gen 引用的前提下把画面改掉；混写拒绝不猜（原则⑦）。
+- 未采纳的建议（留档）：“Swap 正确处理 gen 引用”（把槽位的 gen 换成新 shot，同时把 gen 条目置 superseded）：这会让 Swap 同时改槽位、改条目状态、改占位卡——一个操作三个主人，D89 的取代规则只认“新 Generate 命中”一种取代路径；Swap 不走 Generate，不应有取代条目的权力。
+
+**D101——“取消 Generate / 丢弃条目”正式命令 `clip discard`（已定 2026-12-03）：**
+- 命令：`clip discard <DIR> <gen-id> [--json]`（`crates/clip/src/discard.rs`：纯函数 `discard_entry_text` + 命令入口 `discard_cmd`）。丢弃未锁定的 Generate 条目：条目 `status` 改 `discarded`（行保留，留审计痕迹，原则⑨），同 id 占位卡从 placeholders 表删除（否则旧占位卡永远拦 D27 出口，D89 同款道理）；`content.yaml` 不动（未锁定条目的 `{gen:}` 引用从未写进槽位，D88 只在锁定成功时写，所以丢弃无槽位可清）。
+- 状态机（与 D89 一致）：未锁定 → discarded；已是 `discarded` 再次丢弃 → 幂等成功（不写盘，退出 0）；`superseded` 也可以丢弃（同一条“已不是当前意图”的终态）；已锁定（`lock_ref` 非空）→ 拒绝丢弃，退出 1（`EXIT_CONFLICT`，业务拒绝），理由写明“要换画面请重新 Generate，新命中会取代它”；条目不存在 → 退出 2。D89 的取代守卫同款补丁：取代只针对活条目（library_hit/library_miss），`discarded` 是终态，不再被重写成 `superseded`。
+- 原则⑤⑨：一个槽位的当前意图只有一个主人，丢弃就是把“这个意图不要了”记进工程；行保留是记忆，不删行、不留无主占位卡。命令是 D88 残留“没有取消 Generate 的正式命令”的收口，也是 D99 拒绝文案里 fix 指引的落点。
 
 **D90——图片槽位形态（U24 ①，已定 2026-12-03）：** visual 槽位仍走 `Visual`，`shot` 改为可空 + 另存 `image: Option<ImageId>`，两者恰好一个（load 时强制；混写、双空都拒绝，与 U4 的二选一口径同构，现在是三选一：`shot:` / `image:` / `{gen:}`）。直接写法也平行：槽位可直接写 `{image: img:sea}`（与 `{shot: …}` 对称）。`{gen:}` 指向图片还是视频，靠锁记录 `entry_ref` 的 id 前缀分辨（`img:` → 图片，`shot:` → 镜头；前缀是 id 命名空间本身，不是另造的标记，原则⑦不猜）。`{gen:}` 解析出的就是真实 id，走与直接写完全相同的下游路径（D85 口径不变）。原则⑤：一个槽位里 shot/image 二选一，事实只有一个主人。`load_for_execute` 的结构占位同款：图片 gen 引用占位填图片（候选图片；候选不可用时取库里第一张图；图片库与镜头库都空才删槽位）。
 
@@ -1115,6 +1125,33 @@ design.md §3.1 第 3 条写“只引用，不复制”，而 C-M1 已实现的 
 一致性维护是无界的持续成本）。缓存的失效与清理策略待实现阶段定（U14）；共享库如果以后要做，应是
 “库本身作为一个工程”的另一个设计，不是本文改口径。
 
+### 7.6 图片 VLM 入库命令（D98）
+
+**D98——`clip ingest-image <DIR> <FILE...>`：图片的正式入库命令（已定 2026-12-03）：**
+- 此前 `clip collect` 只落图片文件 + provenance + sidecar JSON，没有任何命令写 `media/images.yaml`
+  （U24 live 的 images.yaml 须手写）；本命令是图片的正式入库入口，与视频/音频的 `run_ingest` 平行。
+  用法：`clip ingest-image <DIR> <FILE...> [--no-vlm] [--force] [--json]`。
+- 复制与去重：文件复制进 `media/<来源子目录>/`，D57 同款（内容哈希去重、同名不同内容改名
+  `<stem>-<hash 前 8 位>`；sidecar 定平台与 provenance 行、risk 按 D31 重算；复用只在旧 src 有图片行时成立）。
+  扩展名只认 jpg/jpeg/png/webp（mp4 等必须先拦——`probe_image` 会误读视频流的宽高）。
+- 尺寸：`probe_image`（ffprobe 读第一个视频流的宽/高，读不到或为 0 报“不是图片文件”；图片无时长，
+  不走要求 duration 的视频 `probe`）。
+- 描述：走 C-M1 已有的 VLM 链路（`describe_image`：同一模型 Nemotron 3.5 Super VL、同一四字段结构、
+  推理默认关、同一防幻觉句、同一景别标尺），但**单图只发一次**：新提示词 `PROMPT_IMAGE` 由 3 帧版
+  `PROMPT` 派生，只把“3 帧”换成“一张图片”，其余同款；不复用 `describe` 的 3 帧调用——3 张相同图
+  等于 3 倍 token 买零信息（原则②③）。`--no-vlm` 或无密钥时 desc 留空 + warning；VLM 失败只记
+  warning 不中断整批；缺描述的行不进候选（D71 同款）。镜头之间 sleep 4 秒（`VLM_SLEEP`，免费档限流，
+  与视频同款）。
+- id：`img:<sanitize_stem>`（改名时加 `_<hash 前 8 位>`）；复用时不重调 VLM（`--force` 才重描述，
+  与视频复用口径一致）；写 `media/images.yaml` 行（`write_images`，BTreeMap 排序、逐字节确定）+
+  sources/provenance 进 index.yaml（读 existing、插 `sources[src]=hash` 与 provenance 行、调既有
+  `write_index`；复用时旧 provenance 行原样保留，缺失才补，D44）。`risk=unknown` 的行照常入库
+  （provenance 如实记），`lookup_images` 默认不返回 unknown（既有口径，不在本命令另设过滤）。
+- **向量明确不写**：`run_embed` 会把 vectors.bin 里非镜头键全清掉（只保留 `existing.shots` 里的 id），
+  现在写图片向量会被下一次 `clip embed` 静默删掉；且 `lookup_images` 是纯文本匹配（D93），向量写了也
+  无人读（原则②，死重不写）。图片向量进 vectors.bin 留到以后另开 lane（残留，见 U24）。
+  原则③：看是一次性成本——描述算一次永久缓存进 images.yaml，复用不再算。
+
 ## 8. 反向检查
 
 总口径：反向检查是 §8 五步里“生成/查找”之后、“锁定”之前的一道关，但**关的严厉程度按 kind 分档**——
@@ -1236,8 +1273,8 @@ spec 的主体对入库 `主体`、spec 的动作对入库 `动作`、spec 的�
 注记（2026-12-02 实现阶段澄清）：D67 初版“`subject` 对 `主体 / 动作 / 环境` 三字段逐字段算相似度”
 按字面读成“一个 subject 短语分别比三个字段、取最小值”时，总分几乎恒为 0（一个短语不可能同时像动作
 又像环境），降级恒成立、检查失去意义；唯一能让“最小值规则”与“降级注明低了哪一字段”同时成立的读法
-是字段对字段。一句话 spec（只有 subject）须由调用方先展开成四字段 brief（`ImageBrief`，见
-`generate_check.rs`）再比对。总分语义与阈值按字段对字段的读法定，不再按字面读法。
+是字段对字段。一句话 spec（只有 subject）**不展开**——展开缺口已定，见 D100。
+总分语义与阈值按字段对字段的读法定，不再按字面读法。
 原则④、⑤、⑦：比对是确定性程序，不靠模型再判断一次；比对的输入只有两方：spec 与入库描述，
 不引入第三份描述；最小值规则是确定的，不随字段多少漂移。
 
@@ -1246,6 +1283,23 @@ spec 的主体对入库 `主体`、spec 的动作对入库 `动作`、spec 的�
 同款做法）；但 `framing` 与入库 `景别` 明确冲突（超出相邻一档，C-M2 D29/D30 同款容差）时硬过滤。
 阈值已按真实图片库校准为 **300‰**（D97，未决 U20 已结掉），换描述模型重校准。原则⑧、①：描述是模型写的、
 可能错，硬过滤会错杀正确答案；降级让人一眼看到为什么沉底；用户明确写出的景别是意图的一部分，冲突即不合法。
+
+**D100——一句话 spec 的 brief 展开缺口：不展开，只比已指定字段（已定 2026-12-03）：**
+- 问题：D67 注记原要求“调用方先把一句话 spec 展开成四字段 brief 再比对”，但 execute 从未展开，
+  只记 `spec_fields` 区分“未指定”与“不匹配”——一句话 spec（只写 subject）时 action/environment
+  空串比对得 0，总分恒 0、恒降级（U13+U20 lane 留下的设计缺口）。
+- 定案：**不展开**。比对只能检验用户实际写出的意图；没写的字段不是要求。`compare_image_desc` 加
+  `specified: &[&str]` 参数（由 `expand_image_brief_fields(spec_fields)` 从 `spec_fields` 算出，
+  framing 不进总分）：只比写了的字段，没写的字段不参与总分、记 `None`（不编 0 分），总分 = 已指定字段
+  相似度的最小值；一个字段都没写时总分 0、降级并注明“无可比对字段”；理由只写已指定且低于阈值的字段。
+  `ImageDescCheck` 的 subject/action/environment_permille 由 i64 改为 `Option<i64>`；execute 调用点
+  传 specified，`LockCheck` 的三个 permille 字段直接透传 Option。
+- 未采纳的建议（留档）：“execute 侧把一句话 spec 展开成四字段 brief 再比对”：展开规则必须是确定性程序
+  （原则④⑦），不能靠模型临场判断；而一句话里没有的动作/环境，任何确定性程序都编不出来——展开等于
+  编造用户没写的要求，再拿编出来的要求去降级，违背原则⑤（意图的主人是用户写出的 spec）和⑧
+  （没写 ≠ 错写）。未指定与不匹配的区分保留：`spec_fields` 照常进锁记录 check，理由只提已指定的字段。
+- 残留：字符级 Levenshtein 看不懂同义词（U20 既有残留：live 实测“大火” vs “燃烧的车辆和浓烟”
+  主体 0‰——同义但无公共字符；须换语义度量另行定，阈值修不了）。
 
 **D97（生图比对阈值校准值，U20 已定 2026-12-03）**：阈值 **300‰**（interim 500‰ 作废）。
 样本：真实 VLM 描述 20+ 条（A7 样片 5 个镜头 + C-M1 验收库 15+ 个镜头 + U24 两张真帧）；
@@ -1520,6 +1574,11 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | `trim_on_image_slot_is_rejected` | U24/D92：Trim 拒绝图片槽位（静帧没有媒体窗口可修整；2026-12-03 U24 新增，`image_timeline_cli.rs`） |
 | `execute_twice_is_idempotent_and_ref_stays` | 写侧 D88：已锁定条目再次 execute 时跳过，content.yaml 与 generators.yaml 一字不动（2026-12-03 写侧新增） |
 | `frozen_section_visual_slot_deleted_warns` | U4：冻结后删掉 visual 槽位，报告带 `frozen_visual_missing` 警告（2026-12-02 U4 新增，`core-compile`） |
+| `swap_guard_rejects_gen_and_image_slots` | 打包 lane D99：gen 槽位 / 图片槽位 / 混写槽位 Swap 拒绝，普通 shot 槽位放行（2026-12-03 新增，`core-collab`） |
+| `one_sentence_spec_only_scores_specified_fields` | 打包 lane D100：只写 subject 且匹配 → Pass、总分 1000、动作/环境 None；主体不匹配 → Demote、理由里无“动作”；零字段 → Demote + “无可比对字段”；`expand_image_brief_fields` 本身（2026-12-03 新增，`generate_check.rs`） |
+| `discard_entry_text_*`（5 个） | 打包 lane D101：丢弃未锁定并删占位卡、拒绝已锁定、丢弃 superseded、幂等、缺条目报错（2026-12-03 新增，`discard.rs`） |
+| `images_yaml_round_trips` / `images_yaml_missing_file_is_empty_and_bad_row_errors` | 打包 lane D98：images.yaml 写盘 → 读盘往返、行排序、逐字节确定；缺文件为空表、缺 src 的行报 Err（2026-12-03 新增，`ingest/index.rs`） |
+| `image_prompt_is_single_image_same_four_fields` | 打包 lane D98：单图请求体只有 2 个 content 块、四字段结构与 3 帧版同款（2026-12-03 新增，`ingest/vlm.rs`） |
 
 ### 11.2 集成测试
 
@@ -1530,7 +1589,7 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | `generate_dry_run_library_zero_end_to_end` | dry-run 输出里三项库查找成本为零（A3 的 CLI 级） |
 | `generate_locked_asset_survives_provider_change_cli` | 换服务商配置后重跑，锁文件与产物哈希不变（A5 的 CLI 级） |
 | `execute_library_hit_end_to_end` | 执行命令：库命中 → execute → 锁落盘 → lock_ref 非 null → 占位卡已删；锁记录字段齐全（U22 字段表、check 含已校准阈值 300、音乐响度 Incomplete 不阻塞锁定）（2026-12-02 执行命令 lane 新增，2026-12-03 阈值 500→300，`execute_cli.rs`） |
-| `execute_one_sentence_spec_demotes_but_locks` | 执行命令：一句话 spec（只写 subject）降级但锁定；check 里记明 spec 只提供了 subject（2026-12-02 执行命令 lane 新增） |
+| `execute_one_sentence_spec_passes_when_subject_matches` | 执行命令：一句话 spec（只写 subject）主体匹配 → 通过、无警告、动作/环境为 null、spec_fields `["subject"]`（2026-12-02 执行命令 lane 新增；2026-12-03 打包 lane D100 改名并翻转：原 `execute_one_sentence_spec_demotes_but_locks` 的“恒降级”是 D67 展开缺口） |
 | `execute_image_framing_conflict_refused` | 执行命令：景别冲突拒绝锁定（commit 后库描述漂移）；不写锁、占位卡 reason 更新、条目存 check、lock_ref 保持 null；再次执行同一结果、文件不再重复写（2026-12-02 执行命令 lane 新增） |
 | `execute_music_beat_shortage_refused` | 执行命令：节拍不够拒绝锁定（M1 first_bar 2s 的库：propose 按总长命中，execute 按小节数拒绝；first_bar=0 时该缺口走不到）；占位卡 reason 更新（2026-12-02 执行命令 lane 新增） |
 | `execute_library_miss_skipped_and_file_untouched` | 执行命令：miss 项跳过（lock_ref 保持 null、文件一字节不动、不建锁文件）；`--json` 输出同款 JSON（2026-12-02 执行命令 lane 新增） |
@@ -1557,6 +1616,9 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | `music_near_silent_refused` | U13/D96：-65.0 LUFS（低于静音下限 -60 LUFS）→ 拒绝锁定（2026-12-03 U13 新增） |
 | `music_true_peak_refused` | U13/D96：真峰 +1.5 dBTP（高于上限 +1.0 dBTP）→ 拒绝锁定（2026-12-03 U13 新增） |
 | `image_total_333_passes_at_calibrated_threshold` | U20/D97：总分 333‰（在 300 与 interim 500 之间，commit 后改描述漂移出来）→ 校准后通过；check 含 `threshold_permille: 300`（2026-12-03 U20 新增） |
+| `discard_unlocked_removes_placeholder` / `discard_locked_refused_and_files_untouched` / `discard_twice_is_idempotent` / `discard_missing_entry_exits_two` / `discard_last_placeholder_unblocks_export` | 打包 lane D101：丢弃未锁定删占位卡、已锁定拒绝退出 1 且文件不变、两次丢弃幂等、缺条目退出 2、丢弃最后一张占位卡后 D27 出口放行、导出成功（2026-12-03 新增，`discard_cli.rs`） |
+| `swap_on_gen_slot_rejected` / `swap_on_image_slot_rejected` / `swap_on_shot_slot_passes` | 打包 lane D99：gen 槽位 / 图片槽位 Swap 拒绝、shot 槽位对照通过（2026-12-03 新增，`swap_cli.rs`；`clip propose --json` 的拒绝走 stdout JSON） |
+| `ingest_image_writes_row_and_provenance` / `ingest_image_rejects_non_image` / `ingest_image_same_name_different_content_renames` | 打包 lane D98：写 images.yaml 行 + provenance 行、复用不重复建行、非图片退出 2、同名不同内容改名入库（2026-12-03 新增，`ingest_image_cli.rs`；`--no-vlm` 走确定性路径，VLM 真调用只在 live 验收跑） |
 
 ## 12. 未决
 
@@ -1595,7 +1657,7 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
   一条解析路径，冻结段 load 也要走它（原则⑦）；冻结文件本身已保证画面不改，不另设冻结专用分支。
   §5.2 原文“条目被删 → 占位卡 + 待决项，编译不阻塞”与本 lane 的“load 阶段拒绝”看似冲突，实为两条口径：
   前者是 execute 发现删除时写 `stale_ref` 占位卡的处置（见 §6.1），后者是编译入口遇到已删的锁定引用时
-  的诚实拒绝。写侧已结（2026-12-03，D88/D89）：引用由 execute 在锁定成功时写进 content.yaml（Generate 当场写行不通：未锁定引用 load 即拒绝，见 D88）；同槽位重复 Generate 时新命中取代未锁定旧条目（D89）；旧 shot/cue 记进条目 `replaced`。残留：已锁定条目再次 execute 时跳过、不补写引用——引用被手删后需重新 Generate 或手写。D27 的导出阻塞 hook 不在本 lane（见 D27 残留）。
+  的诚实拒绝。写侧已结（2026-12-03，D88/D89）：引用由 execute 在锁定成功时写进 content.yaml（Generate 当场写行不通：未锁定引用 load 即拒绝，见 D88）；同槽位重复 Generate 时新命中取代未锁定旧条目（D89）；旧 shot/cue 记进条目 `replaced`。残留：已锁定条目再次 execute 时跳过、不补写引用——引用被手删后需重新 Generate 或手写。“取消 Generate / 丢弃条目”正式命令已接（2026-12-03，D101：`clip discard`，见 §4.4）。D27 的导出阻塞 hook 不在本 lane（见 D27 残留）。
 - **U24（图片条目怎么进 visual 槽位 / 图片进时间线，已定 2026-12-03，见 D90–D95）：** visual 槽位仍走
   `Visual`，`shot` 改为可空 + 另存 `image: Option<ImageId>`，三选一（`shot:` / `image:` / `{gen:}`）；`{gen:}`
   按锁记录 `entry_ref` 前缀分辨图片还是视频。图片时长：`fit: fill`/`bars` 走求解器新 kind `VisualKind::Still`
@@ -1603,7 +1665,9 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
   `fit: rigid` 拒绝；只有 fill 图片、无旁白、无视频、无 fixed 的节拍 load 时拒绝（时长无人定）。编译：assemble
   图片分支（src 取图片 src，src_in = 0，src_len = rec_len，跳过可剪点与 shortfall）；`Clip` 补 `image` 字段；
   OTIO 不改（通用 Clip 形状）；冻结比对另建 `image_of_clip`，警告码与视频同一对。反向检查与库查找现状已够（D66–D68、
-  `lookup_images`），U24 不补；`clip find` 镜头专用，不返回图片；图片向量尚未进 vectors.bin。
+  `lookup_images`），U24 不补；`clip find` 镜头专用，不返回图片；图片向量尚未进 vectors.bin
+  （D98 已定：`run_embed` 会清掉非镜头键，留到以后另开 lane）。图片 VLM 入库命令已接
+  （2026-12-03，D98：`clip ingest-image`，见 §7.6）。
 - **U5（Lyria 3 Pro 的 SynthID 不可闻水印与成片“不带 AI 标识”口径的关系）**：调研文档只确认了
   “每条音轨带不可闻 SynthID 水印”；Veo 3.1 的可见水印已被调研明确标为“与用户成片不带 AI 标识的口径冲突，
   须用户定夺”，Lyria 的不可闻水印是否同样冲突，由用户定夺，不在本文定。
@@ -1650,7 +1714,7 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
   样本：真实 VLM 描述 20+ 条，匹配 10 对总分 [0, 166, 166, 400, 428, 500, 545, 555, 571, 1000]，
   跨事件不匹配 58 对全部恰好 0；阈值 300 时匹配通过 7/10、跨事件误通过 0/58，落在平台区（166, 400] 正中。
   换描述模型重校准。残留：字符级 Levenshtein 看不懂同义词（3 对匹配失败），须换语义度量才解；
-  一句话 spec 恒降级是 brief 展开缺口（D67 注记），与阈值无关，另行定。
+  一句话 spec 恒降级是 brief 展开缺口（D67 注记），已定见 D100（2026-12-03：不展开，只比已指定字段）。
 - **U21（C-M1 音乐置信度 1.5 的重校准）**：C-M1 遗留（白噪声约 1.01–1.04、真实 BGM 1.58，余量不大），
   C-M3 不改它；更多真实曲目校准后另行定。
 - **U22（库查找锁的形态，已定 2026-12-02）**：锁文件 `locks/generate.lock.json`，与 TTS 锁同族形状
@@ -1688,7 +1752,7 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 4. **§3.2 工程目录加一行**（U4，2026-12-02）：`locks/generate.lock.json`——`clip execute`
    写的生成锁文件，`load()` 读它解析 `{gen:}` 引用（只读不写；写锁仍是 execute 的事）。
 
-## 附：决策编号一览（D1–D87）
+## 附：决策编号一览（D1–D101）
 
 | 编号 | 决策（一句话） | 原则依据 |
 |---|---|---|
@@ -1779,6 +1843,20 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | D85 | `{gen:}` 在 `load()` 时解析，compile 只认真实 id；懒读表；`clip execute` 走 `load_for_execute` 跳过解析 | ⑤、⑦、§4.4 |
 | D86 | 漂移只记 warning（`Project.warnings` → 报告 `warnings`），默认继续用旧版引用；锁缺 `entry_hash` 另记警告后继续 | ⑧、§5.8、§5.2 |
 | D87 | 冻结时解析进快照；冻结后改 gen 引用不生效，编译时 `src` 比对报 `frozen_visual_changed` / `frozen_visual_missing`；音乐仍读 live | ⑦、⑤、⑧、§5.4 |
+| D88 | `{gen:}` 引用由 `clip execute` 在锁定成功时写进 `content.yaml`，Generate 当场不写 | ⑤、⑦、§4.4 |
+| D89 | 同槽位重复 Generate：新命中取代未锁定的旧条目，删旧占位卡；miss 不取代 | ⑤、§4.4 |
+| D90 | 图片槽位三选一（`shot:` / `image:` / `{gen:}`），`{gen:}` 按 `entry_ref` 前缀分辨图片/视频 | ⑤、⑦、§4.4 |
+| D91 | 图片时长须有显式主人：fill/bars 走 `VisualKind::Still`，fixed 走 `len`，rigid 拒绝，无主时长拒绝 | ⑤、⑥、⑦ |
+| D92 | 图片编译：assemble 图片分支、`Clip.image`、OTIO 不改、冻结另建 `image_of_clip` | §4.4 |
+| D93 | 图片召回与反向检查现状已够，不补；`lookup_images` 纯文本匹配，不接向量召回 | §4.4 |
+| D94 | 图片库不复用 `recall()`：独立 images.yaml + vectors.bin sidecar + provenance 表 | ⑤、§4.4 |
+| D95 | execute 的 D88 写引用对 image 放开：`write_gen_ref` 加 "image" 臂 | ⑤、§4.4 |
+| D96 | 音乐响度校准值：目标 -16.0 LUFS、可补 12 dB、静音下限 -60.0 LUFS、削波上限 +1.0 dBTP | §8.2 |
+| D97 | 生图比对阈值 300‰（interim 500‰ 作废） | §8.3 |
+| D98 | `clip ingest-image`：图片正式入库命令，VLM 单图一次写四字段描述进 images.yaml；向量明确不写 | ②、③、⑤、§7.6 |
+| D99 | `Op::Swap` 遇 gen / image 槽位拒绝，不正确处理；普通 shot 槽位放行 | ⑤、⑦、§4.4 |
+| D100 | 一句话 spec 不展开，只比已指定字段；未指定字段记 `None` 不参与总分 | ④、⑤、⑦、⑧、§8.3 |
+| D101 | `clip discard`：丢弃未锁定条目（status 改 discarded、删占位卡）；已锁定拒绝退出 1 | ⑤、⑨、§4.4 |
 
 
 

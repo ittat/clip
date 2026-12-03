@@ -1921,6 +1921,8 @@ fn apply_generate_library(
     // D89：同槽位重复 Generate：本次命中时，未锁定的旧条目被取代——
     // status 改 `superseded`、占位卡删除（否则旧占位卡永远拦住 D27 出口）；
     // 已锁定条目不动；本次未命中时不取代（没挑出东西就没资格取代旧挑选）。
+    // D101：取代只针对活条目（library_hit/library_miss）——`discarded` 是终态，
+    // 不重写成 superseded；`superseded` 本身也不用再取代。
     if status == "library_hit" {
         let mut superseded: Vec<String> = Vec::new();
         for g in gens.iter_mut() {
@@ -1934,7 +1936,11 @@ fn apply_generate_library(
             let locked = m
                 .get(YamlValue::String("lock_ref".to_string()))
                 .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()));
-            if same_slot && !locked {
+            let live = m
+                .get(YamlValue::String("status".to_string()))
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s == "library_hit" || s == "library_miss");
+            if same_slot && !locked && live {
                 m.insert(
                     YamlValue::String("status".to_string()),
                     yaml_str("superseded"),
@@ -2715,6 +2721,42 @@ pub fn touched(p: &Project, ops: &[Op]) -> Option<std::collections::BTreeSet<Sec
     Some(out)
 }
 
+/// Swap 的槽位守卫（D99）：Swap 只换 `shot:` 槽位。
+/// - 槽位写了 `gen:` → 拒绝：画面由已锁定的 Generate 条目决定（原则⑤），
+///   Swap 只写 `shot:` 会与 `gen:` 混写（D90 三选一）；要换画面先
+///   `clip discard <gen-id>` 丢弃旧条目，再重新 Generate；
+/// - 槽位写了 `image:`（无 `shot:`）→ 拒绝：图片槽位不能换成镜头，
+///   `shot:` 与 `image:` 只能写一个；要换画面用 Generate image 重新找图，
+///   或手动把槽位改成 `shot:`；
+/// - 槽位已混写（`shot:` 与 `gen:` 都有，非法态）→ 同样拒绝，不碰它。
+fn guard_swap_slot(m: &[(String, String)], k: usize, target: &str) -> Result<(), Reject> {
+    let has = |key: &str| m.iter().any(|(kk, _)| unquote(kk) == key);
+    if has("gen") {
+        let gen = m
+            .iter()
+            .find(|(kk, _)| unquote(kk) == "gen")
+            .map(|(_, v)| unquote(v))
+            .unwrap_or_default();
+        return Err(rej(
+            k,
+            "invalid",
+            format!(
+                "{target} 是 gen 槽位（{gen}），不能 Swap 成镜头：画面由已锁定的 Generate 条目决定"
+            ),
+            Some("先 `clip discard <gen-id>` 丢弃旧条目，再重新 Generate"),
+        ));
+    }
+    if has("image") && !has("shot") {
+        return Err(rej(
+            k,
+            "invalid",
+            format!("{target} 是图片槽位，不能 Swap 成镜头（shot 与 image 只能写一个）"),
+            Some("要换画面请用 Generate image 重新找图，或手动把槽位改成 shot:"),
+        ));
+    }
+    Ok(())
+}
+
 fn apply_one(p: &Project, files: &mut Files, op: &Op, by: &str, k: usize) -> Result<Risk, Reject> {
     match op {
         Op::Set { target, value } => apply_set(p, files, k, target, value),
@@ -2761,6 +2803,7 @@ fn apply_one(p: &Project, files: &mut Files, op: &Op, by: &str, k: usize) -> Res
                         None,
                     )
                 })?;
+                guard_swap_slot(&m, k, target)?;
                 map_set(&mut m, "shot", &q(shot));
                 d.set_item(j, &format_map(&m));
             } else {
@@ -2815,6 +2858,7 @@ fn apply_one(p: &Project, files: &mut Files, op: &Op, by: &str, k: usize) -> Res
                         None,
                     )
                 })?;
+                guard_swap_slot(&m, k, target)?;
                 map_set(&mut m, "shot", &q(shot));
                 seq[idx] = format_map(&m);
                 map_set(&mut beat_map, "visual", &format_seq(&seq));
@@ -3655,6 +3699,28 @@ mod tests {
         let after = a.src.get("content.yaml").unwrap();
         assert!(after.contains("\"shot:B.11\""), "{after}");
         assert!(after.contains("S4.b1:"), "其余节拍不动：{after}");
+    }
+
+    #[test]
+    fn swap_guard_rejects_gen_and_image_slots() {
+        // D99：gen 槽位与图片槽位不能 Swap 成镜头（守卫本身，纯函数级）。
+        let gen = parse_map("{gen: \"gen:vid.S2.2\", role: b-roll, fit: fill}").unwrap();
+        let e = guard_swap_slot(&gen, 0, "S2.b2.visual[0]").unwrap_err();
+        assert!(e.message.contains("gen 槽位"), "{}", e.message);
+        assert!(
+            e.fix.as_deref().unwrap_or("").contains("clip discard"),
+            "{:?}",
+            e.fix
+        );
+        let img = parse_map("{image: img:sea, role: b-roll, fit: fill}").unwrap();
+        let e = guard_swap_slot(&img, 0, "S2.b2.visual[0]").unwrap_err();
+        assert!(e.message.contains("图片槽位"), "{}", e.message);
+        // 混写（shot + gen）同样拒绝，不碰。
+        let mixed = parse_map("{shot: \"shot:B.3\", gen: \"gen:vid.S2.2\", role: b-roll}").unwrap();
+        assert!(guard_swap_slot(&mixed, 0, "S2.b2.visual[0]").is_err());
+        // 普通 shot 槽位放行。
+        let shot = parse_map("{shot: \"shot:B.3\", role: b-roll, fit: fill}").unwrap();
+        assert!(guard_swap_slot(&shot, 0, "S2.b2.visual[0]").is_ok());
     }
 
     #[test]

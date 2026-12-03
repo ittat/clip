@@ -252,6 +252,46 @@ pub fn probe(path: &Path) -> Result<Probe, String> {
     })
 }
 
+/// ffprobe 读静帧图片的宽/高（D98：`clip ingest-image` 用）。
+/// 图片没有时长，不走 `probe`（它要求有效 duration）；只取第一个视频流的
+/// width/height，读不到或为 0 时报“不是图片文件”。
+pub fn probe_image(path: &Path) -> Result<(u32, u32), String> {
+    let args: Vec<String> = vec![
+        "-v".to_string(),
+        "error".to_string(),
+        "-select_streams".to_string(),
+        "v:0".to_string(),
+        "-show_entries".to_string(),
+        "stream=width,height".to_string(),
+        "-of".to_string(),
+        "json".to_string(),
+        path.to_string_lossy().into_owned(),
+    ];
+    let out = run_cmd("ffprobe", &args)?;
+    if !out.status.success() {
+        return Err("不是图片文件".to_string());
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| "不是图片文件".to_string())?;
+    let stream = v
+        .get("streams")
+        .and_then(|s| s.as_array())
+        .and_then(|s| s.first())
+        .ok_or_else(|| "不是图片文件".to_string())?;
+    let w = stream
+        .get("width")
+        .and_then(|w| w.as_u64())
+        .and_then(|w| u32::try_from(w).ok())
+        .filter(|w| *w > 0)
+        .ok_or_else(|| "不是图片文件".to_string())?;
+    let h = stream
+        .get("height")
+        .and_then(|h| h.as_u64())
+        .and_then(|h| u32::try_from(h).ok())
+        .filter(|h| *h > 0)
+        .ok_or_else(|| "不是图片文件".to_string())?;
+    Ok((w, h))
+}
+
 /// ffmpeg `showinfo` 输出里解析场景切点（`pts_time:` 后的秒数）。
 /// 只取严格在 (0, duration) 内的切点，去重、升序。
 fn parse_pts_times(stderr: &str, duration_s: f64) -> Vec<f64> {

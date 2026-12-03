@@ -101,23 +101,38 @@ pub enum ImageCheckVerdict {
 }
 
 /// 生图反向检查的完整记录（D66/D67，A4 验收要的字段齐全、可复现）。
+/// 分字段相似度是 `Option`：D100——spec 没写的字段记 `None`（未指定），
+/// 不编一个 0 分；锁记录里同样记 null，与“不匹配得 0 分”区分开。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageDescCheck {
     pub framing: FramingOutcome,
-    /// spec subject 对入库 主体 的 `similarity_permille`。
-    pub subject_permille: i64,
-    /// spec subject 对入库 动作 的 `similarity_permille`。
-    pub action_permille: i64,
-    /// spec subject 对入库 环境 的 `similarity_permille`。
-    pub environment_permille: i64,
-    /// 总分 = 三字段相似度的最小值（短板决定，不用均值掩盖某一字段完全跑偏）。
+    /// spec subject 对入库 主体 的 `similarity_permille`（未指定为 None）。
+    pub subject_permille: Option<i64>,
+    /// spec action 对入库 动作 的 `similarity_permille`（未指定为 None）。
+    pub action_permille: Option<i64>,
+    /// spec environment 对入库 环境 的 `similarity_permille`（未指定为 None）。
+    pub environment_permille: Option<i64>,
+    /// 总分 = 已指定字段相似度的最小值（短板决定，不用均值掩盖某一字段完全跑偏）。
     pub total_permille: i64,
     pub verdict: ImageCheckVerdict,
     /// 降级/硬过滤的理由（写明哪一字段低了多少分，原则⑧）。
     pub reasons: Vec<String>,
 }
 
-/// 库图反向检查（D66/D67/D68）：入库已存描述与 spec 的字段比对，零 token。
+/// 一句话 spec 展开成四字段 brief 的确定性规则（D100，见 `compare_image_desc`）：
+/// spec 写了哪些字段，就比哪些字段；没写的字段不参与总分（不拉低、不编 0 分）。
+/// 输入是调用方已记的 `spec_fields`（spec 里出现的键，framing 除外）。
+pub fn expand_image_brief_fields(spec_fields: &[String]) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for f in ["subject", "action", "environment"] {
+        if spec_fields.iter().any(|k| k == f) {
+            out.push(f);
+        }
+    }
+    out
+}
+
+/// 库图反向检查（D66/D67/D68 + D100 展开规则）：入库已存描述与 spec 的字段比对，零 token。
 ///
 /// - `framing` 是硬项：经 `normalize_scale` 同款归一化后等值比较；
 /// - 其余三字段**字段对字段**算 `similarity_permille`（spec 主体↔入库主体、
@@ -127,12 +142,23 @@ pub struct ImageDescCheck {
 /// - 景别明确冲突（超相邻一档）时硬过滤；阈值本身用调用方传入的测试内常量，
 ///   不冻结真实阈值（U20）。
 ///
+/// D100（一句话 spec 展开）：`specified` 是 spec 实际写了的字段
+/// （`expand_image_brief_fields` 从 `spec_fields` 算出）——
+/// 只比写了的字段：没写的字段不参与总分（记 `None`，不拉低、不编 0 分），
+/// 总分 = 已指定字段相似度的最小值；一个字段都没写时总分 0、降级并注明
+/// “无可比对字段”。理由：比对只能检验用户实际写出的意图；没写的字段
+/// 不是要求，空串比对得 0 是在凭空发明一个用户没提的要求（旧行为：
+/// 一句话 spec 总分恒 0、恒降级，检查失去意义——D67 注记要求调用方先
+/// 展开，execute 现按本规则展开）。未指定与不匹配的区分保留在
+/// `spec_fields` 与 `None`/`Some(0)` 里（原则⑤⑦）。
+///
 /// `spec_framing` 为 `None` 表示 spec 没写景别——不约束，记为等值。
 pub fn compare_image_desc(
     spec: &ImageBrief,
     spec_framing: Option<&str>,
     desc: &ImageDesc,
     threshold_permille: i64,
+    specified: &[&str],
 ) -> ImageDescCheck {
     let framing = match (spec_framing, scale_order(&desc.scale)) {
         (None, _) => FramingOutcome::Equal,
@@ -156,11 +182,40 @@ pub fn compare_image_desc(
             }
         },
     };
-    let subject_pm = crate::resynth::similarity_permille(&spec.subject, &desc.subject);
-    let action_pm = crate::resynth::similarity_permille(&spec.action, &desc.action);
-    let environment_pm = crate::resynth::similarity_permille(&spec.environment, &desc.environment);
-    let total = subject_pm.min(action_pm).min(environment_pm);
+    let is_spec = |f: &str| specified.contains(&f);
+    let subject_pm = if is_spec("subject") {
+        Some(crate::resynth::similarity_permille(
+            &spec.subject,
+            &desc.subject,
+        ))
+    } else {
+        None
+    };
+    let action_pm = if is_spec("action") {
+        Some(crate::resynth::similarity_permille(
+            &spec.action,
+            &desc.action,
+        ))
+    } else {
+        None
+    };
+    let environment_pm = if is_spec("environment") {
+        Some(crate::resynth::similarity_permille(
+            &spec.environment,
+            &desc.environment,
+        ))
+    } else {
+        None
+    };
+    let specified_scores: Vec<i64> = [subject_pm, action_pm, environment_pm]
+        .into_iter()
+        .flatten()
+        .collect();
+    let total = specified_scores.iter().min().copied().unwrap_or(0);
     let mut reasons = Vec::new();
+    if specified_scores.is_empty() {
+        reasons.push("spec 未写主体/动作/环境，无可比对字段".to_string());
+    }
     if framing == FramingOutcome::Conflict {
         reasons.push(format!(
             "景别冲突：spec 要求 {}，入库为 {}（超出相邻一档）",
@@ -178,24 +233,27 @@ pub fn compare_image_desc(
             reasons.push("入库景别缺失，无法验证景别".to_string());
         }
     }
-    if subject_pm < threshold_permille {
-        reasons.push(format!(
-            "主体相似度 {subject_pm}‰，低于阈值 {threshold_permille}‰"
-        ));
+    if let Some(pm) = subject_pm {
+        if pm < threshold_permille {
+            reasons.push(format!("主体相似度 {pm}‰，低于阈值 {threshold_permille}‰"));
+        }
     }
-    if action_pm < threshold_permille {
-        reasons.push(format!(
-            "动作相似度 {action_pm}‰，低于阈值 {threshold_permille}‰"
-        ));
+    if let Some(pm) = action_pm {
+        if pm < threshold_permille {
+            reasons.push(format!("动作相似度 {pm}‰，低于阈值 {threshold_permille}‰"));
+        }
     }
-    if environment_pm < threshold_permille {
-        reasons.push(format!(
-            "环境相似度 {environment_pm}‰，低于阈值 {threshold_permille}‰"
-        ));
+    if let Some(pm) = environment_pm {
+        if pm < threshold_permille {
+            reasons.push(format!("环境相似度 {pm}‰，低于阈值 {threshold_permille}‰"));
+        }
     }
     let verdict = if framing == FramingOutcome::Conflict {
         ImageCheckVerdict::HardFilter
-    } else if framing != FramingOutcome::Equal || total < threshold_permille {
+    } else if framing != FramingOutcome::Equal
+        || total < threshold_permille
+        || specified_scores.is_empty()
+    {
         ImageCheckVerdict::Demote
     } else {
         ImageCheckVerdict::Pass
@@ -497,19 +555,22 @@ mod tests {
         }
     }
 
+    /// 四字段全写的 spec：三个字段都参与总分。
+    const ALL_FIELDS: &[&str] = &["subject", "action", "environment"];
+
     #[test]
     fn image_desc_compare_fieldwise() {
         // spec 与入库描述完全一致：四字段逐项比对，总分取最小值（= 1000）。
-        let c = compare_image_desc(&spec_brief(), Some("远景"), &img_desc(), 800);
+        let c = compare_image_desc(&spec_brief(), Some("远景"), &img_desc(), 800, ALL_FIELDS);
         assert_eq!(c.framing, FramingOutcome::Equal);
-        assert_eq!(c.subject_permille, 1000);
-        assert_eq!(c.action_permille, 1000);
-        assert_eq!(c.environment_permille, 1000);
+        assert_eq!(c.subject_permille, Some(1000));
+        assert_eq!(c.action_permille, Some(1000));
+        assert_eq!(c.environment_permille, Some(1000));
         assert_eq!(c.total_permille, 1000);
         assert_eq!(c.verdict, ImageCheckVerdict::Pass);
         assert!(c.reasons.is_empty());
         // 景别双字写法同样归一（远景 = 远）。
-        let c = compare_image_desc(&spec_brief(), Some("远"), &img_desc(), 800);
+        let c = compare_image_desc(&spec_brief(), Some("远"), &img_desc(), 800, ALL_FIELDS);
         assert_eq!(c.framing, FramingOutcome::Equal);
     }
 
@@ -533,7 +594,7 @@ mod tests {
             action: "燃烧蔓延".to_string(),
             environment: "夜里的城市街道".to_string(),
         };
-        let c = compare_image_desc(&brief, Some("远"), &fire, TH);
+        let c = compare_image_desc(&brief, Some("远"), &fire, TH, ALL_FIELDS);
         assert_eq!(c.total_permille, 500);
         assert_eq!(c.verdict, ImageCheckVerdict::Pass);
         // 跨事件不匹配（火的 brief × 公交车描述）：总分 0 → 降级。
@@ -543,7 +604,7 @@ mod tests {
             action: "正面相撞停在街道上".to_string(),
             environment: "砖房街道".to_string(),
         };
-        let c = compare_image_desc(&brief, Some("远"), &bus, TH);
+        let c = compare_image_desc(&brief, Some("远"), &bus, TH, ALL_FIELDS);
         assert_eq!(c.total_permille, 0);
         assert_eq!(c.verdict, ImageCheckVerdict::Demote);
         // 度量局限（残留）：同义改写也可能得 0 分——字符级 Levenshtein 看不懂同义词。
@@ -559,8 +620,8 @@ mod tests {
             action: "车头损毁静止".to_string(),
             environment: "碰撞现场".to_string(),
         };
-        let c = compare_image_desc(&brief, Some("近"), &desc, TH);
-        assert_eq!(c.action_permille, 0);
+        let c = compare_image_desc(&brief, Some("近"), &desc, TH, ALL_FIELDS);
+        assert_eq!(c.action_permille, Some(0));
         assert_eq!(c.total_permille, 0);
         assert_eq!(c.verdict, ImageCheckVerdict::Demote);
     }
@@ -571,7 +632,7 @@ mod tests {
         // 理由写明低了哪一字段，候选不删除（verdict 只是 Demote）。
         let mut brief = spec_brief();
         brief.subject = "繁华的夜市".to_string();
-        let c = compare_image_desc(&brief, Some("远景"), &img_desc(), 800);
+        let c = compare_image_desc(&brief, Some("远景"), &img_desc(), 800, ALL_FIELDS);
         assert_eq!(c.verdict, ImageCheckVerdict::Demote);
         assert!(c.total_permille < 800, "{}", c.total_permille);
         assert!(
@@ -582,7 +643,7 @@ mod tests {
         // 只有动作跑偏：总分同样被拉低，理由只点动作（短板决定，不掩盖）。
         let mut brief = spec_brief();
         brief.action = "奔跑".to_string();
-        let c = compare_image_desc(&brief, Some("远景"), &img_desc(), 800);
+        let c = compare_image_desc(&brief, Some("远景"), &img_desc(), 800, ALL_FIELDS);
         assert_eq!(c.verdict, ImageCheckVerdict::Demote);
         assert!(
             c.reasons.iter().any(|r| r.contains("动作")),
@@ -595,7 +656,7 @@ mod tests {
             c.reasons
         );
         // 相邻一档（远 vs 全）不硬过滤，只降级并注明。
-        let c = compare_image_desc(&spec_brief(), Some("全景"), &img_desc(), 800);
+        let c = compare_image_desc(&spec_brief(), Some("全景"), &img_desc(), 800, ALL_FIELDS);
         assert_eq!(c.framing, FramingOutcome::Adjacent);
         assert_eq!(c.verdict, ImageCheckVerdict::Demote);
         assert!(
@@ -604,7 +665,7 @@ mod tests {
             c.reasons
         );
         // 明确冲突（远 vs 近，超相邻一档）硬过滤。
-        let c = compare_image_desc(&spec_brief(), Some("近景"), &img_desc(), 800);
+        let c = compare_image_desc(&spec_brief(), Some("近景"), &img_desc(), 800, ALL_FIELDS);
         assert_eq!(c.framing, FramingOutcome::Conflict);
         assert_eq!(c.verdict, ImageCheckVerdict::HardFilter);
         assert!(
@@ -613,8 +674,70 @@ mod tests {
             c.reasons
         );
         // 阈值是调用方传入的测试内常量（U20）：同一输入、不同阈值，结论可变。
-        let c = compare_image_desc(&spec_brief(), Some("远景"), &img_desc(), 1001);
+        let c = compare_image_desc(&spec_brief(), Some("远景"), &img_desc(), 1001, ALL_FIELDS);
         assert_eq!(c.verdict, ImageCheckVerdict::Demote);
+    }
+
+    #[test]
+    fn one_sentence_spec_only_scores_specified_fields() {
+        // D100：只写 subject 的一句话 spec，只比主体——动作/环境未指定，
+        // 不参与总分（记 None，不编 0 分），总分不再恒 0。
+        let brief = ImageBrief {
+            subject: "废弃的工厂".to_string(),
+            action: String::new(),
+            environment: String::new(),
+        };
+        let c = compare_image_desc(&brief, None, &img_desc(), 300, &["subject"]);
+        assert_eq!(c.subject_permille, Some(1000));
+        assert_eq!(c.action_permille, None);
+        assert_eq!(c.environment_permille, None);
+        assert_eq!(c.total_permille, 1000);
+        assert_eq!(c.verdict, ImageCheckVerdict::Pass);
+        assert!(c.reasons.is_empty());
+        // 同一句话 spec，主体不匹配时仍降级（只比写了的字段，写了的要过关）。
+        let brief = ImageBrief {
+            subject: "繁华的夜市".to_string(),
+            action: String::new(),
+            environment: String::new(),
+        };
+        let c = compare_image_desc(&brief, None, &img_desc(), 300, &["subject"]);
+        // “繁华的夜市” vs “废弃的工厂”：实测 200‰（共“的/厂”二字），低于阈值 300。
+        assert_eq!(c.total_permille, 200);
+        assert_eq!(c.verdict, ImageCheckVerdict::Demote);
+        assert!(
+            c.reasons.iter().any(|r| r.contains("主体")),
+            "{:?}",
+            c.reasons
+        );
+        assert!(
+            !c.reasons.iter().any(|r| r.contains("动作")),
+            "未指定字段不得出现在理由里：{:?}",
+            c.reasons
+        );
+        // 一个字段都没写：总分 0、降级并注明无可比对字段。
+        let brief = ImageBrief {
+            subject: String::new(),
+            action: String::new(),
+            environment: String::new(),
+        };
+        let c = compare_image_desc(&brief, None, &img_desc(), 300, &[]);
+        assert_eq!(c.total_permille, 0);
+        assert_eq!(c.verdict, ImageCheckVerdict::Demote);
+        assert!(
+            c.reasons.iter().any(|r| r.contains("无可比对字段")),
+            "{:?}",
+            c.reasons
+        );
+        // expand_image_brief_fields：只留 spec 写了的字段，framing 不进总分。
+        let fields = expand_image_brief_fields(&["subject".to_string(), "framing".to_string()]);
+        assert_eq!(fields, vec!["subject"]);
+        let fields = expand_image_brief_fields(&[
+            "subject".to_string(),
+            "action".to_string(),
+            "environment".to_string(),
+            "framing".to_string(),
+        ]);
+        assert_eq!(fields, vec!["subject", "action", "environment"]);
     }
 
     #[test]

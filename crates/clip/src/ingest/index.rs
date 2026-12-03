@@ -387,6 +387,108 @@ pub fn merge_provenance(dir: &Path, src: &str, row: Provenance) -> Result<(), St
     )
 }
 
+/// 静帧图片库的一行（D98：`media/images.yaml` 的写盘形状，与 load.rs 的
+/// `raw::Image` 同款：src 必填；desc 四字段（缺描述不进候选，D71 同款）；
+/// w/h 可选；authorized 缺省 None——未标注视为已授权（C-M2 D1 同款）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IndexImage {
+    pub src: String,
+    pub desc: BTreeMap<String, String>,
+    pub w: Option<u32>,
+    pub h: Option<u32>,
+    pub authorized: Option<bool>,
+}
+
+/// 读现有 `media/images.yaml`（不存在 = 空表；解析失败报 Err，不静默丢数据，
+/// 原则⑦）。行不是映射、缺 src 时报清（不跳过损坏行）。
+pub fn read_images(dir: &Path) -> Result<BTreeMap<String, IndexImage>, String> {
+    let path = dir.join("media/images.yaml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BTreeMap::new());
+        }
+        Err(e) => return Err(format!("读 {} 失败：{e}", path.display())),
+    };
+    let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text)
+        .map_err(|e| format!("解析 {} 失败：{e}，先修好它再入库", path.display()))?;
+    let mut out = BTreeMap::new();
+    if let Some(images) = v.get("images").and_then(|x| x.as_mapping()) {
+        for (k, img) in images {
+            let id = k
+                .as_str()
+                .ok_or_else(|| "media/images.yaml：图片 ID 不是字符串".to_string())?;
+            let m = img
+                .as_mapping()
+                .ok_or_else(|| format!("media/images.yaml {id}：图片行应为映射"))?;
+            let get_s = |key: &str| {
+                m.get(serde_yaml_ng::Value::String(key.to_string()))
+                    .and_then(|x| x.as_str())
+                    .map(str::to_string)
+            };
+            let src = get_s("src").ok_or_else(|| format!("media/images.yaml {id}：缺 src"))?;
+            let mut desc = BTreeMap::new();
+            if let Some(d) = m
+                .get(serde_yaml_ng::Value::String("desc".to_string()))
+                .and_then(|x| x.as_mapping())
+            {
+                for (dk, dv) in d {
+                    if let (Some(dk), Some(dv)) = (dk.as_str(), dv.as_str()) {
+                        desc.insert(dk.to_string(), dv.to_string());
+                    }
+                }
+            }
+            let get_u32 = |key: &str| {
+                m.get(serde_yaml_ng::Value::String(key.to_string()))
+                    .and_then(|x| x.as_u64())
+                    .and_then(|n| u32::try_from(n).ok())
+            };
+            let authorized = m
+                .get(serde_yaml_ng::Value::String("authorized".to_string()))
+                .and_then(|x| x.as_bool());
+            out.insert(
+                id.to_string(),
+                IndexImage {
+                    src,
+                    desc,
+                    w: get_u32("w"),
+                    h: get_u32("h"),
+                    authorized,
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// 写 `media/images.yaml`：手写发射器，样式与既有夹具一致——顶层 `images:`，
+/// 行按 BTreeMap 排序；desc 用 `flow_desc`（四字段固定顺序）；w/h/authorized
+/// 只在 Some 时写；空表写 `images: {}`。同一输入逐字节相同（原则⑦）。
+pub fn write_images(dir: &Path, images: &BTreeMap<String, IndexImage>) -> Result<(), String> {
+    let mut out = String::new();
+    if images.is_empty() {
+        out.push_str("images: {}\n");
+    } else {
+        out.push_str("images:\n");
+        for (id, img) in images {
+            out.push_str(&format!("  {}:\n", yaml_str(id)));
+            out.push_str(&format!("    src: {}\n", yaml_str(&img.src)));
+            out.push_str(&format!("    desc: {}\n", flow_desc(&img.desc)));
+            if let Some(w) = img.w {
+                out.push_str(&format!("    w: {w}\n"));
+            }
+            if let Some(h) = img.h {
+                out.push_str(&format!("    h: {h}\n"));
+            }
+            if let Some(a) = img.authorized {
+                out.push_str(&format!("    authorized: {a}\n"));
+            }
+        }
+    }
+    std::fs::write(dir.join("media/images.yaml"), out)
+        .map_err(|e| format!("写 {} 失败：{e}", dir.join("media/images.yaml").display()))
+}
+
 fn string_map(v: &serde_yaml_ng::Value, key: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     if let Some(m) = v.get(key).and_then(|x| x.as_mapping()) {
@@ -1186,5 +1288,76 @@ mod tests {
         assert_eq!(yaml_str("120"), "\"120\"");
         assert_eq!(yaml_str("a: b"), "\"a: b\"");
         assert_eq!(yaml_str(""), "\"\"");
+    }
+
+    #[test]
+    fn images_yaml_round_trips() {
+        // D98：images.yaml 写盘 → 读盘往返；行按 id 排序、逐字节确定；
+        // desc 空时写 `desc: {}`，w/h/authorized 只在 Some 时写。
+        let dir = std::env::temp_dir().join(format!("clip-ingest-test-img-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("media")).unwrap();
+        let mut images = BTreeMap::new();
+        let mut desc = BTreeMap::new();
+        desc.insert("景别".to_string(), "远".to_string());
+        desc.insert("主体".to_string(), "工厂".to_string());
+        desc.insert("动作".to_string(), "静止".to_string());
+        desc.insert("环境".to_string(), "黄昏".to_string());
+        images.insert(
+            "img:factory".to_string(),
+            IndexImage {
+                src: "media/user_upload/factory.jpg".to_string(),
+                desc,
+                w: Some(1920),
+                h: Some(1080),
+                authorized: Some(true),
+            },
+        );
+        images.insert(
+            "img:sea".to_string(),
+            IndexImage {
+                src: "media/user_upload/sea.jpg".to_string(),
+                desc: BTreeMap::new(),
+                w: Some(1),
+                h: Some(1),
+                authorized: None,
+            },
+        );
+        write_images(&dir, &images).unwrap();
+        let text = std::fs::read_to_string(dir.join("media/images.yaml")).unwrap();
+        assert!(text.contains("\"img:factory\":"), "{text}");
+        assert!(
+            text.contains("desc: {景别: 远, 主体: 工厂, 动作: 静止, 环境: 黄昏}"),
+            "{text}"
+        );
+        assert!(text.contains("authorized: true"), "{text}");
+        assert!(text.contains("desc: {}"), "{text}");
+        assert!(!text.contains("authorized: false"), "{text}");
+        let back = read_images(&dir).unwrap();
+        assert_eq!(back, images);
+        // 同一输入再写一次逐字节相同（原则⑦）。
+        write_images(&dir, &images).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("media/images.yaml")).unwrap(),
+            text
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn images_yaml_missing_file_is_empty_and_bad_row_errors() {
+        let dir =
+            std::env::temp_dir().join(format!("clip-ingest-test-img2-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("media")).unwrap();
+        assert!(read_images(&dir).unwrap().is_empty());
+        std::fs::write(
+            dir.join("media/images.yaml"),
+            "images:\n  \"img:x\":\n    desc: {}\n",
+        )
+        .unwrap();
+        assert!(
+            read_images(&dir).is_err(),
+            "缺 src 的行须报 Err，不静默丢行"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
