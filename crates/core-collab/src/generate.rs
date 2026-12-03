@@ -63,7 +63,9 @@ impl ProvenanceSnapshot {
 /// （锁定成功时）或条目的 `check` 字段（拒绝锁定时），不只打印在终端上。
 /// `kind` 与结论、数值、理由四项齐全；各 kind 专用的数值字段只在相关 kind
 /// 出现时写（`skip_serializing_if`），不编无关字段。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// 注意：U13 起 `music` 的响度实测值是 `f64`，故本 struct 只派生 `PartialEq`
+/// 不派生 `Eq`（浮点无全等语义；`LockRecord` 同款处理）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LockCheck {
     /// kind：`image` / `video` / `music`。
     pub kind: String,
@@ -72,7 +74,7 @@ pub struct LockCheck {
     pub verdict: String,
     /// 理由（多条用 `；` 连接；拒绝时写明拒绝原因）。
     pub note: String,
-    /// image：比对阈值（interim 500‰，U20 未校准前的临时值，见 `clip execute`）。
+    /// image：比对阈值（已校准 300‰，U20，D97）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threshold_permille: Option<i64>,
     /// image：总分（三字段 `similarity_permille` 的最小值，D67）。
@@ -99,9 +101,18 @@ pub struct LockCheck {
     /// music：实有小节数（D62）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual_bars: Option<u32>,
-    /// music：响度处置（本次一律 `"not_measured"`——入库时未量响度，U13）。
+    /// music：响度处置（`"pass"` / `"warn"` / `"reject"` / `"not_measured"`，U13，D64）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loudness: Option<String>,
+    /// music：入库实测的综合响度（LUFS，U13，D63）；旧库无此字段时不写。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness_lufs: Option<f64>,
+    /// music：入库实测的真峰（dBTP，U13，D63）；旧库无此字段时不写。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub true_peak_db: Option<f64>,
+    /// music：可纠正档的建议 `level`（dB，U13，D64；只在警告档写）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_level_db: Option<i32>,
 }
 
 /// 锁模式（设计 §3.1、§5）：产出本身 / 引用 / 只存源描述。
@@ -288,7 +299,8 @@ pub fn fingerprint(
 /// hash + 词级时间），库引用锁的是引用（entry_ref + entry_hash +
 /// library_version + 快照），所以只复用文件级形状（`{entries, format}` +
 /// pretty JSON），不复用条目形状；本 struct 的扩展字段就是为此加的。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// 注意：`check` 含 `f64` 响度实测值（U13），故只派生 `PartialEq` 不派生 `Eq`。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LockRecord {
     /// 生产者：包 id（如 `tts-mimo`、`lib-image`）。
     pub provider: String,
@@ -684,8 +696,8 @@ mod tests {
             check: LockCheck {
                 kind: "image".to_string(),
                 verdict: "pass".to_string(),
-                note: "总分 1000‰，阈值 500‰".to_string(),
-                threshold_permille: Some(500),
+                note: "总分 1000‰，阈值 300‰".to_string(),
+                threshold_permille: Some(300),
                 total_permille: Some(1000),
                 ..LockCheck::default()
             },

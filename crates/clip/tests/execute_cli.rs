@@ -222,11 +222,11 @@ fn execute_library_hit_end_to_end() {
         prov.get("content_id").is_none(),
         "无 content_id 时不带该字段"
     );
-    // check 记录：四字段全中，通过，阈值 500 写进去了。
+    // check 记录：四字段全中，通过，阈值 300 写进去了（U20 已校准，D97）。
     let check = &img["check"];
     assert_eq!(check["kind"], "image");
     assert_eq!(check["verdict"], "pass");
-    assert_eq!(check["threshold_permille"], 500);
+    assert_eq!(check["threshold_permille"], 300);
     assert_eq!(check["total_permille"], 1000);
     assert_eq!(check["subject_permille"], 1000);
     assert_eq!(
@@ -296,7 +296,7 @@ fn execute_one_sentence_spec_demotes_but_locks() {
     let lock = lock_file(&dir);
     let check = &lock["entries"]["gen:img.S2.1"]["check"];
     assert_eq!(check["verdict"], "warn");
-    assert_eq!(check["threshold_permille"], 500);
+    assert_eq!(check["threshold_permille"], 300);
     assert_eq!(check["total_permille"], 0);
     assert_eq!(check["subject_permille"], 1000);
     assert_eq!(check["action_permille"], 0);
@@ -347,7 +347,7 @@ fn execute_image_framing_conflict_refused() {
     assert!(entry["lock_ref"].is_null(), "{gens}");
     assert_eq!(entry["check"]["verdict"], "refused");
     assert_eq!(entry["check"]["framing"], "conflict");
-    assert_eq!(entry["check"]["threshold_permille"], 500);
+    assert_eq!(entry["check"]["threshold_permille"], 300);
     let ph = placeholder(&gens, "gen:img.S2.1").expect("占位卡应还在");
     assert_eq!(
         ph["state"], "generating",

@@ -337,6 +337,10 @@ pub struct Music {
     pub bars: u32,
     /// 一拍的长度
     pub beat: Tick,
+    /// U13：入库时实测的综合响度（LUFS）；旧库无此字段记 None。
+    pub loudness_lufs: Option<f64>,
+    /// U13：入库时实测的真峰（dBTP）；旧库无此字段记 None。
+    pub true_peak_db: Option<f64>,
 }
 
 #[derive(Clone, Debug)]

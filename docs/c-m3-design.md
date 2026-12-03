@@ -18,7 +18,7 @@
 > - **待定①**：geo-base 接不接确定型生成插件（stage6-plan.md 决策表第 7 行，建议接）。
 > - **待定②**：样片题材沿不沿用 §15 混合解说片（stage6-plan.md 决策表第 6 行，题材待定）。
 >
-> 决策编号：D1–D95（每条写清原则依据）；未决：U5–U23（U1–U4、U22、U24 已定，见 §12）；验收：A1–A10（见 §10）。
+> 决策编号：D1–D97（每条写清原则依据）；未决：U5–U23（U1–U4、U13、U20、U22、U24 已定，见 §12）；验收：A1–A10（见 §10）。
 
 ## 1. 定位与推导链：为什么是“库优先”
 
@@ -464,7 +464,7 @@ generators.yaml 里的状态、由 execute 写，load 不写占位；`{gen:}` �
 
 **D93——图片的召回与反向检查（U24 ④，已定 2026-12-03）：** 现状已够，不补：
 - 库查找：`lookup_images`（确定性文本匹配 + 硬过滤：authorized、risk unknown、景别明确冲突、缺描述），与 `recall()` 的 ShotView 路平行但不复用（U3 定案见 D94）。
-- 反向检查：D66/D67/D68 已实现（`compare_image_desc`，interim 阈值 500‰，execute 时跑；景别冲突拒绝，其余低于阈值降级警告）。U24 不改阈值（U20 未校准，仍是 interim）。
+- 反向检查：D66/D67/D68 已实现（`compare_image_desc`，已校准阈值 300‰（U20，D97），execute 时跑；景别冲突拒绝，其余低于阈值降级警告）。
 - `clip find`：镜头专用，不返回图片（本 lane 不改；图片查找走 Generate 的 lib-image produce；如需统一查找另开 lane）。find 默认 clean/attribution 的口径在图片路同样适用——`lookup_images` 里 risk unknown 硬过滤（D32/D36 同款）。
 - 向量：图片向量尚未进 vectors.bin（Image 文档原话“将来由 embed 扩展填”）；`lookup_images` 是纯文本匹配，U24 不接向量召回（另开 lane）。
 
@@ -490,9 +490,9 @@ generators.yaml 里的状态、由 execute 写，load 不写占位；`{gen:}` �
   D27 的出口检查读的就是这张表）。写盘走 core-store 的 `write_generate_lock`
   （仿 `write_tts_lock`）：`write_edited` 拒绝写 locks/，变更集绝不能写锁。
 - 反向检查接线（`generate_check.rs` 的纯函数）：image 按 D66/D67/D68 字段比对
-  （阈值用 interim 500‰，见 §8.2 注记）；video 不新增检查（D70），只验条目仍在库里；
+  （阈值用已校准 300‰（U20，D97），见 §8.3）；video 不新增检查（D70），只验条目仍在库里；
   music 节拍用 `check_music_beats`（所需小节数从 spec duration 下限推导），
-  响度一律走 `classify_loudness(None, …)` 的 NotMeasured → Incomplete（D63/D10，见 §8.2 注记）。
+  响度按 D63/D64 读入库存量分档（已校准常量 D96，见 §8.2）。
 - 检查不通过的分档：image `HardFilter`（景别明确冲突）与 music 节拍 `Rejected`
   （小节数不够）**拒绝锁定**——不写锁、不删占位卡，占位卡 reason 更新为失败理由
   （state 保持 generating），check 记录写进条目（条目加 `check` 字段，`lock_ref` 保持 null），
@@ -1160,7 +1160,7 @@ design.md §3.1 第 3 条写“只引用，不复制”，而 C-M1 已实现的 
 **D61（TTS 检查结果的归属）**：`asr_permille` 与 `words_estimated` 只写进锁文件条目，不写回
 `narration.yaml`。原则⑤：文字是 `narration.yaml` 的，检查结果是锁文件的。
 
-### 8.2 音乐：节拍复用入库结果，响度只定结构、不定数字
+### 8.2 音乐：节拍复用入库结果，响度已校准（D96）
 
 **D62（音乐节拍检查 = 复用入库时已算的值，不重算）**：反向检查的节拍侧直接读 `MusicDraft` 入库时写进
 索引的 `bpm / meter / bars`，与槽位要求（`fit: bars` 所需小节数、段落切点吸附的目标）做确定性比对；
@@ -1168,31 +1168,55 @@ design.md §3.1 第 3 条写“只引用，不复制”，而 C-M1 已实现的 
 入库时已算过；C-M1 的 `CONFIDENCE_MIN = 1.5` 门已在入库时把不可信的 BPM 挡在库外，反向检查不再重复检测；
 小节数够不够是算术，交给程序，不靠模型判断。
 
-**D63（音乐响度检查：只定“在哪量、存在哪、什么处置”，量与阈值待定）**：响度在**入库时量一次**、
-以一个数值字段存进音乐条目（与 `bpm` 同口径），查找/反向检查时只读这个数，不对音频文件重算。
-量用什么（候选：ffmpeg loudnorm 的综合响度，或 RMS dBFS，二选一）与阈值多少，**待定（未决 U13）**，
-须按真实配乐库实测校准后定，仿 `c-m2-recall.md` §6 的做法（真实分布定阈值，不拍脑袋）；实现阶段核实
-仓库现有工具链（`scripts/music_beats.py` 同款 python 助手或 ffmpeg）能否直接产出该量，能则复用、
-不能则另起助手脚本，不硬编。处置分两档（见 D64）。
+**D63（音乐响度检查：只定“在哪量、存在哪、什么处置”，量与阈值已定，见 D96）**：响度在**入库时量一次**、
+以数值字段存进音乐条目（与 `bpm` 同口径），查找/反向检查时只读这个数，不对音频文件重算。
+量与阈值已按真实配乐库实测校准后定（D96，未决 U13 已结掉），仿 `c-m2-recall.md` §6 的做法
+（真实分布定阈值，不拍脑袋）；仓库现有工具链核实：`scripts/music_beats.py` 只做节拍检测、无响度函数，
+本机 ffmpeg 8.1.2 带 `loudnorm` 滤镜，可直接产出该量——所以接 ffmpeg，不另起助手脚本。处置分两档（见 D64）。
 
 **D64（音乐响度处置：可纠正的警告，不可纠正的拒绝）**：响度偏离但在系统可纠正范围内的（即调
 `content.yaml` 的音乐 `level` 能补回来的，`level` 是 design.md §6.8 已有的机制），只警告并标注，
 同时在检查结果里给出建议 `level` 值，**不阻塞、不拒绝**；响度落在不可纠正区间的（近静音或削波，
-区间边界待定，属未决 U13 的一部分），拒绝进入候选，理由写明实测值与区间。原则④、⑦：电平可调是系统的事，
+区间边界见 D96），拒绝进入候选，理由写明实测值与区间。原则④、⑦：电平可调是系统的事，
 不拿它为难人；警告与拒绝的边界是确定的规则，不是临场判断；与 D59 同款的“警告不阻塞”口径。
+
+**D96（音乐响度校准值，U13 已定 2026-12-03）**：量 = ffmpeg loudnorm 的综合响度（LUFS，`input_i`）
++ 真峰（dBTP，`input_tp`），EBU R128 单次测量，不做归一化、不写文件；RMS dBFS 作对照实测后弃用
+（与 LUFS 走势一致、差约 3.5 dB，但无感知加权、无门限，loudnorm 是标准量且代码已实现）。
+样本 10 个真实音频文件（2 首独立配乐、3 个成片混音、3 条开罗实拍音轨、2 段旁白；
+见 `~/workspace/clip-acceptance/u13-u20-calibration/CALIBRATION-REPORT.md`）：
+- 目标响度 `LOUDNESS_TARGET_LUFS = -16.0` LUFS（播客/语音主导标准；落在两首独立配乐 -13.08 / -23.52 之间：
+  vibe-bgm 高 2.92 dB → 警告建议 level -3 dB，yangguan 低 7.52 dB → 通过）。
+- 可补最大衰减 `LOUDNESS_MAX_ATTEN_DB = 12.0` dB（拒绝线 -4 LUFS：最响真实音乐 -13.08 离线 9 dB；
+  商业母带最响约 -8 LUFS 仍可纠正；0 dBFS 正弦波实测 -2.95 LUFS 落在拒绝区）。
+- 近静音下限 `LOUDNESS_SILENCE_FLOOR_LUFS = -60.0` LUFS（最静真实音频 -43.92，离下限 16 dB；
+  -60.05 LUFS 探针被拒绝；数字静音 loudnorm 给 `-inf`，解析后非有限值 → NotMeasured，不进拒绝档）。
+- 削波真峰上限 `LOUDNESS_CLIP_TRUE_PEAK_DB = +1.0` dBTP（旧测试常量 -1.0 被证伪：10 个真实文件里
+  4 个真峰高于 -1.0，含 C-M1 校准曲 vibe-bgm -0.75 与开罗实拍 +0.34；最高实测 +0.34，+1.0 留 0.66 dB 余量）。
+- 处置：偏响且差值 ≤ 12 dB → 警告 + 建议 level（-diff 取整，-60..0）；差值 > 12 dB、或 < -60 LUFS、
+  或真峰 > +1.0 dBTP → 拒绝，理由写明实测值与区间；比目标轻但高于静音下限 → 通过
+  （level 只能衰减，补不回来也不为难人）。
+- 落盘：`analyze` 在节拍草稿建成后调 `attach_loudness` 实测一次，写进 `MusicDraft` →
+  `IndexMusic` → `media/index.yaml` 的 music 行（`loudness_lufs` / `true_peak_db`，保留一位小数；
+  测不出记 None，不写字段、未动条目逐字节不变）；core-model `Music` 与 core-store raw `Music`
+  同款贯通（旧库行无字段 → None）。检查（`clip execute`）只读存量，不对音频重算；
+  锁记录 check 写 `loudness`（pass/warn/reject/not_measured）+ 实测值 + 警告档的 `suggested_level_db`。
+- 旧库处置：无响度字段的音乐条目 → NotMeasured → Incomplete，标注后继续锁定；
+  回填走 `clip ingest --force` 全重算（既有机制，哈希一致复用旧条目时不量，所以必须 --force），不新开命令。
+原则③（入库量一次永久复用）、⑤（响度事实只有一个主人：入库时的实测值）、⑦（分档是确定的算术）。
 
 **D65（音乐检查不碰 C-M1 的 1.5 门）**：入库置信度门 `CONFIDENCE_MIN = 1.5` 维持原样、仍是入库时的
 拒绝条件；反向检查不复核置信度、不改该阈值。原则⑦：同一数字只在一个地方做决定，不在两个环节重复裁决；
 1.5 本身仍是暂定口径、待更多真实曲目校准（C-M1 遗留，见 U21），C-M3 不借反向检查之名悄悄改它。
 
-**注记（2026-12-02 执行命令 lane，§8.2 的两处临时口径）**：
-- **响度 NotMeasured**：D63 定响度在入库时量、检查只读存量，但 `IndexMusic` 无响度字段、
-  入库时根本没量，所以本次响度一律走 `classify_loudness(None, …)` 的 NotMeasured → check 记
-  Incomplete（D10：标注后继续锁定），note 写“响度未实测（U13）：入库时未量响度，本次不阻塞锁定”。
-  不要为响度编阈值、不要在生产路径里调 `measure_loudness_lufs`（该函数只留给 U13 定了量与阈值之后）。
-- **interim 阈值 500**：生图比对的总分阈值用 interim 值 **500‰**（U20 未校准前的临时值，
-  与 resynth 的 `ALIGN_MIN_PERMILLE = 500` 同量级；**必须把所用阈值写进锁记录的 check 里**
-  （`threshold_permille: 500`），校准后重定，不静默冻结假阈值）。
+**注记（2026-12-02 执行命令 lane 的临时口径，已由 U13/U20 lane 结掉）**：
+- **响度 NotMeasured（旧库）**：D63 定响度在入库时量、检查只读存量；旧库音乐条目无响度字段时
+  响度走 `classify_loudness(None, …)` 的 NotMeasured → check 记 Incomplete（D10：标注后继续锁定），
+  note 写“响度未实测：旧库无响度字段（`clip ingest --force` 回填），本次不阻塞锁定”。
+  新入库的条目已有响度字段，按 D96 分档。
+- **interim 阈值 500（已作废）**：生图比对的总分阈值曾用 interim 值 **500‰**（U20 未校准前的临时值，
+  与 resynth 的 `ALIGN_MIN_PERMILLE = 500` 同量级）；2026-12-03 按真实图片库校准为 **300‰**（D97），
+  所用阈值写进锁记录的 check 里（`threshold_permille: 300`）。
 
 ### 8.3 生图：库图用入库描述比对，VLM 现场重写只留给生成槽位
 
@@ -1220,8 +1244,25 @@ spec 的主体对入库 `主体`、spec 的动作对入库 `动作`、spec 的�
 **D68（库图比对低于阈值：降级并注明理由，不硬过滤；景别明确冲突除外）**：总分低于阈值的库图不从候选里删除，
 只在排序里降级、理由写明哪一字段低了多少分（与 `c-m2-recall.md` D13/D14“已用降级、画质只 tiebreak”的
 同款做法）；但 `framing` 与入库 `景别` 明确冲突（超出相邻一档，C-M2 D29/D30 同款容差）时硬过滤。
-阈值本身**待定（未决 U20）**，须按真实图片库校准后定，换描述模型重校准。原则⑧、①：描述是模型写的、
+阈值已按真实图片库校准为 **300‰**（D97，未决 U20 已结掉），换描述模型重校准。原则⑧、①：描述是模型写的、
 可能错，硬过滤会错杀正确答案；降级让人一眼看到为什么沉底；用户明确写出的景别是意图的一部分，冲突即不合法。
+
+**D97（生图比对阈值校准值，U20 已定 2026-12-03）**：阈值 **300‰**（interim 500‰ 作废）。
+样本：真实 VLM 描述 20+ 条（A7 样片 5 个镜头 + C-M1 验收库 15+ 个镜头 + U24 两张真帧）；
+匹配样本 10 对（同一画面意思的同义改写 brief vs 同一描述），总分
+`[0, 166, 166, 400, 428, 500, 545, 555, 571, 1000]`；不匹配样本 90 对（i 号 brief × j 号描述，
+i≠j），其中跨事件 58 对**全部恰好为 0**，同事件 32 对分布 0–500。
+推导：阈值 300 时匹配通过 7/10、跨事件误通过 0/58；interim 500 时匹配仅通过 5/10、跨事件误通过同样 0/58；
+300 落在平台区（166, 400] 正中——该区间内匹配通过率与跨事件误通过率都不变，300 取整、居中。
+阈值只管降级线（D68：低于阈值降级注明理由，不删除候选；景别明确冲突另走硬过滤），写进锁记录 check
+（`threshold_permille: 300`）。
+残留（阈值修不了，记下不硬编）：① 3 对匹配失败（0、166、166）是字符级 Levenshtein 看不懂同义词
+（“着火的楼” vs “燃烧的建筑物”、“撞坏了停着不动” vs “车头损毁静止”）的度量局限，要修须换语义度量，
+另行定；② 一句话 spec（只写 subject）时 action/environment 空串比对得 0，总分恒 0、恒降级
+（U24 live 已见），与阈值无关——D67 注记要求调用方先把一句话 spec 展开成四字段 brief，但 execute
+现未展开，只记 `spec_fields` 区分“未指定”与“不匹配”，属设计缺口，另行定。
+校准脚本与完整报告见 `~/workspace/clip-acceptance/u13-u20-calibration/`（`u20-calibrate.py` +
+`CALIBRATION-REPORT.md`）。原则⑦（阈值是确定的、可复现的数）、①（度量局限说清，不拿阈值冒充语义理解）。
 
 **D69（生成槽位接通后，生图反向检查才启用 VLM 现场重写）**：将来接上生图服务商时，对每张生成图：
 用 C-M1 已有的 `vlm.rs` 链路（同一模型、同一提示词、推理默认关、同一四字段结构）现场写描述，再按
@@ -1325,8 +1366,7 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 
 验收方法总则（仿 `c-m2-recall.md` §12）：凡涉及库查找排序/召回的，先在真实库、真实向量/描述上跑
 离线预期（夹具或脚本），再在 second 本机 live 跑同一输入逐项比对；两者不一致先修实现、不改断言。
-凡涉及数字阈值的（D63/D68 的待定阈值），验收只断言“有阈值、有记录、可复现”，不断言具体数值——
-数值等校准后再冻结成断言。
+数字阈值已校准冻结成断言（D96/D97），不再只断言“有阈值、有记录、可复现”。
 
 ### 10.1 里程碑验收逐项
 
@@ -1358,7 +1398,7 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
     再跑反向检查，输出检查记录。VLM live 调用**不进**本验收（C-M3 库优先阶段 D69 的现场重写未实现；
     检查用的是入库时已存的描述）。
   - 断言：检查记录含四字段逐项比对结果（景别等值与否、三字段各自的 `similarity_permille`、总分=最小值）、
-    阈值（实现阶段填入的校准值）与结论（通过/降级/硬过滤）；低于阈值的图在候选里降级且理由写明低了哪一字段（D68）。
+    阈值（已校准 300‰，D97）与结论（通过/降级/硬过滤）；低于阈值的图在候选里降级且理由写明低了哪一字段（D68）。
   - 通过标准：检查记录字段齐全、数值可复现（同一输入两次跑同一结果）；降级行为与理由一致。
 - **A5：已锁定的素材换服务商不被覆盖**
   - 怎么测：夹具工程先锁一份 TTS（`locks/tts.lock.json` 有条目、音频在 `gen/`）与一份库查找锁定的素材
@@ -1411,8 +1451,11 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | `image_desc_compare_fieldwise` | 反向检查生图分支：四字段逐项比对，景别等值、三字段 `similarity_permille`、总分取最小值（**已存在**，`generate_check.rs`，执行命令 lane 只接线、不重复造） |
 | `image_desc_compare_low_score_demotes` | 反向检查生图分支：低于阈值降级并注明低了哪一字段，不删除候选；景别冲突时硬过滤（**已存在**，`generate_check.rs`） |
 | `music_beat_shortage_rejected_from_slot` | 反向检查音乐分支：小节数不够的音乐拒绝进入该槽位候选，理由写明需/实有小节数（**已存在**，`generate_check.rs`） |
-| `music_loudness_correctable_warns` | 反向检查音乐分支：响度可纠正偏离时警告并给出建议 `level`，不拒绝（阈值用测试内常量，不冻结真实阈值）（**已存在**，`generate_check.rs`） |
-| `music_loudness_uncorrectable_rejected` | 反向检查音乐分支：响度落入不可纠正区间时拒绝进入候选（区间边界用测试内常量）（**已存在**，`generate_check.rs`；另含未测量记 NotMeasured 的断言） |
+| `music_loudness_correctable_warns` | 反向检查音乐分支：响度可纠正偏离时警告并给出建议 `level`，不拒绝；已校准常量（D96）+ 真实值断言（vibe-bgm -13.08 LUFS → 建议 level -3dB，yangguan -23.52 LUFS → 通过）（2026-12-03 U13 校准后更新，`generate_check.rs`） |
+| `music_loudness_uncorrectable_rejected` | 反向检查音乐分支：响度落入不可纠正区间时拒绝进入候选（已校准常量 D96；另含未测量记 NotMeasured、数字静音 -inf 记 NotMeasured 的断言；真实最高真峰 +0.34 dBTP 不拒绝的校准点）（2026-12-03 U13 校准后更新，`generate_check.rs`） |
+| `image_check_threshold_calibrated_300` | 反向检查生图分支：阈值 300‰（D97）——同义改写总分 500 通过、跨事件不匹配总分 0 降级、度量局限（同义改写动作 0‰）记为残留（2026-12-03 U20 校准新增，`generate_check.rs`） |
+| `attach_loudness_measures_and_stores_lufs` | U13 入库：`attach_loudness` 对真实 wav 量出响度并写进草稿；数字静音测不出（-inf）时草稿保持 None、不拦入库；无 ffmpeg 时跳过（2026-12-03 U13 新增，`ingest/music.rs`） |
+| `music_loudness_round_trips` | U13 落盘：响度字段随 music 行落盘、读回（一位小数）；无响度字段的旧库行不写字段、逐字节不变（2026-12-03 U13 新增，`ingest/index.rs`） |
 | `chart_data_mismatch_rejected` | 反向检查图表分支：回执数据与 spec 任一值不等即拒绝入库并报错（**已存在**，`generate_check.rs`） |
 | `chart_data_match_passes` | 反向检查图表分支：回执与 spec 逐项相等即通过，记录校验结果（**已存在**，`generate_check.rs`） |
 | `entry_hash_is_deterministic_and_sensitive` | 执行命令：锁记录确定性——同一输入两次 entry_hash 相同；换一个条目描述则 entry_hash 变（2026-12-02 执行命令 lane 新增；U4 lane 从 `execute.rs` 搬进 `core-store/entry_hash.rs`，execute 与 load 调同一个函数） |
@@ -1486,7 +1529,7 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | `generate_library_miss_end_to_end` | 三种 kind 查不到时 CLI 输出“库里没有”+ 已搜条数，退出码为“未找到”而非错误（A2 的 CLI 级） |
 | `generate_dry_run_library_zero_end_to_end` | dry-run 输出里三项库查找成本为零（A3 的 CLI 级） |
 | `generate_locked_asset_survives_provider_change_cli` | 换服务商配置后重跑，锁文件与产物哈希不变（A5 的 CLI 级） |
-| `execute_library_hit_end_to_end` | 执行命令：库命中 → execute → 锁落盘 → lock_ref 非 null → 占位卡已删；锁记录字段齐全（U22 字段表、check 含 interim 阈值 500、音乐响度 Incomplete 不阻塞锁定）（2026-12-02 执行命令 lane 新增，`execute_cli.rs`） |
+| `execute_library_hit_end_to_end` | 执行命令：库命中 → execute → 锁落盘 → lock_ref 非 null → 占位卡已删；锁记录字段齐全（U22 字段表、check 含已校准阈值 300、音乐响度 Incomplete 不阻塞锁定）（2026-12-02 执行命令 lane 新增，2026-12-03 阈值 500→300，`execute_cli.rs`） |
 | `execute_one_sentence_spec_demotes_but_locks` | 执行命令：一句话 spec（只写 subject）降级但锁定；check 里记明 spec 只提供了 subject（2026-12-02 执行命令 lane 新增） |
 | `execute_image_framing_conflict_refused` | 执行命令：景别冲突拒绝锁定（commit 后库描述漂移）；不写锁、占位卡 reason 更新、条目存 check、lock_ref 保持 null；再次执行同一结果、文件不再重复写（2026-12-02 执行命令 lane 新增） |
 | `execute_music_beat_shortage_refused` | 执行命令：节拍不够拒绝锁定（M1 first_bar 2s 的库：propose 按总长命中，execute 按小节数拒绝；first_bar=0 时该缺口走不到）；占位卡 reason 更新（2026-12-02 执行命令 lane 新增） |
@@ -1507,6 +1550,13 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | `export_waiting_while_generating` | D27：Web `/api/export` 只有 `generating` 时返 409 + `export_waiting` JSON（2026-12-02 D27 新增，`web.rs` 单元测试） |
 | `sample_flow_no_handwritten_index` | 阶段级衔接：新闻类样片（开罗环城路大火）从入库到编译到 OTIO 导出全通，`media/index.yaml` 由程序生成（A7 的 CLI 级；已通过 2026-12-02） |
 | `golden_and_unit_still_green` | 质量门：`cargo test` 全过、`golden run` 全过（A8，不新增断言，只作为验收前置） |
+| `music_loud_warn_suggests_level` | U13/D96：真实值 vibe-bgm（-13.1 LUFS / TP -0.8）→ 警告、建议 level -3dB，警告后继续锁定；锁记录 check 含实测值与 `suggested_level_db`（2026-12-03 U13 新增，`calibration_cli.rs`） |
+| `music_quiet_passes` | U13/D96：真实值 yangguan（-23.5 LUFS / TP -2.2）比目标轻但高于静音下限 → 通过（2026-12-03 U13 新增） |
+| `music_old_library_incomplete` | U13/D96：旧库无响度字段 → Incomplete，标注后继续锁定；回填走 `clip ingest --force`（2026-12-03 U13 新增） |
+| `music_over_loud_refused` | U13/D96：-2.0 LUFS（比目标高 14 dB > 可补 12 dB）→ 拒绝锁定，不写锁、占位卡留着（2026-12-03 U13 新增） |
+| `music_near_silent_refused` | U13/D96：-65.0 LUFS（低于静音下限 -60 LUFS）→ 拒绝锁定（2026-12-03 U13 新增） |
+| `music_true_peak_refused` | U13/D96：真峰 +1.5 dBTP（高于上限 +1.0 dBTP）→ 拒绝锁定（2026-12-03 U13 新增） |
+| `image_total_333_passes_at_calibrated_threshold` | U20/D97：总分 333‰（在 300 与 interim 500 之间，commit 后改描述漂移出来）→ 校准后通过；check 含 `threshold_permille: 300`（2026-12-03 U20 新增） |
 
 ## 12. 未决
 
@@ -1576,8 +1626,11 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 - **U12（配乐风格 / 情绪 tags 的落点）**：二选一：`IndexMusic` 加 `tags` 字段，或 `provenance` 加
   `tags` 字段。目前 tags 无落点，风格 / 情绪只存在于收集时的查询词里。配乐是否以后做描述向量召回，
   不在 C-M3 做（D55 已定：确定性筛选）。
-- **U13（音乐响度与能量 / 情绪音频分析）**：设计 §8 要求音乐反向检查“节拍和响度”，`music.rs`
-  现无响度函数；能量 / 情绪无音频分析器。做不做、用什么工具，待定。D63 只定了结构与处置分档。
+- **U13（音乐响度，已定 2026-12-03，见 D96）**：量 = ffmpeg loudnorm 综合响度 LUFS + 真峰 dBTP；
+  目标 -16.0 LUFS、可补 12 dB、静音下限 -60.0 LUFS、削波上限 +1.0 dBTP（10 个真实音频文件实测校准，
+  旧测试常量 -1.0 dBTP 被证伪）。入库时量一次存字段，检查只读存量；旧库无字段 → Incomplete，
+  回填走 `clip ingest --force`。能量 / 情绪仍无音频分析器，不在本 lane 做。校准报告见
+  `~/workspace/clip-acceptance/u13-u20-calibration/CALIBRATION-REPORT.md`。
 - **U14（收集器实现细节）**：`clip collect` 的子命令名、staging（暂存）目录位置、sidecar 文件名约定
   与 `run_ingest` 的读取方式、下载缓存的失效与清理策略、Brave / Pixabay key 的配置位置
   （只定一条：key 不进索引，D42）。
@@ -1593,8 +1646,11 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
   约束的是层与层之间的引用（同节第 61 行“上层只引用语义单位，不写时间码”）；ingest 把文件复制进
   `media/` 是媒体入库的做法。两者是否冲突、§3.1 是否要修订，由 parent 定，不在本文硬编。
   D24（锁引用）的原则依据是⑤，不依赖 §3.1 的解读。
-- **U20（生图比对阈值）**：D67 总分（`similarity_permille` 最小值）的通过阈值。须按真实图片库校准，
-  换描述模型重校准。
+- **U20（生图比对阈值，已定 2026-12-03，见 D97）**：阈值 **300‰**（interim 500‰ 作废）。
+  样本：真实 VLM 描述 20+ 条，匹配 10 对总分 [0, 166, 166, 400, 428, 500, 545, 555, 571, 1000]，
+  跨事件不匹配 58 对全部恰好 0；阈值 300 时匹配通过 7/10、跨事件误通过 0/58，落在平台区（166, 400] 正中。
+  换描述模型重校准。残留：字符级 Levenshtein 看不懂同义词（3 对匹配失败），须换语义度量才解；
+  一句话 spec 恒降级是 brief 展开缺口（D67 注记），与阈值无关，另行定。
 - **U21（C-M1 音乐置信度 1.5 的重校准）**：C-M1 遗留（白噪声约 1.01–1.04、真实 BGM 1.58，余量不大），
   C-M3 不改它；更多真实曲目校准后另行定。
 - **U22（库查找锁的形态，已定 2026-12-02）**：锁文件 `locks/generate.lock.json`，与 TTS 锁同族形状
@@ -1698,12 +1754,12 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | D60 | TTS 检查只在新合成时跑，缓存命中不重跑 | ③、⑦ |
 | D61 | TTS 检查结果只写锁文件条目，不写回 narration.yaml | ⑤ |
 | D62 | 音乐节拍检查复用入库已算的值，不重算 | ③、④ |
-| D63 | 音乐响度检查只定结构与处置，量与阈值待定 | 结构已定（U13 待数字） |
-| D64 | 音乐响度可纠正警告、不可纠正拒绝 | ④、⑦ |
+| D63 | 音乐响度检查只定结构与处置，量与阈值已定（D96） | 结构已定（U13 已定） |
+| D64 | 音乐响度可纠正警告、不可纠正拒绝（区间边界见 D96） | ④、⑦ |
 | D65 | 音乐检查不碰 C-M1 的 1.5 门 | ⑦ |
 | D66 | 库图反向检查用入库已存描述比对，零 token、零新 VLM 调用 | ③、② |
 | D67 | 生图比对四字段逐字段，景别硬项、其余取最小值 | ④、⑤、⑦ |
-| D68 | 库图比对低于阈值降级注明理由；景别明确冲突硬过滤；阈值待定 | ⑧、① |
+| D68 | 库图比对低于阈值降级注明理由；景别明确冲突硬过滤；阈值 300‰（D97） | ⑧、① |
 | D69 | 生成槽位接通后生图反向检查才启用 VLM 现场重写 | ④、③ |
 | D70 | 视频库命中不新增反向检查，入库结果就是检查结果 | ③、② |
 | D71 | 缺描述的视频不进图像路候选；可经时间/规则路出现并注明“无描述” | ⑦、⑤ |

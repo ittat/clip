@@ -57,6 +57,10 @@ pub struct IndexMusic {
     pub meter: u32,
     pub first_bar_s: f64,
     pub bars: u32,
+    /// U13：入库时实测的综合响度（LUFS），与 `bpm` 同口径存字段；旧库无此字段记 None。
+    pub loudness_lufs: Option<f64>,
+    /// U13：入库时实测的真峰（dBTP）；旧库无此字段记 None。
+    pub true_peak_db: Option<f64>,
 }
 
 /// 写盘用的一个人工标记（at 是素材坐标秒）。
@@ -426,6 +430,12 @@ fn req_u32(m: &serde_yaml_ng::Mapping, key: &str) -> Result<u32, String> {
         .ok_or_else(|| format!("缺字段 {key}（应为正整数）"))
 }
 
+/// 可选浮点字段（U13 响度：旧库行无此字段时记 None，不报错）。
+fn opt_f64(m: &serde_yaml_ng::Mapping, key: &str) -> Option<f64> {
+    m.get(serde_yaml_ng::Value::String(key.to_string()))
+        .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)))
+}
+
 fn parse_shot(id: &str, v: &serde_yaml_ng::Value) -> Result<IndexShot, String> {
     let m = v.as_mapping().ok_or_else(|| "镜头应为映射".to_string())?;
     let mut desc = BTreeMap::new();
@@ -519,6 +529,9 @@ fn parse_music(id: &str, v: &serde_yaml_ng::Value) -> Result<IndexMusic, String>
         meter: req_u32(m, "meter")?,
         first_bar_s: req_dur(m, "first_bar")?,
         bars: req_u32(m, "bars")?,
+        // U13：旧库行无响度字段 → None（检查侧 NotMeasured），不报错。
+        loudness_lufs: opt_f64(m, "loudness_lufs"),
+        true_peak_db: opt_f64(m, "true_peak_db"),
     })
 }
 
@@ -582,14 +595,23 @@ pub fn write_index(
     } else {
         out.push_str("music:\n");
         for (id, m) in music {
+            // U13：有实测响度时追加两个字段（保留一位小数）；旧库行无字段时
+            // 不写，保证未动条目逐字节不变。
+            let loud = match (m.loudness_lufs, m.true_peak_db) {
+                (Some(l), Some(t)) => format!(", loudness_lufs: {l:.1}, true_peak_db: {t:.1}"),
+                (Some(l), None) => format!(", loudness_lufs: {l:.1}"),
+                (None, Some(t)) => format!(", true_peak_db: {t:.1}"),
+                (None, None) => String::new(),
+            };
             out.push_str(&format!(
-                "  {}: {{src: {}, bpm: {}, meter: {}, first_bar: {}, bars: {}}}\n",
+                "  {}: {{src: {}, bpm: {}, meter: {}, first_bar: {}, bars: {}{}}}\n",
                 yaml_str(id),
                 yaml_str(&m.src),
                 m.bpm,
                 m.meter,
                 fmt_dur(m.first_bar_s),
                 m.bars,
+                loud,
             ));
         }
     }
@@ -806,6 +828,8 @@ mod tests {
                 meter: 4,
                 first_bar_s: 0.0,
                 bars: 16,
+                loudness_lufs: None,
+                true_peak_db: None,
             },
         );
         let analysis: BTreeMap<String, String> = [
@@ -918,6 +942,69 @@ mod tests {
         assert_eq!(prov.fetched_at, "2026-12-02T08:00:00+08:00");
         assert_eq!(prov.content_id, None);
         assert!(prov.tags.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn music_loudness_round_trips() {
+        // U13：入库实测的响度字段随 music 行落盘、读回；旧库行无字段 → None。
+        let dir =
+            std::env::temp_dir().join(format!("clip-ingest-test-loud-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("media")).unwrap();
+        let mut music = BTreeMap::new();
+        music.insert(
+            "M1".to_string(),
+            IndexMusic {
+                id: "M1".to_string(),
+                src: "media/m1.wav".to_string(),
+                bpm: 120,
+                meter: 4,
+                first_bar_s: 0.0,
+                bars: 16,
+                loudness_lufs: Some(-13.08),
+                true_peak_db: Some(-0.76),
+            },
+        );
+        music.insert(
+            "M2".to_string(),
+            IndexMusic {
+                id: "M2".to_string(),
+                src: "media/m2.wav".to_string(),
+                bpm: 100,
+                meter: 4,
+                first_bar_s: 0.0,
+                bars: 8,
+                loudness_lufs: None,
+                true_peak_db: None,
+            },
+        );
+        write_index(
+            &dir,
+            &BTreeMap::new(),
+            &music,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(dir.join("media/index.yaml")).unwrap();
+        assert!(
+            text.contains("loudness_lufs: -13.1, true_peak_db: -0.8"),
+            "{text}"
+        );
+        // 无响度字段的旧库行不写字段，逐字节不变。
+        assert!(
+            text.contains("M2: {src: media/m2.wav, bpm: 100, meter: 4, first_bar: 0s, bars: 8}"),
+            "{text}"
+        );
+        let back = read_existing(&dir).unwrap();
+        let m1 = &back.music["M1"];
+        assert!((m1.loudness_lufs.unwrap() - -13.1).abs() < 1e-9);
+        assert!((m1.true_peak_db.unwrap() - -0.8).abs() < 1e-9);
+        assert!(back.music["M2"].loudness_lufs.is_none());
+        assert!(back.music["M2"].true_peak_db.is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 

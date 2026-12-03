@@ -4759,6 +4759,8 @@ mod tests {
             first_bar: Tick::ZERO,
             bars: 4,
             beat: Tick::ZERO,
+            loudness_lufs: None,
+            true_peak_db: None,
         };
         // 120 BPM、4 小节、first_bar 0 → 8 秒。
         assert!((music_duration_secs(&m) - 8.0).abs() < 1e-9);

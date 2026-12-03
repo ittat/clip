@@ -8,16 +8,31 @@
 //! 原则⑦：同一输入同一结果）。唯一的非纯函数是 `measure_loudness_lufs`
 //!（调 ffmpeg 实测响度，见 U13 的注记），与纯分类函数分开。
 //!
-//! 阈值说明（U13/U20）：量与阈值一律由调用方以参数传入，测试用测试内常量，
-//! 本模块不冻结任何真实阈值——数值等真实库校准后再冻结成断言。
+//! 阈值说明（U13/U20，已校准 2026-12-03，见 `~/workspace/clip-acceptance/u13-u20-calibration/CALIBRATION-REPORT.md`）：
+//! 响度四数（`LOUDNESS_*`）与生图比对阈值由调用方以参数传入，测试用测试内常量或
+//! 直接引用本模块的已校准常量；`classify_loudness` 与 `compare_image_desc` 本身
+//! 不冻结任何真实阈值——数值只在调用方（`clip execute`）与常量处落定。
 //!
 //! 调用方说明：本模块的调用方是执行命令（`clip execute`，U22：锁定前跑反向检查）。
-//! 图表检查（`check_chart_data`）与响度实测（`measure_loudness_lufs`）目前
-//! 只有单测调用——前者等 geo-base 插件 lane（D73/D74），后者等 U13 的量与阈值
-//! 定了之后再接生产调用方；两者各带窄 `allow(dead_code)`，不另起一套比对。
+//! 图表检查（`check_chart_data`）只有单测调用——等 geo-base 插件 lane（D73/D74）；
+//! 响度实测（`measure_loudness_lufs`）的生产调用方是 `ingest::music::analyze`
+//!（U13 定了量与阈值之后接上）；`check_chart_data` 各带窄 `allow(dead_code)`，
+//! 不另起一套比对。
 
 use std::collections::BTreeMap;
 use std::path::Path;
+
+/// 音乐响度已校准常量（U13，D96，2026-12-03 校准，见校准报告）：
+/// 目标响度 -16.0 LUFS（播客/语音主导标准；落在两首独立配乐 -13.08/-23.52 之间）；
+/// level 可补的最大衰减 12.0 dB（拒绝线 -4 LUFS：最响真实音乐 -13.08 离线 9 dB，
+/// 商业母带最响约 -8 LUFS 仍可纠正，0 dBFS 正弦波 -2.95 LUFS 落在拒绝区）；
+/// 近静音下限 -60.0 LUFS（最静真实音频 -43.92，离下限 16 dB）；
+/// 削波真峰上限 +1.0 dBTP（旧测试常量 -1.0 被证伪：10 个真实文件里 4 个真峰高于 -1.0，
+/// 最高实测 +0.34，+1.0 留 0.66 dB 余量）。
+pub const LOUDNESS_TARGET_LUFS: f64 = -16.0;
+pub const LOUDNESS_MAX_ATTEN_DB: f64 = 12.0;
+pub const LOUDNESS_SILENCE_FLOOR_LUFS: f64 = -60.0;
+pub const LOUDNESS_CLIP_TRUE_PEAK_DB: f64 = 1.0;
 
 /// 景别顺序：远 0 / 全 1 / 中 2 / 近 3 / 特写 4（与 `SHOT_SCALES` 同序；
 /// 归一化用 `crate::ingest::normalize_scale`，双字写法同样归一）。
@@ -262,8 +277,8 @@ pub enum LoudnessVerdict {
 
 /// 音乐响度分类（D64，纯函数）：可纠正的警告，不可纠正的拒绝。
 ///
-/// 参数全由调用方传入（U13：量与阈值待定，须按真实配乐库实测校准后定；
-/// 测试用测试内常量）：
+/// 参数全由调用方传入（U13 已校准，D96：目标 -16 LUFS、可补 12 dB、静音下限
+/// -60 LUFS、削波上限 +1.0 dBTP；见 `LOUDNESS_*` 常量与校准报告）：
 /// - `target_lufs`：目标响度；`max_atten_db`：level 可补的最大衰减量
 ///   （超过即不可纠正）；`silence_floor_lufs`：近静音下限（低于即拒绝）；
 /// - `clip_true_peak_db`：削波真峰上限（高于即拒绝）。
@@ -333,9 +348,8 @@ fn fmt_lufs(v: f64) -> String {
 ///（谱通量 + 自相关），没有响度函数；本机 ffmpeg 8.1.2 带 `loudnorm`
 /// 滤镜，可直接产出该量——所以这里接 ffmpeg，不另起助手脚本。
 /// 失败时返回 Err（写明原因），调用方按 `NotMeasured` 处置，绝不编数字。
-// U13 的量与阈值未定：execute lane 不在生产路径里调它（检查只读存量，
-// 但入库时根本没量，所以本次走 NotMeasured）；等量与阈值定了之后再接生产调用方。
-#[allow(dead_code)]
+/// 注意：数字静音时 loudnorm 的 `input_i` 为 `-inf`，解析后为非有限值——
+/// `classify_loudness` 会把它当 NotMeasured（静音测不出，不进拒绝档）。
 pub fn measure_loudness_lufs(path: &Path) -> Result<LoudnessMeasurement, String> {
     let out = std::process::Command::new("ffmpeg")
         .args([
@@ -366,8 +380,6 @@ pub fn measure_loudness_lufs(path: &Path) -> Result<LoudnessMeasurement, String>
 
 /// 解析 loudnorm 的 JSON 输出（`print_format=json` 打印在 stderr 里，
 /// 形如 `{ "input_i": "-16.12", ... }`）。纯函数，可单测。
-// 只被 `measure_loudness_lufs` 调用（同上，等 U13 再接生产调用方）。
-#[allow(dead_code)]
 pub fn parse_loudnorm_json(stderr: &str) -> Option<LoudnessMeasurement> {
     let start = stderr.find('{')?;
     let end = stderr.rfind('}')?;
@@ -502,6 +514,58 @@ mod tests {
     }
 
     #[test]
+    fn image_check_threshold_calibrated_300() {
+        // U20 校准（D97，2026-12-03）：阈值 300‰。样本来自真实 VLM 描述
+        //（A7 样片 5 镜头 + C-M1 验收库 + U24 真帧，见校准报告）：
+        // 匹配（同义改写）总分 [0, 166, 166, 400, 428, 500, 545, 555, 571, 1000]，
+        // 跨事件不匹配 58 对全部恰好 0。阈值 300 时匹配通过 7/10、跨事件误通过 0/58；
+        // interim 500 时匹配仅通过 5/10。300 落在平台区（166, 400] 正中。
+        const TH: i64 = 300;
+        let fire = ImageDesc {
+            scale: "远".to_string(),
+            subject: "大火与浓烟".to_string(),
+            action: "在街道上燃烧蔓延".to_string(),
+            environment: "夜晚城市街道".to_string(),
+        };
+        // 同义改写（匹配）：总分 500 → 通过。
+        let brief = ImageBrief {
+            subject: "大火和浓烟".to_string(),
+            action: "燃烧蔓延".to_string(),
+            environment: "夜里的城市街道".to_string(),
+        };
+        let c = compare_image_desc(&brief, Some("远"), &fire, TH);
+        assert_eq!(c.total_permille, 500);
+        assert_eq!(c.verdict, ImageCheckVerdict::Pass);
+        // 跨事件不匹配（火的 brief × 公交车描述）：总分 0 → 降级。
+        let bus = ImageDesc {
+            scale: "全".to_string(),
+            subject: "两辆公交车".to_string(),
+            action: "正面相撞停在街道上".to_string(),
+            environment: "砖房街道".to_string(),
+        };
+        let c = compare_image_desc(&brief, Some("远"), &bus, TH);
+        assert_eq!(c.total_permille, 0);
+        assert_eq!(c.verdict, ImageCheckVerdict::Demote);
+        // 度量局限（残留）：同义改写也可能得 0 分——字符级 Levenshtein 看不懂同义词。
+        // “撞坏了停着不动” vs “车头损毁静止”动作 0‰，阈值修不了，须换语义度量才解。
+        let brief = ImageBrief {
+            subject: "公交车头".to_string(),
+            action: "撞坏了停着不动".to_string(),
+            environment: "撞车现场".to_string(),
+        };
+        let desc = ImageDesc {
+            scale: "近".to_string(),
+            subject: "公交车前部".to_string(),
+            action: "车头损毁静止".to_string(),
+            environment: "碰撞现场".to_string(),
+        };
+        let c = compare_image_desc(&brief, Some("近"), &desc, TH);
+        assert_eq!(c.action_permille, 0);
+        assert_eq!(c.total_permille, 0);
+        assert_eq!(c.verdict, ImageCheckVerdict::Demote);
+    }
+
+    #[test]
     fn image_desc_compare_low_score_demotes() {
         // spec 主体与入库主体完全不同：总分取最小值，低于阈值降级，
         // 理由写明低了哪一字段，候选不删除（verdict 只是 Demote）。
@@ -573,14 +637,20 @@ mod tests {
 
     #[test]
     fn music_loudness_correctable_warns() {
-        // 阈值用测试内常量（U13）：目标 -16 LUFS、可补 12 dB、静音下限 -60 LUFS、
-        // 削波上限 -1 dBTP。实测 -10 LUFS（比目标响 6 dB）→ 警告并建议 level -6dB。
+        // 已校准常量（U13，D96）：目标 -16 LUFS、可补 12 dB、静音下限 -60 LUFS、
+        // 削波上限 +1.0 dBTP。实测 -10 LUFS（比目标响 6 dB）→ 警告并建议 level -6dB。
         let m = LoudnessMeasurement {
             integrated_lufs: -10.0,
             true_peak_db: -3.0,
         };
         assert_eq!(
-            classify_loudness(Some(&m), -16.0, 12.0, -60.0, -1.0),
+            classify_loudness(
+                Some(&m),
+                LOUDNESS_TARGET_LUFS,
+                LOUDNESS_MAX_ATTEN_DB,
+                LOUDNESS_SILENCE_FLOOR_LUFS,
+                LOUDNESS_CLIP_TRUE_PEAK_DB
+            ),
             LoudnessVerdict::WarnCorrectable {
                 suggested_level_db: -6
             }
@@ -591,7 +661,45 @@ mod tests {
             true_peak_db: -3.0,
         };
         assert_eq!(
-            classify_loudness(Some(&m), -16.0, 12.0, -60.0, -1.0),
+            classify_loudness(
+                Some(&m),
+                LOUDNESS_TARGET_LUFS,
+                LOUDNESS_MAX_ATTEN_DB,
+                LOUDNESS_SILENCE_FLOOR_LUFS,
+                LOUDNESS_CLIP_TRUE_PEAK_DB
+            ),
+            LoudnessVerdict::Pass
+        );
+        // 真实值：vibe-bgm.m4a（-13.08 LUFS / TP -0.75）→ 警告，建议 level -3dB。
+        let m = LoudnessMeasurement {
+            integrated_lufs: -13.08,
+            true_peak_db: -0.75,
+        };
+        assert_eq!(
+            classify_loudness(
+                Some(&m),
+                LOUDNESS_TARGET_LUFS,
+                LOUDNESS_MAX_ATTEN_DB,
+                LOUDNESS_SILENCE_FLOOR_LUFS,
+                LOUDNESS_CLIP_TRUE_PEAK_DB
+            ),
+            LoudnessVerdict::WarnCorrectable {
+                suggested_level_db: -3
+            }
+        );
+        // 真实值：bgm-yangguan.ogg（-23.52 LUFS / TP -2.15）→ 通过。
+        let m = LoudnessMeasurement {
+            integrated_lufs: -23.52,
+            true_peak_db: -2.15,
+        };
+        assert_eq!(
+            classify_loudness(
+                Some(&m),
+                LOUDNESS_TARGET_LUFS,
+                LOUDNESS_MAX_ATTEN_DB,
+                LOUDNESS_SILENCE_FLOOR_LUFS,
+                LOUDNESS_CLIP_TRUE_PEAK_DB
+            ),
             LoudnessVerdict::Pass
         );
     }
@@ -604,26 +712,109 @@ mod tests {
             true_peak_db: -70.0,
         };
         assert!(matches!(
-            classify_loudness(Some(&m), -16.0, 12.0, -60.0, -1.0),
+            classify_loudness(
+                Some(&m),
+                LOUDNESS_TARGET_LUFS,
+                LOUDNESS_MAX_ATTEN_DB,
+                LOUDNESS_SILENCE_FLOOR_LUFS,
+                LOUDNESS_CLIP_TRUE_PEAK_DB
+            ),
             LoudnessVerdict::Reject { .. }
         ));
-        // 削波：真峰 -0.2 dBTP，高于上限 -1 dBTP。
+        // 削波：真峰 +1.5 dBTP，高于上限 +1.0 dBTP。
         let m = LoudnessMeasurement {
             integrated_lufs: -8.0,
-            true_peak_db: -0.2,
+            true_peak_db: 1.5,
         };
-        let v = classify_loudness(Some(&m), -16.0, 12.0, -60.0, -1.0);
+        let v = classify_loudness(
+            Some(&m),
+            LOUDNESS_TARGET_LUFS,
+            LOUDNESS_MAX_ATTEN_DB,
+            LOUDNESS_SILENCE_FLOOR_LUFS,
+            LOUDNESS_CLIP_TRUE_PEAK_DB,
+        );
         assert!(matches!(v, LoudnessVerdict::Reject { .. }), "{v:?}");
+        // 校准点：真实最高真峰 +0.34 dBTP（开罗高处俯拍音轨，-14.01 LUFS）→ 警告，
+        // 不是拒绝（旧 -1.0 上限会错杀它与 vibe-bgm；+1.0 留 0.66 dB 余量）。
+        let m = LoudnessMeasurement {
+            integrated_lufs: -14.01,
+            true_peak_db: 0.34,
+        };
+        assert_eq!(
+            classify_loudness(
+                Some(&m),
+                LOUDNESS_TARGET_LUFS,
+                LOUDNESS_MAX_ATTEN_DB,
+                LOUDNESS_SILENCE_FLOOR_LUFS,
+                LOUDNESS_CLIP_TRUE_PEAK_DB
+            ),
+            LoudnessVerdict::WarnCorrectable {
+                suggested_level_db: -2
+            }
+        );
         // 过响到 level 补不回来：实测 -2 LUFS，比目标高 14 dB > 可补 12 dB。
         let m = LoudnessMeasurement {
             integrated_lufs: -2.0,
             true_peak_db: -3.0,
         };
-        let v = classify_loudness(Some(&m), -16.0, 12.0, -60.0, -1.0);
+        let v = classify_loudness(
+            Some(&m),
+            LOUDNESS_TARGET_LUFS,
+            LOUDNESS_MAX_ATTEN_DB,
+            LOUDNESS_SILENCE_FLOOR_LUFS,
+            LOUDNESS_CLIP_TRUE_PEAK_DB,
+        );
+        assert!(matches!(v, LoudnessVerdict::Reject { .. }), "{v:?}");
+        // 边界探针：0 dBFS 正弦波实测 -2.95 LUFS（> -4 LUFS 拒绝线）→ 拒绝。
+        let m = LoudnessMeasurement {
+            integrated_lufs: -2.95,
+            true_peak_db: 0.04,
+        };
+        let v = classify_loudness(
+            Some(&m),
+            LOUDNESS_TARGET_LUFS,
+            LOUDNESS_MAX_ATTEN_DB,
+            LOUDNESS_SILENCE_FLOOR_LUFS,
+            LOUDNESS_CLIP_TRUE_PEAK_DB,
+        );
+        assert!(matches!(v, LoudnessVerdict::Reject { .. }), "{v:?}");
+        // 边界探针：-60.05 LUFS（低于静音下限 -60）→ 拒绝。
+        let m = LoudnessMeasurement {
+            integrated_lufs: -60.05,
+            true_peak_db: -57.06,
+        };
+        let v = classify_loudness(
+            Some(&m),
+            LOUDNESS_TARGET_LUFS,
+            LOUDNESS_MAX_ATTEN_DB,
+            LOUDNESS_SILENCE_FLOOR_LUFS,
+            LOUDNESS_CLIP_TRUE_PEAK_DB,
+        );
         assert!(matches!(v, LoudnessVerdict::Reject { .. }), "{v:?}");
         // 未测量：记 NotMeasured，不编数字（D63）。
         assert_eq!(
-            classify_loudness(None, -16.0, 12.0, -60.0, -1.0),
+            classify_loudness(
+                None,
+                LOUDNESS_TARGET_LUFS,
+                LOUDNESS_MAX_ATTEN_DB,
+                LOUDNESS_SILENCE_FLOOR_LUFS,
+                LOUDNESS_CLIP_TRUE_PEAK_DB
+            ),
+            LoudnessVerdict::NotMeasured
+        );
+        // 数字静音：loudnorm 给 -inf，非有限值 → NotMeasured，不进拒绝档。
+        let m = LoudnessMeasurement {
+            integrated_lufs: f64::NEG_INFINITY,
+            true_peak_db: f64::NEG_INFINITY,
+        };
+        assert_eq!(
+            classify_loudness(
+                Some(&m),
+                LOUDNESS_TARGET_LUFS,
+                LOUDNESS_MAX_ATTEN_DB,
+                LOUDNESS_SILENCE_FLOOR_LUFS,
+                LOUDNESS_CLIP_TRUE_PEAK_DB
+            ),
             LoudnessVerdict::NotMeasured
         );
     }

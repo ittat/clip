@@ -110,6 +110,11 @@ pub struct MusicDraft {
     pub meter: u32,
     pub first_bar_s: f64,
     pub bars: u32,
+    /// U13：入库时实测的综合响度（ffmpeg loudnorm `input_i`，LUFS）。
+    /// 测不出（无 ffmpeg / 数字静音的 -inf）记 None，检查侧按 NotMeasured 处置。
+    pub loudness_lufs: Option<f64>,
+    /// U13：入库时实测的真峰（ffmpeg loudnorm `input_tp`，dBTP）。
+    pub true_peak_db: Option<f64>,
     /// 检测置信度（自相关峰 prominence，相对值）：低于阈值时不写音乐条目。
     // 合同字段：music 侧产、D 的单测断言；编排侧只认 Ok/Err（置信度门在 D 侧，
     // confidence < 2.0 直接 Err），这里不读它。
@@ -1118,6 +1123,8 @@ fn ingest_music_file(
                 meter: draft.meter,
                 first_bar_s: draft.first_bar_s,
                 bars: draft.bars,
+                loudness_lufs: draft.loudness_lufs,
+                true_peak_db: draft.true_peak_db,
             };
             Some(m)
         }
@@ -1488,6 +1495,8 @@ mod tests {
                 meter: 4,
                 first_bar_s: 0.0,
                 bars: 3,
+                loudness_lufs: None,
+                true_peak_db: None,
             },
         );
         let mut next_n = 2;
