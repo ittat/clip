@@ -1,6 +1,8 @@
 //! `clip execute`（C-M3 后续 lane，设计 §4.4/§5/U22 已定）：执行命令——
 //! 把 `generators.yaml` 里已 commit 的库查找条目锁定：跑反向检查，通过/警告后
-//! 写 `locks/generate.lock.json`、把条目 `lock_ref` 写成指针、删占位卡。
+//! 写 `locks/generate.lock.json`、把条目 `lock_ref` 写成指针、删占位卡，
+//! 并把 `{gen:}` 引用写进 `content.yaml` 对应槽位（D88 写侧：锁定成功时写，
+//! 锁与引用同一刻成立，写完后 load 立即可解析；image 不写引用，见 U24）。
 //!
 //! 五步管线的第④步（锁定）与第⑤步（入库登记）之间的一步：propose/commit 只写
 //! 意图（`generators.yaml` + 占位卡，不写锁，D22），本命令是唯一写
@@ -12,8 +14,7 @@
 //! 幂等：已锁定的跳过、不写任何东西；拒绝的条目再次执行得同一结果、文件
 //! 不再重复写（只在值真的变了时才写盘）。
 //!
-//! 本命令不读 `content.yaml`、不写 `{gen:}` 引用——那是 U4 的 lane（消费接线），
-//! 不在本 lane 做；执行后内容怎么被 compile/时间线消费，见 U4。
+//! 执行后内容怎么被 compile/时间线消费，见 U4（`{gen:}` 引用在 load 时解析）。
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -21,8 +22,9 @@ use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
+use core_collab::gen_ref::write_gen_ref;
 use core_collab::generate::{self, LockCheck, LockRecord, ProvenanceSnapshot};
-use core_model::{ImageId, Music, MusicId, Project, ShotId};
+use core_model::{BeatId, ImageId, Music, MusicId, Project, SectionId, ShotId};
 use core_store::{
     entry_hash, load_for_execute, write_edited, write_generate_lock, LibraryEntry, SourceSet,
 };
@@ -206,6 +208,32 @@ fn placeholders_of(root: &YamlValue) -> Vec<PlaceholderLite> {
     out
 }
 
+/// 槽位所属的段落（D88 冻结检查用）：music 的 slot 本身就是段落 id；
+/// visual 的 slot `S2.b1.visual[0]` → 节拍 `S2.b1` → 含它的段落。
+/// slot 不认识时返回 None（调用方不因它多报错，写引用时再报清）。
+fn section_of_slot(p: &Project, slot: &str) -> Option<SectionId> {
+    if let Ok(sid) = SectionId::parse(slot) {
+        return Some(sid);
+    }
+    let (beat, _) = slot.split_once(".visual[")?;
+    let bid = BeatId::parse(beat).ok()?;
+    p.sections
+        .iter()
+        .find(|(_, s)| s.beats.contains(&bid))
+        .map(|(sid, _)| sid.clone())
+}
+
+/// music slot（段落 id）→ 该段落的节拍 id 列表（structure 顺序）；visual 时为空。
+fn section_beats_of_slot(p: &Project, slot: &str) -> Vec<String> {
+    let Ok(sid) = SectionId::parse(slot) else {
+        return Vec::new();
+    };
+    p.sections
+        .get(&sid)
+        .map(|s| s.beats.iter().map(|b| b.to_string()).collect())
+        .unwrap_or_default()
+}
+
 /// 对一条 generator 条目做决策（只读，不写盘；写盘由调用方按决策统一做）。
 fn decide(
     entry: &YamlMapping,
@@ -291,6 +319,20 @@ fn decide(
         }
     };
     let slot = get_str(entry, "slot").unwrap_or("").to_string();
+    // D88：visual 引用写进已冻结段落时整条锁定跳过（锁与引用是一次操作，
+    // 写不进就不锁——否则锁了也落不了引用，二次 execute 又因“已锁定”跳过，
+    // 引用永远落不了）；music 不冻结（D87/D-10），不查。
+    if kind == "image" || kind == "video" {
+        if let Some(sid) = section_of_slot(p, &slot) {
+            if p.frozen.contains_key(&sid) {
+                return Decision::Skipped {
+                    reason: format!(
+                        "段落 {sid} 已冻结：锁定后引用写不进 content.yaml，先解冻再执行"
+                    ),
+                };
+            }
+        }
+    }
     let pick = match get_u64(entry, "pick") {
         Some(v) if v >= 1 && v <= u32::MAX as u64 => v as u32,
         _ => {
@@ -698,6 +740,10 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
     }
 
     // 第二遍：按决策写盘（只在值真的变了时才改，幂等：二次执行不写任何东西）。
+    // D88：content.yaml 按需读一次；多条锁定共用同一份演进中的文本，只在真写了
+    // 引用时才写盘。
+    let mut content_text = fs::read_to_string(dir.join("content.yaml")).ok();
+    let mut content_changed = false;
     let mut gens_changed = false;
     let mut lock_changed = false;
     let mut results: Vec<ItemResult> = Vec::new();
@@ -721,6 +767,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
         match d {
             Decision::Locked { record } => {
                 let candidate = record.entry_ref.clone().unwrap_or_default();
+                let slot = record.slot.clone();
                 let warn_note = if record.check.verdict == "warn" {
                     format!("（警告：{}）", record.check.note)
                 } else if record.check.verdict == "incomplete" {
@@ -755,11 +802,50 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                         gens_changed = true;
                     }
                 }
+                // D88：锁定成功后把 `{gen:}` 引用写进 content.yaml 对应槽位。
+                // image 不写（U24：图片进时间线未接线）；引用写失败不影响锁本身，
+                // reason 写明。
+                let ref_note = if kind == "image" {
+                    "（图片进时间线未接线（U24），引用暂不写入 content.yaml）".to_string()
+                } else {
+                    match &content_text {
+                        None => "（content.yaml 读不到，引用未写入）".to_string(),
+                        Some(text) => {
+                            let beats = section_beats_of_slot(&p, &slot);
+                            match write_gen_ref(text, &kind, &slot, &entry_id, &beats) {
+                                Ok((new_text, replaced)) => {
+                                    // 旧 shot/cue 记进条目 `replaced`（地址 → 旧 id）。
+                                    if !replaced.is_empty() {
+                                        let mut rep = YamlMapping::new();
+                                        for (addr, old) in &replaced {
+                                            rep.insert(
+                                                yaml_key(addr),
+                                                YamlValue::String(old.clone()),
+                                            );
+                                        }
+                                        let entry = root
+                                            .get_mut("generators")
+                                            .and_then(|v| v.as_sequence_mut())
+                                            .and_then(|s| s.get_mut(i))
+                                            .and_then(|v| v.as_mapping_mut())
+                                            .expect("已校验过条目是映射");
+                                        entry.insert(yaml_key("replaced"), YamlValue::Mapping(rep));
+                                        gens_changed = true;
+                                    }
+                                    content_text = Some(new_text);
+                                    content_changed = true;
+                                    format!("，引用已写入 {slot}")
+                                }
+                                Err(e) => format!("（引用未写入：{e}）"),
+                            }
+                        }
+                    }
+                };
                 results.push(ItemResult {
                     id: entry_id,
                     kind,
                     outcome: "locked",
-                    reason: format!("已锁定 {candidate}{warn_note}"),
+                    reason: format!("已锁定 {candidate}{ref_note}{warn_note}"),
                 });
             }
             Decision::Skipped { reason } => {
@@ -835,6 +921,14 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
         if let Err(e) = write_generate_lock_if_changed(dir, &lock) {
             eprintln!("{e}");
             return ExitCode::from(EXIT_INTERNAL);
+        }
+    }
+    if content_changed {
+        if let Some(text) = &content_text {
+            if let Err(e) = write_edited(dir, "content.yaml", text) {
+                eprintln!("写 content.yaml 失败：{e}");
+                return ExitCode::from(EXIT_INTERNAL);
+            }
         }
     }
     print_results(&results, json_out);

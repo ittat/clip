@@ -17,6 +17,7 @@ use core_store::{canon, load, SourceSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub mod gen_ref;
 pub mod generate;
 pub mod ops;
 pub mod queue;
@@ -1198,8 +1199,9 @@ fn gen_id_for(kind: &str, slot: &str, taken: &std::collections::BTreeSet<String>
 
 /// `generators.yaml` 的文件名（设计 §4.4、D22：Generate 写这里与
 /// `content.yaml` 的引用，不写锁文件、不调网络、不生成字节）。
-/// 注意：`content.yaml` 的引用写入在 U4 未解决前暂缓——见
-/// `apply_generate_library` 里的注记；本文件先只写 `generators.yaml`。
+/// 引用由 `clip execute` 在锁定成功时写进 `content.yaml`（D88 写侧），
+/// Generate 本身不写 content.yaml——未锁定引用 load 即拒绝，当场写会让
+/// Generate 之后、execute 之前的工程整体无法加载。
 const GENERATORS_FILE: &str = "generators.yaml";
 
 /// serde_yaml_ng 的 Value（与 serde_json::Value 区分开：本文件里的 `Value` 是 JSON 值）。
@@ -1642,30 +1644,21 @@ fn apply_generate(
 /// image / video / music 的 `Generate`（C-M3，库优先 + AI 槽位预留）。
 ///
 /// 只做意图决策（原则①、D22）：跑一次只读的本地库查找（不调网络、不生成字节、
-///
 /// 不写锁文件），把结果写进 `generators.yaml`（源描述是事实）与一条占位记录
 ///（与正式资产共用同一 `gen:` id，D26）。真正的锁定由执行命令（`clip resynth`
-/// 的通用化版本）做；`content.yaml` 对应槽位的 `{gen: …}` 引用写入暂缓——
-/// 见下面的 U4 注记。
+/// 的通用化版本）做；`content.yaml` 对应槽位的 `{gen: …}` 引用由 execute 在锁定
+/// 成功时写（D88 写侧）——Generate 当场写行不通：U4 读侧已定，未锁定引用在
+/// `load()` 阶段直接拒绝编译，写进去会让 propose 末尾的 `load(&out)` 校验失败、
+/// 工程在 execute 之前整体无法加载。`content.yaml` 槽位保持原样（旧 shot/cue 不动）。
 ///
 /// 未命中不是错误（设计 §11.1 的 `library_lookup_miss_reports_empty` 与
 /// A2 的“未找到”口径）：op 照常接受，条目记 `library_miss`、占位卡记
 /// `library_miss`，文案一次说清缺什么与还能怎么办。§4.1 表里“找不到时仍为
 /// unsupported”一行与这两处口径冲突——本实现按“不是错误”走（§11.1/A2/§6.1
 /// 三处一致），冲突点已记入 C 路汇报，待 parent 定夺。
-/// （U4 核实结论，2026-12-02 读码确认）：
-/// `content.yaml` 的 visual 槽位现在只认 `{shot: …}`（`load.rs` 的
-/// `raw::Visual` 是 `deny_unknown_fields` + 必填 `shot: String`）、music
-/// 槽位只认 `{cue: …}`（`raw::MusicUse` 同样 `deny_unknown_fields` +
-/// 必填 `cue: String`）；`{gen: gen:img.S2.1}` 写进去会在
-/// `apply_ops` 末尾的 `load(&out)` 校验里直接失败（“改完后工程无效”），
-/// 连 `propose` 本身都走不通。支持它要同时改四处：`load.rs` 的两个
-/// raw struct（`shot`/`cue` 改可选 + 加 `gen`）、`core-model` 的
-/// `Visual`/`MusicUse`（`shot`/`cue` 改可选或改枚举）、`core-compile`
-///（gen 槽位按占位时长编译、导出阻塞），以及冻结段里 gen 引用的处理——
-/// 已超出“最小改动面”。所以本实现只写 `generators.yaml` + 占位记录，
-/// `content.yaml` 槽位保持原样（旧 shot/cue 不动）；U4 记为未解决，
-/// 后续方案见 C 路汇报（最小改动清单与冻结处理）。
+///
+/// D89：同槽位重复 Generate：本次命中时，未锁定的旧条目被取代（`status` 改
+/// `superseded`、占位卡删除）；已锁定条目不动；本次未命中时不取代。
 #[allow(clippy::too_many_arguments)] // 与 apply_add_beat 同款：动词入口参数多是既有形态。
 fn apply_generate_library(
     p: &Project,
@@ -1925,6 +1918,45 @@ fn apply_generate_library(
     } else {
         YamlValue::Null
     };
+    // D89：同槽位重复 Generate：本次命中时，未锁定的旧条目被取代——
+    // status 改 `superseded`、占位卡删除（否则旧占位卡永远拦住 D27 出口）；
+    // 已锁定条目不动；本次未命中时不取代（没挑出东西就没资格取代旧挑选）。
+    if status == "library_hit" {
+        let mut superseded: Vec<String> = Vec::new();
+        for g in gens.iter_mut() {
+            let Some(m) = g.as_mapping_mut() else {
+                continue;
+            };
+            let same_slot = m
+                .get(YamlValue::String("slot".to_string()))
+                .and_then(|v| v.as_str())
+                == Some(slot);
+            let locked = m
+                .get(YamlValue::String("lock_ref".to_string()))
+                .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()));
+            if same_slot && !locked {
+                m.insert(
+                    YamlValue::String("status".to_string()),
+                    yaml_str("superseded"),
+                );
+                if let Some(id) = m
+                    .get(YamlValue::String("id".to_string()))
+                    .and_then(|v| v.as_str())
+                {
+                    superseded.push(id.to_string());
+                }
+            }
+        }
+        if !superseded.is_empty() {
+            phs.retain(|ph| {
+                let id = ph
+                    .as_mapping()
+                    .and_then(|m| m.get(YamlValue::String("id".to_string())))
+                    .and_then(|v| v.as_str());
+                !id.is_some_and(|id| superseded.iter().any(|s| s == id))
+            });
+        }
+    }
     gens.push(yaml_map(vec![
         ("id", yaml_str(&gen_id)),
         ("kind", yaml_str(kind)),

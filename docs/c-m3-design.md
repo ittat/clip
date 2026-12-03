@@ -18,7 +18,7 @@
 > - **待定①**：geo-base 接不接确定型生成插件（stage6-plan.md 决策表第 7 行，建议接）。
 > - **待定②**：样片题材沿不沿用 §15 混合解说片（stage6-plan.md 决策表第 6 行，题材待定）。
 >
-> 决策编号：D1–D83（每条写清原则依据）；未决：U2–U23（U1 已定，见 §12）；验收：A1–A10（见 §10）。
+> 决策编号：D1–D89（每条写清原则依据）；未决：U3–U23（U1、U2 已定，见 §12）；验收：A1–A10（见 §10）。
 
 ## 1. 定位与推导链：为什么是“库优先”
 
@@ -402,7 +402,8 @@ narration 式的“引用层”可改。执行后写两处：
    读侧边界（U4 核实后定，见 U24）：visual 槽位的 `{gen:}` 只接受锁向 video 镜头
    （`shot:…`）的引用；锁向图片条目（`img:…`）的引用 load 时拒绝并报清——编译模型里
    `Visual` 只认 `ShotId`，没有图片轨，把图片硬塞进镜头 id 是编造（原则⑦）。图片进时间线
-   是另一个 lane 的事，不在本 lane 另造编译路径。
+   是另一个 lane 的事，不在本 lane 另造编译路径。写引用的时机见 D88：不是 Generate 当场写，
+   而是 `clip execute` 在锁定成功时写。
 
 **D22——`Generate` 写 `generators.yaml`（源描述是事实）与 `content.yaml` 的引用（选择是事实），
 不直接写锁文件、不调网络、不生成字节。** 真正的生成/查找与锁定由 `clip resynth` 的通用化版本
@@ -432,6 +433,21 @@ generators.yaml 里的状态、由 execute 写，load 不写占位；`{gen:}` �
 （`entry_hash.rs`，唯一主人；哈希核改用 `canon::fnv1a64`，与 `generate::fnv_mix`
 同一算法同一输出），execute 与 load 调同一个函数。原则⑤、⑦。
 
+**D88——`{gen:}` 引用由 `clip execute` 在锁定成功时写进 `content.yaml`（写侧，已定 2026-12-03）：**
+- 时机：Generate 当场写引用行不通——U4 读侧已定，未锁定引用在 `load()` 阶段直接拒绝编译（退出 2），而 Generate 按 D22 是只读的意图决策、从不写锁；当场写会让 Generate 之后、execute 之前的工程整体无法加载（propose 末尾的 `load(&out)` 校验失败、Web 视图打不开），一次 Generate 就打断所有后续操作。引用断言的是“槽位用已锁定的条目 X”，锁是这条事实的主人（原则⑤）；锁不存在时写引用等于写指向不存在事实的指针。所以引用只在锁落盘的同一刻写：execute 锁定成功后，同一趟把 `{gen: <gen-id>}` 写进条目 `slot` 指的槽位；写完后 load 立即可解析，中间态工程始终可用（原则⑦）。
+- 形状：visual 槽位（`S2.b1.visual[0]`）把行内映射里的 `shot:` 原位换成 `gen:`，role/fit/from/len/brief 不动；music 槽位（段落 id，如 `S2`）写进该段落全部带 music 的节拍（gen_ref_cli 的口径：`gen:mus.S2 → M1（两处 music）`），各自 `cue:` 原位换成 `gen:`，fit/start/level 不动。`shot:`/`cue:` 与 `gen:` 二选一（U4 读侧混写拒绝），旧值不留槽位里，记进条目 `replaced`（见下）。非行内写法的槽位不猜，报错请人手动改（与 `edit_field` 的既有口径一致）。
+- 旧值留档：execute 写引用时，把被换掉的旧 id 记进 generators.yaml 条目的 `replaced` 字段（地址 → 旧 id：visual 如 `{"S2.b1.visual[0]": "shot:B.3"}`；music 按节拍记，如 `{"S2.b1": "M1", "S2.b2": "M1"}`；槽位上原来就是 `{gen:}` 时记旧 gen id）。原则⑨：记忆存在工程里，换掉的东西可回溯、可改回。
+- 冻结：visual 引用写进已冻结段落时，整条锁定跳过（不写锁、不删占位卡，reason 写明“段落已冻结，先解冻再执行”）——冻结段归 L1 所有，锁与引用是一次操作，写不进就不锁（否则锁了也落不了引用，二次 execute 又因“已锁定”跳过，引用永远落不了）；music 不冻结（D87/D-10），冻结段里的 music 引用照常写、改动即生效。
+- image 不写引用：visual 的 `{gen:}` 只接受锁向 video 镜头的引用（U24），image 条目即使锁定成功也不写引用（reason 写明“图片进时间线未接线（U24），引用暂不写入”）；锁本身照常落（资产记录有效），引用等 U24 接线后再议。
+- 槽位已不存在（Generate 之后槽位被删）：锁照常落（锁是对库条目的事实），引用跳过不写，reason 写明槽位不存在；不编造槽位。
+- 写盘：content.yaml 行编辑（core-collab 的 yedit Doc，行内注释与未改动的键原样保留；generators.yaml 是机器文件、整文件重写，两者口径不同是既有事实）；只在真写了引用时才写盘；写函数内自验——重读改后文本确认目标槽位确为该 gen id，否则报错不写盘；不重跑严格 load（工程里可能另有手写的未锁定引用，重跑会把别人的错算到本次头上）。
+- 幂等：已锁定条目再次 execute 时跳过（既有口径），不补写引用——引用被手删后需重新 Generate 或手写（残留，见 U4 残留）。
+
+**D89——同槽位重复 Generate：新命中取代未锁定的旧条目（已定 2026-12-03）：**
+- Generate 时，同一 slot 已有未锁定（`lock_ref` 为 null）条目、且本次新条目是 library_hit：旧条目 `status` 改为 `superseded`，其占位卡从 placeholders 表删除；已锁定条目不动（它是历史，引用可能还在 content.yaml 里；执行新条目会覆盖引用，旧 gen id 记进 `replaced`）。
+- 本次新条目是 library_miss 时不取代（没挑出东西就没资格取代旧挑选；旧 hit 仍可执行）。
+- 原则⑤：一个槽位的当前意图只有一个主人；旧占位卡留着会让 D27 出口检查永远拦住“正在生成中”，而新挑选已取代了它——取代后删卡，出口检查只认当前意图。execute 对 `superseded` 条目跳过（`status` 不在 library_hit/library_miss 之列，既有口径）。
+
 **执行命令 `clip execute`（U22 已定，2026-12-02 落地）**：上面说的“同等手动触发命令”就是它。
 
 - 用法：`clip execute <工程目录> [--id <gen-id>] [--json]`。`--id` 只执行指定的一条，
@@ -439,7 +455,7 @@ generators.yaml 里的状态、由 execute 写，load 不写占位；`{gen:}` �
   locked, skipped, refused}`）。
 - 输入：工程目录下的 `generators.yaml`（commit 后已落盘）+ 工程索引
   （shots/music/images/provenance/sources，复用现有的 `SourceSet` + `load` 读盘入口，
-  不另发明 loader；不读 `content.yaml`、不写 `{gen:}` 引用——那是 U4 的 lane）。
+  不另发明 loader；锁定成功时把 `{gen:}` 引用写进 `content.yaml` 对应槽位（D88，写侧 lane 落地；此前不读不写）。
 - 按 `status` 分流：`library_miss` 跳过（占位卡已是 library_miss，不动它、不写锁）；
   `library_hit` 且 `lock_ref` 已非 null 跳过（已锁定，本次不写任何东西，幂等）；
   `library_hit` 且 `lock_ref` 为 null 跑反向检查，通过/警告后写锁；
@@ -1335,9 +1351,8 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 
 ### 10.2 阶段级验收的衔接
 
-- **A7（样片全流程跑通）**：§15 样片全流程——从入库到编译到 OTIO 导出，全程无手写 `media/index.yaml`。
-  样片题材写成**“待定题材的样片”**（待定②，不擅自定为混合解说片）；若用户最终定为沿用 §15 混合解说片，
-  则样片组成为地球流水线剧本 + TTS 旁白主轴 + geo-base 确定型生成（分支 A 时）+ 10–20 个真实入库 B-roll。
+- **A7（样片全流程跑通，已通过 2026-12-02）**：§15 样片全流程——从入库到编译到 OTIO 导出，全程无手写 `media/index.yaml`。
+  样片题材已定（U2）：**新闻类——开罗环城路大火三机位实拍**（2026-12-02 用户点选）；样片组成为 3 段实拍 + TTS 旁白主轴，无地图/图表段落。
   验收只断言流程（入库→编译→导出全通、无手写 index），题材本身由用户验收时裁决。
   - 怎么测：按 stage6-plan.md 阶段级验收原文跑一遍全流程；断言 `media/index.yaml` 由 `clip ingest`
     生成（无手写痕迹）、编译通过、OTIO 导出有产物。
@@ -1347,8 +1362,8 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
   不冻结为 182，新增测试计入总数。
 - **A9（考试口径不变）**：本阶段不改题库；T2-06 / t3.montage 的“生成素材”分支仍标不在范围，
   启用评估留给下一阶段（stage6-plan.md 原文）。
-- **A10（冻结钉子真机验证一并带上）**：阶段 4 遗留项，阶段 6 验收时一并带上（stage6-plan.md 原文）：
-  冻一段、真机看钉子。
+- **A10（冻结钉子真机验证一并带上，已通过 2026-12-03）**：阶段 4 遗留项，阶段 6 验收时一并带上（stage6-plan.md 原文）：
+  冻一段、真机看钉子。样片部署 second（clip-web-a7.service 8124 + nginx 100.92.255.94:8081），用户真机验过，改 S2 后 S1 纹丝不动。
 
 ## 11. 测试清单（按 C-M1/C-M2 惯例）
 
@@ -1403,6 +1418,22 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | `frozen_section_with_gen_freezes_without_gen_refs` | U4：含 `{gen:}` 的冻结段，`frozen/<段落>.json` 里不含 `{gen:}` 引用（2026-12-02 U4 新增，`core-compile`） |
 | `freeze_with_unresolved_gen_is_rejected` | U4：冻结时 `{gen:}` 解析失败，freeze 拒绝并报清（2026-12-02 U4 新增，`core-compile`） |
 | `frozen_section_gen_edit_warns_and_keeps_frozen_picture` | U4：冻结后改 content.yaml 里的 gen 引用，画面与时间仍是冻结时的，报告带 `frozen_visual_changed` 警告（2026-12-02 U4 新增，`core-compile`） |
+| `visual_replaces_shot_in_place_and_keeps_rest` | 写侧 D88：visual 槽位 `shot:` 原位换成 `gen:`，其余键与行尾注释原样保留（2026-12-03 写侧新增，`core-collab/gen_ref.rs`） |
+| `visual_writing_same_gen_twice_is_stable` | 写侧 D88：同一 gen id 再写一次，文本逐字节不变，`replaced` 记旧 gen id（2026-12-03 写侧新增） |
+| `visual_mixed_shot_and_gen_is_rejected` | 写侧 D88：槽位同时有 `shot:` 与 `gen:`，拒绝不猜（2026-12-03 写侧新增） |
+| `visual_slot_without_shot_or_gen_is_rejected` | 写侧 D88：槽位既无 `shot:` 又无 `gen:`，拒绝（2026-12-03 写侧新增） |
+| `visual_index_out_of_range_is_rejected` | 写侧 D88：visual 下标越界，拒绝并报清（2026-12-03 写侧新增） |
+| `music_writes_every_beat_with_a_music_slot` | 写侧 D88：music 槽位写进段落全部带 music 的节拍，`replaced` 按节拍记旧 cue（2026-12-03 写侧新增） |
+| `music_beat_without_music_slot_is_left_alone` | 写侧 D88：段落里没有 music 的节拍不动（2026-12-03 写侧新增） |
+| `music_section_without_any_music_slot_is_rejected` | 写侧 D88：段落里一个 music 槽位都没有，拒绝（2026-12-03 写侧新增） |
+| `generate_keeps_old_shot_execute_writes_ref_then_compiles` | 写侧 D88：Generate 后 content.yaml 仍是旧 shot 且编译通过；execute 写引用、记 `replaced`，编译出的时间线与直接写 shot 的对照组逐字节相同（2026-12-03 写侧新增，`gen_ref_write_cli.rs`） |
+| `music_execute_writes_ref_into_all_section_beats` | 写侧 D88：music execute 后两处 music 都是 `{gen:}`，时间线与直接写 cue 的对照组逐字节相同（2026-12-03 写侧新增） |
+| `repeat_generate_hit_supersedes_unlocked_entry` | 写侧 D89：同槽位重复 Generate 且新条目命中，旧条目 `superseded`、占位卡删除；执行新条目后引用指向新 gen id（2026-12-03 写侧新增） |
+| `repeat_generate_miss_does_not_supersede_hit` | 写侧 D89：同槽位重复 Generate 但新条目未命中，旧 hit 不动、仍可执行锁定（2026-12-03 写侧新增） |
+| `frozen_section_visual_execute_skips_whole_lock` | 写侧 D88：visual 槽位所在段落已冻结，整条锁定跳过（不写锁、不删占位卡、不改 content.yaml）（2026-12-03 写侧新增） |
+| `frozen_section_music_execute_still_writes_ref` | 写侧 D88：音乐不冻结，冻结段里的 music 引用照常写、改动即生效（2026-12-03 写侧新增） |
+| `image_execute_locks_but_writes_no_ref` | 写侧 D88：image 锁定成功但不写引用（U24），槽位保持旧 shot、编译通过（2026-12-03 写侧新增） |
+| `execute_twice_is_idempotent_and_ref_stays` | 写侧 D88：已锁定条目再次 execute 时跳过，content.yaml 与 generators.yaml 一字不动（2026-12-03 写侧新增） |
 | `frozen_section_visual_slot_deleted_warns` | U4：冻结后删掉 visual 槽位，报告带 `frozen_visual_missing` 警告（2026-12-02 U4 新增，`core-compile`） |
 
 ### 11.2 集成测试
@@ -1432,7 +1463,7 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | `export_exclude_unresolved_flag_passes` | D27：`--exclude-unresolved` 显式放行，退出 0、`export.otio` 落盘（2026-12-02 D27 新增） |
 | `export_blocked_by_unresolved_placeholders` | D27：Web `/api/export` 有未解决占位卡时返 409 + `export_blocked` JSON，不返 OTIO（2026-12-02 D27 新增，`web.rs` 单元测试） |
 | `export_waiting_while_generating` | D27：Web `/api/export` 只有 `generating` 时返 409 + `export_waiting` JSON（2026-12-02 D27 新增，`web.rs` 单元测试） |
-| `sample_flow_no_handwritten_index` | 阶段级衔接：待定题材的样片从入库到编译到 OTIO 导出全通，`media/index.yaml` 由程序生成（A7 的 CLI 级；题材待定，只断言流程） |
+| `sample_flow_no_handwritten_index` | 阶段级衔接：新闻类样片（开罗环城路大火）从入库到编译到 OTIO 导出全通，`media/index.yaml` 由程序生成（A7 的 CLI 级；已通过 2026-12-02） |
 | `golden_and_unit_still_green` | 质量门：`cargo test` 全过、`golden run` 全过（A8，不新增断言，只作为验收前置） |
 
 ## 12. 未决
@@ -1440,7 +1471,7 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 以下决策找不到 §1 九条原则的直接依据，或数字须实测校准，**不硬编**，列在这里等实现阶段或用户定：
 
 - **U1（geo-base 接不接，已定 2026-12-02，用户点选分支 B：不接）**：chart kind 保持拒绝（D82 文案，分支 B；A6 只验这一支）。定案理由：clip 的定位是通用型编辑器（原文记事、Vlog、新闻、任何形式都有可能），不定位用户的具体使用环境；geo-base 是地理垂直的确定型生成器，让它当 chart 的唯一实现等于让通用工具绑在一个题材上。D80 插件槽位本身是通用的，以后如有通用 chart 插件再议；geo-base 只作其中一个可选插件的候选，不作默认。原先“建议：接”的口径作废——那是从 §15 样片复用角度提的，不是 clip 需要它。
-- **U2（样片题材，待定②）**：沿不沿用 §15 混合解说片，等用户定。验收 A7 只写“待定题材的样片”。
+- **U2（样片题材，已定 2026-12-02，用户点选新闻类）**：新闻类样片——开罗环城路大火三机位实拍；A7 已通过，验收报告见 `~/workspace/clip-acceptance/a7-news/ACCEPTANCE-REPORT.md`。
 - **U3（图片库能否复用 `recall()`）**：静帧是否以与视频镜头相同的形状进 `media/index.yaml`
   （描述 + 向量 sidecar），还是另建图片索引？影响 `lib-image` 的 `produce` 实现。待实现阶段核实
   （先看图片入库的落地形态再定）。
@@ -1473,8 +1504,7 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
   一条解析路径，冻结段 load 也要走它（原则⑦）；冻结文件本身已保证画面不改，不另设冻结专用分支。
   §5.2 原文“条目被删 → 占位卡 + 待决项，编译不阻塞”与本 lane 的“load 阶段拒绝”看似冲突，实为两条口径：
   前者是 execute 发现删除时写 `stale_ref` 占位卡的处置（见 §6.1），后者是编译入口遇到已删的锁定引用时
-  的诚实拒绝。本 lane 不做：Generate 仍不写 content.yaml 的 `{gen:}` 引用（`apply_generate` 有意推迟，
-  引用现阶段手写，后一个 lane 再接写侧）；D27 的导出阻塞 hook 不在本 lane（见 D27 残留）。
+  的诚实拒绝。写侧已结（2026-12-03，D88/D89）：引用由 execute 在锁定成功时写进 content.yaml（Generate 当场写行不通：未锁定引用 load 即拒绝，见 D88）；同槽位重复 Generate 时新命中取代未锁定旧条目（D89）；旧 shot/cue 记进条目 `replaced`。残留：已锁定条目再次 execute 时跳过、不补写引用——引用被手删后需重新 Generate 或手写。D27 的导出阻塞 hook 不在本 lane（见 D27 残留）。
 - **U24（未决）——图片条目怎么进 visual 槽位 / 图片进时间线：** U4 核实发现：visual 的 `{gen:}` 只解析
   到 video 镜头，锁向图片条目（`img:…`）的引用目前 load 时拒绝（`Visual` 只认 `ShotId`，编译没有图片轨，
   `compile` 从不读 `p.media.images`）。要让图片进时间线，得先定：图片槽位是 visual 里的新 kind
