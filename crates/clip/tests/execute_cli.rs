@@ -275,12 +275,12 @@ fn execute_library_hit_end_to_end() {
 }
 
 #[test]
-fn execute_one_sentence_spec_demotes_but_locks() {
-    let dir = fresh_dir("demote");
+fn execute_one_sentence_spec_passes_when_subject_matches() {
+    let dir = fresh_dir("one-sentence");
     write_test_library(&dir);
     let p = propose(
         &dir,
-        "demote",
+        "one-sentence",
         &[gen_op(
             "image",
             serde_json::json!({"subject": "工厂"}),
@@ -290,28 +290,24 @@ fn execute_one_sentence_spec_demotes_but_locks() {
     let id = p["id"].as_str().unwrap().to_string();
     commit(&dir, &id);
     let out = execute_ok(&dir, &[]);
-    // 一句话 spec：动作/环境未指定（空串比对得 0）→ 降级，但警告后继续锁定。
+    // D100：一句话 spec 只比写了的字段——主体 1000‰ 通过，不再因
+    // 动作/环境未指定而恒降级；未指定字段记 null，不编 0 分。
     assert!(out.contains("gen:img.S2.1 locked"), "{out}");
-    assert!(out.contains("警告"), "{out}");
+    assert!(!out.contains("警告"), "{out}");
     let lock = lock_file(&dir);
     let check = &lock["entries"]["gen:img.S2.1"]["check"];
-    assert_eq!(check["verdict"], "warn");
+    assert_eq!(check["verdict"], "pass");
     assert_eq!(check["threshold_permille"], 300);
-    assert_eq!(check["total_permille"], 0);
+    assert_eq!(check["total_permille"], 1000);
     assert_eq!(check["subject_permille"], 1000);
-    assert_eq!(check["action_permille"], 0);
-    assert_eq!(check["environment_permille"], 0);
+    assert!(check["action_permille"].is_null(), "{check}");
+    assert!(check["environment_permille"].is_null(), "{check}");
     // spec 只提供了 subject：check 里记明，供人分辨“未指定”与“不匹配”。
     assert_eq!(check["spec_fields"], serde_json::json!(["subject"]));
-    assert!(
-        check["note"].as_str().unwrap().contains("动作相似度 0‰"),
-        "{}",
-        check
-    );
-    // 占位卡已删（警告后锁定也是锁定）。
+    // 占位卡已删（锁定即解决）。
     assert!(placeholder(&generators(&dir), "gen:img.S2.1").is_none());
     std::fs::remove_dir_all(&dir).ok();
-    std::fs::remove_dir_all(tmp_dir("demote")).ok();
+    std::fs::remove_dir_all(tmp_dir("one-sentence")).ok();
 }
 
 #[test]

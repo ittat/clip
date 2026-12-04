@@ -18,6 +18,7 @@ mod ask;
 mod change;
 mod collect;
 mod diff;
+mod discard;
 mod exam;
 mod execute;
 mod export_guard;
@@ -217,6 +218,15 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// 丢弃一条未锁定的 Generate 条目（D101）：status 改 discarded、删占位卡；
+    /// 已锁定条目拒绝丢弃（退出 1）
+    Discard {
+        dir: PathBuf,
+        /// 条目 id，例如 gen:vid.S2.2
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// 入库：视频切分 + ASR + VLM 描述 + 画质 + 锚点，写 media/index.yaml
     Ingest {
         dir: PathBuf,
@@ -231,6 +241,17 @@ enum Cmd {
         marks: Option<PathBuf>,
         #[arg(long)]
         bpm: Option<u32>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 图片入库（D98）：VLM 写四字段描述，写 media/images.yaml（+ sources/provenance 进 index.yaml）
+    IngestImage {
+        dir: PathBuf,
+        files: Vec<PathBuf>,
+        #[arg(long)]
+        no_vlm: bool,
         #[arg(long)]
         force: bool,
         #[arg(long)]
@@ -528,6 +549,7 @@ fn real_main() -> ExitCode {
             json,
         } => resynth_cmd(&dir, sentence.as_deref(), dry_run, json),
         Cmd::Execute { dir, id, json } => execute::execute_cmd(&dir, id.as_deref(), json),
+        Cmd::Discard { dir, id, json } => discard::discard_cmd(&dir, &id, json),
         Cmd::Answer {
             dir,
             item,
@@ -557,6 +579,23 @@ fn real_main() -> ExitCode {
             ingest_cmd(&dir, &files, opts, json)
         }
         Cmd::Embed { dir, force, json } => embed_cmd(&dir, force, json),
+        Cmd::IngestImage {
+            dir,
+            files,
+            no_vlm,
+            force,
+            json,
+        } => {
+            let opts = ingest::IngestOptions {
+                no_vlm,
+                no_emb: true,
+                desc_file: None,
+                marks_file: None,
+                bpm: None,
+                force,
+            };
+            ingest_image_cmd(&dir, &files, opts, json)
+        }
         Cmd::Collect {
             dir,
             from,
@@ -1135,6 +1174,40 @@ fn ingest_cmd(
             eprintln!("{e}");
             // 现有惯例：用户给的东西有问题是格式错误（2），其余是内部错误（3）。
             // run_ingest 用 `输入错误：` 前缀区分这两类。
+            if e.starts_with("输入错误：") {
+                ExitCode::from(EXIT_FORMAT)
+            } else {
+                ExitCode::from(EXIT_INTERNAL)
+            }
+        }
+    }
+}
+
+fn ingest_image_cmd(
+    dir: &Path,
+    files: &[PathBuf],
+    opts: ingest::IngestOptions,
+    json_out: bool,
+) -> ExitCode {
+    match ingest::run_ingest_images(dir, files, &opts) {
+        Ok(summary) => {
+            if json_out {
+                println!("{summary}");
+            } else {
+                let n = summary["images"].as_array().map(|a| a.len()).unwrap_or(0);
+                let reused = summary["reused"].as_array().map(|a| a.len()).unwrap_or(0);
+                println!("图片入库完成：{n} 张（复用 {reused} 张）");
+                for w in summary["warnings"].as_array().into_iter().flatten() {
+                    if let Some(w) = w.as_str() {
+                        println!("警告：{w}");
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            // 与 ingest_cmd 同款：`输入错误：` 前缀是格式错误（2），其余内部错误（3）。
             if e.starts_with("输入错误：") {
                 ExitCode::from(EXIT_FORMAT)
             } else {

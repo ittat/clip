@@ -37,6 +37,12 @@ const VLM_TRIES: usize = 3;
 /// 画面里能看到的，人名地名只在画面字幕里出现时才写。
 pub const PROMPT: &str = "你是一名视频剪辑助理。以下是同一个镜头的 3 帧画面（按时间顺序）。请用一句话描述这个镜头，只输出 JSON，不要输出其他文字：{\"景别\": \"远/全/中/近/特写 五选一，只输出一个字\", \"主体\": \"画面主体，短语\", \"动作\": \"主体在做什么，短语\", \"环境\": \"画面环境，短语\"}。景别按主体在画面中的大小判断：环境为主是远景，全身带环境是全景，半身是中景，面部或局部细节是近景，极小细节是特写。只写画面里能看到的，不要推断画面外的具体地名、人名、事件原因；人名地名只在画面字幕里出现时才写。";
 
+/// 静帧图片的描述提示词（D98：`clip ingest-image` 用）。
+/// 与 `PROMPT` 同一模型、同一四字段结构、同一防幻觉句、同一景别标尺，
+/// 只把“3 帧”改成“一张图片”——静帧没有时间维，3 张相同图等于 3 倍 token
+/// 买零信息（原则②③），所以单图只发一次，不复用 `describe` 的 3 帧调用。
+pub const PROMPT_IMAGE: &str = "你是一名视频剪辑助理。以下是一张图片。请用一句话描述这张图片，只输出 JSON，不要输出其他文字：{\"景别\": \"远/全/中/近/特写 五选一，只输出一个字\", \"主体\": \"画面主体，短语\", \"动作\": \"主体在做什么，短语\", \"环境\": \"画面环境，短语\"}。景别按主体在画面中的大小判断：环境为主是远景，全身带环境是全景，半身是中景，面部或局部细节是近景，极小细节是特写。只写画面里能看到的，不要推断画面外的具体地名、人名、事件原因；人名地名只在画面字幕里出现时才写。";
+
 /// Nemotron 视觉模型（OpenAI 兼容接口，走 Magpie 网关）。
 pub struct VlmProvider {
     key: String,
@@ -72,7 +78,20 @@ impl VlmProvider {
             let bytes = fs::read(f).map_err(|e| format!("读抽帧 {} 失败：{e}", f.display()))?;
             images.push(b64_encode(&bytes));
         }
-        let resp = self.post(&build_request(&images))?;
+        let resp = self.post(&build_request(PROMPT, &images))?;
+        parse_response(&resp)
+    }
+
+    /// 描述一张静帧图片（D98：`clip ingest-image` 用）：单图只发一次。
+    /// 与 `describe` 同一模型、同一四字段结构、同一防幻觉句——只把提示词
+    /// 里的“3 帧”换成“一张图片”；3 张相同图是 3 倍 token 买零信息，不发。
+    /// 失败不重试描述本身（重试只做在 HTTP 层）；任一步失败都报清楚原因。
+    pub fn describe_image(
+        &self,
+        image: &std::path::Path,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let bytes = fs::read(image).map_err(|e| format!("读图片 {} 失败：{e}", image.display()))?;
+        let resp = self.post(&build_request(PROMPT_IMAGE, &[b64_encode(&bytes)]))?;
         parse_response(&resp)
     }
 }
@@ -177,13 +196,13 @@ pub fn available() -> bool {
 }
 
 /// 请求体（纯函数，方便单测）：model + 1 条 user 消息
-/// （文本提示词 + 3 张 base64 JPEG）+ temperature 0 + max_tokens 500
+/// （文本提示词 + base64 图片）+ temperature 0 + max_tokens 500
 /// + `reasoning.effort: none` + json_object。
 ///
 /// `reasoning` 必须带：已验证的坑，不带它推理默认开，
 /// 300 token 全被推理烧掉，答案出不来。
-fn build_request(images_b64: &[String]) -> Value {
-    let mut content = vec![json!({"type": "text", "text": PROMPT})];
+fn build_request(prompt: &str, images_b64: &[String]) -> Value {
+    let mut content = vec![json!({"type": "text", "text": prompt})];
     for img in images_b64 {
         content.push(json!({
             "type": "image_url",
@@ -291,7 +310,7 @@ mod tests {
 
     #[test]
     fn request_body_disables_reasoning() {
-        let body = build_request(&vec!["aGVsbG8=".to_string(); 3]);
+        let body = build_request(PROMPT, &vec!["aGVsbG8=".to_string(); 3]);
         assert_eq!(body["model"].as_str(), Some(MODEL_ID));
         assert_eq!(body["temperature"].as_i64(), Some(0));
         assert_eq!(body["max_tokens"].as_i64(), Some(500));
@@ -311,6 +330,25 @@ mod tests {
                 .unwrap()
                 .starts_with("data:image/jpeg;base64,"));
         }
+    }
+
+    #[test]
+    fn image_prompt_is_single_image_same_four_fields() {
+        // D98：静帧提示词与镜头提示词同一四字段、同一防幻觉句，只改“3 帧”为“一张图片”。
+        assert!(PROMPT_IMAGE.contains("以下是一张图片"));
+        assert!(!PROMPT_IMAGE.contains("3 帧"));
+        assert!(PROMPT_IMAGE.contains("只输出 JSON，不要输出其他文字"));
+        assert!(PROMPT_IMAGE.contains(
+            "只写画面里能看到的，不要推断画面外的具体地名、人名、事件原因；人名地名只在画面字幕里出现时才写"
+        ));
+        for k in ["景别", "主体", "动作", "环境"] {
+            assert!(PROMPT_IMAGE.contains(k), "缺字段 {k}");
+        }
+        // 单图请求体只有 2 个 content 块（文本 + 1 张图），不是 4 个。
+        let body = build_request(PROMPT_IMAGE, &["aGVsbG8=".to_string()]);
+        let content = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["text"].as_str(), Some(PROMPT_IMAGE));
     }
 
     /// 验收实测的一例（bus_s1，双字口语“远景”）：归一化成单字并过校验。
