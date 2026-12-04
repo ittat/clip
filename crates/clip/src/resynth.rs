@@ -1732,7 +1732,9 @@ mod tests {
     fn asr_unrelated_marks_failed_check_but_still_locks() {
         // D112：反向检查相似度 <100‰（产出与原文完全无关）→ 仍锁定，
         // 锁记录记 failed_check: true，进待决队列；note 写清已进待决队列。
-        let dir = copy_fixture("mismatch");
+        // 注意：夹具目录 tag 须与 asr_mismatch_warns_but_still_locks 不同，
+        // 两测试并行跑，共用同一临时目录会互相删夹具（CI 曾因此 flaky 失败）。
+        let dir = copy_fixture("mismatch-failed");
         let mock = Mock::new(48_000, MockAsr::Unrelated);
         let outcomes = run(
             &dir,
@@ -1757,7 +1759,9 @@ mod tests {
 
     #[test]
     fn asr_mismatch_warns_but_still_locks() {
-        let dir = copy_fixture("mismatch");
+        // 夹具目录 tag 须与 asr_unrelated_marks_failed_check_but_still_locks 不同，
+        // 两测试并行跑，共用同一临时目录会互相删夹具（CI 曾因此 flaky 失败）。
+        let dir = copy_fixture("mismatch-warn");
         let mock = Mock::new(48_000, MockAsr::Wrong);
         let outcomes = run(
             &dir,
