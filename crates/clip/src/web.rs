@@ -6,7 +6,8 @@
 //!
 //! 路由：
 //! - `GET /`：大纲 + 脚本视图 + 时间线页面
-//! - `GET /api/project`：段落、节拍、旁白、时长、状态、冲突、时间线轨道、补丁
+//! - `GET /api/project`：段落、节拍、旁白、时长、状态、冲突、时间线轨道、补丁、
+//!   占位卡（D117：placeholders 表 + 各条的 slot）
 //!   （旁白带 `audio_url`：锁文件 hash 不是 stub 且 `gen/` 里真有文件时为
 //!   `/gen/<文件>`，否则为 `null`，供 A1 音频预览判断“未合成”）
 //! - `GET /gen/<文件>`：直出 `<工程>/gen/` 里的 wav（旁白重合成产物），
@@ -323,6 +324,10 @@ fn project_json(dir: &Path) -> Result<Value, Reject> {
             }
         }
     }
+    // 占位卡（D117，U8）：generators.yaml 的 placeholders 表 + 同 id 的
+    // generator 条目的 slot（时间线/脚本视图定位用）；无表或读不到时为空数组，
+    // 不让附加 UI 数据拖垮整个 /api/project。
+    let placeholders = placeholders_json(dir);
     Ok(json!({
         "status": report["status"].as_str().unwrap_or("?"),
         "total_cs": cs(report["total"].as_i64().unwrap_or(0)),
@@ -334,10 +339,60 @@ fn project_json(dir: &Path) -> Result<Value, Reject> {
         "timeline": {"tracks": tracks},
         "bars": bars,
         "patches": patches,
+        "placeholders": placeholders,
         "word_anchors": word_anchors,
         "conflicts": report["conflicts"],
         "warnings": report["warnings"],
     }))
+}
+
+/// 占位卡（D117，U8）：读 generators.yaml 的 placeholders 表，每条带上同 id
+/// 的 generator 条目的 slot（时间线按槽位画块、脚本视图按槽位挂卡用）。
+/// 无 generators.yaml 或解析失败时返空数组（附加 UI 数据，不拖垮主接口）。
+fn placeholders_json(dir: &Path) -> Vec<Value> {
+    let Ok(text) = std::fs::read_to_string(dir.join("generators.yaml")) else {
+        return Vec::new();
+    };
+    let Ok(root) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(root) = root.as_mapping() else {
+        return Vec::new();
+    };
+    let ykey = |k: &str| serde_yaml_ng::Value::String(k.to_string());
+    let get_str = |m: &serde_yaml_ng::Mapping, k: &str| -> String {
+        m.get(ykey(k))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let mut slot_of: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    if let Some(gens) = root.get(ykey("generators")).and_then(|v| v.as_sequence()) {
+        for g in gens {
+            if let Some(m) = g.as_mapping() {
+                slot_of.insert(get_str(m, "id"), get_str(m, "slot"));
+            }
+        }
+    }
+    let Some(phs) = root.get(ykey("placeholders")).and_then(|v| v.as_sequence()) else {
+        return Vec::new();
+    };
+    phs.iter()
+        .filter_map(|ph| ph.as_mapping())
+        .map(|m| {
+            let id = get_str(m, "id");
+            json!({
+                "id": id,
+                "kind": get_str(m, "kind"),
+                "state": get_str(m, "state"),
+                "spec_summary": get_str(m, "spec_summary"),
+                "package": get_str(m, "package"),
+                "reason": get_str(m, "reason"),
+                "fallback": get_str(m, "fallback"),
+                "slot": slot_of.get(&id).cloned().unwrap_or_default(),
+            })
+        })
+        .collect()
 }
 
 fn body_int(body: &[u8], field: &str) -> Result<i64, Reject> {
@@ -1880,6 +1935,38 @@ mod tests {
         // 夹具锁文件是 stub 时代的：词时间都是估算标记的缺省值 false
         let n = &v["sections"][0]["beats"][0]["narration"];
         assert_eq!(n["words_estimated"], false);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_json_includes_placeholders_with_slot() {
+        // D117：/api/project 带 placeholders 数组，每条带同 id 的 generator
+        // 条目的 slot（时间线/脚本视图定位用）；无表时为空数组。
+        let dir = copy_fixture("ph");
+        let (code, body, _) = handle(&dir, "GET", "/api/project", b"");
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["placeholders"],
+            json!([]),
+            "无 generators.yaml 时为空数组"
+        );
+        std::fs::write(
+            dir.join("generators.yaml"),
+            "format: 1\ngenerators:\n  - id: gen:vid.S2.2\n    kind: video\n    status: library_hit\n    candidate: shot:D.1\n    fingerprint: lib-video:0000000000000000\n    package: lib-video\n    slot: S2.b2.visual[0]\n    pick: 1\n    spec: {subject: 海浪}\n    lock_ref: null\n  - id: gen:mus.S2\n    kind: music\n    status: library_hit\n    candidate: M1\n    fingerprint: lib-music:0000000000000000\n    package: lib-music\n    slot: S2\n    pick: 1\n    spec: {mood: 轻快, duration: 30-120}\n    lock_ref: locks/generate.lock.json#gen:mus.S2\nplaceholders:\n  - id: gen:vid.S2.2\n    kind: video\n    state: generating\n    spec_summary: 海浪\n    package: lib-video\n    progress: [0, 1]\n    est_cost: {amount: 0, currency: USD, formula: 库内命中零 token、零费用, confidence: exact}\n    reason: ''\n    created_by: human\n    fallback: 继续剪辑其他部分\n  - id: gen:mus.S2\n    kind: music\n    state: generating\n    spec_summary: 轻快配乐\n    package: lib-music\n    progress: [0, 1]\n    est_cost: {amount: 0, currency: USD, formula: 库内命中零 token、零费用, confidence: exact}\n    reason: ''\n    created_by: human\n    fallback: 继续剪辑其他部分\n",
+        )
+        .unwrap();
+        let (code, body, _) = handle(&dir, "GET", "/api/project", b"");
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let phs = v["placeholders"].as_array().unwrap();
+        assert_eq!(phs.len(), 2, "{v}");
+        assert_eq!(phs[0]["id"], "gen:vid.S2.2");
+        assert_eq!(phs[0]["slot"], "S2.b2.visual[0]");
+        assert_eq!(phs[0]["state"], "generating");
+        assert_eq!(phs[0]["spec_summary"], "海浪");
+        assert_eq!(phs[1]["id"], "gen:mus.S2");
+        assert_eq!(phs[1]["slot"], "S2");
         let _ = fs::remove_dir_all(&dir);
     }
 

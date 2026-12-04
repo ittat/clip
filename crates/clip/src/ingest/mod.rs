@@ -377,14 +377,14 @@ fn read_sidecar(file: &Path) -> Result<(Option<Provenance>, Option<String>), Str
     ))
 }
 
-/// 用户上传缺省 provenance（D49）：无 sidecar 时按上传口径写行
-///（source_platform=user_upload、license=unknown、risk=clean、source_url 为空串）。
+/// 用户上传缺省 provenance（D49/D106）：无 sidecar 时按上传口径写行
+///（source_platform=user_upload、license=own、risk=clean、source_url 为空串）。
 fn upload_provenance() -> Provenance {
     Provenance {
         source_url: String::new(),
         source_platform: "user_upload".to_string(),
         author: String::new(),
-        license: "unknown".to_string(),
+        license: "own".to_string(),
         license_url: String::new(),
         attribution: String::new(),
         risk: "clean".to_string(),
@@ -2148,7 +2148,7 @@ mod tests {
         assert!(warn.is_none());
         let up = upload_provenance();
         assert_eq!(up.source_platform, "user_upload");
-        assert_eq!(up.license, "unknown");
+        assert_eq!(up.license, "own");
         assert_eq!(up.risk, "clean");
         assert_eq!(up.source_url, "");
         assert!(!up.fetched_at.is_empty());

@@ -43,6 +43,11 @@ pub const MIMO_TTS_MODEL: &str = "mimo-v2.5-tts";
 pub const MIMO_BASE_URL: &str = "https://api.xiaomimimo.com/v1";
 /// 反向检查相似度低于这个千分比就警告（0.9）。
 const ASR_WARN_PERMILLE: i64 = 900;
+/// 反向检查相似度低于这个千分比记 failed_check（D112，U7 校准 2026-12-04）：
+/// 产出与原文完全无关，进待决队列（仍锁定、不阻塞、不删除）。校准依据：
+/// 正确配对 960–1000‰、交叉错配 6 对最高 80‰、静音 0，100 落在 (80, 666)
+/// 之间；同一音频两次转录可差 334‰（666 vs 1000），100 远离正确配对下沿。
+const TTS_FAILED_CHECK_PERMILLE: i64 = 100;
 /// 词时间对齐匹配率低于这个千分比就视为对不齐，回落到等比估算：
 /// 锚点不到一半时，对齐并不比估算多提供真实信息。
 const ALIGN_MIN_PERMILLE: i64 = 500;
@@ -768,6 +773,10 @@ struct LockEntry {
     words_estimated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asr_permille: Option<i64>,
+    /// 反向检查失败档（D112）：`asr_permille < 100` 时为真，记进待决队列。
+    /// 只在触发时序列化；旧条目无此字段，读作 false、写回逐字节不变。
+    #[serde(default, skip_serializing_if = "is_false")]
+    failed_check: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -1131,7 +1140,7 @@ fn resynth_one(
         return failed(format!("写音频 {audio_rel} 失败：{e}"));
     }
     // 反向检查 + 词时间：本地 faster-whisper 转录原文比对（≥0.9 通过，
-    // 低于 0.9 只警告并标注）；词戳按 backfill 规则对齐到原文。
+    // 低于 0.9 只警告并标注；低于 100‰ 记 failed_check 进待决队列，D112）。
     // 转录失败或对不齐时回落到等比估算并明确标注，不阻塞锁定。
     let (asr_permille, asr_note, spans, words_estimated, align_note) = match asr
         .transcribe(&audio_path)
@@ -1140,6 +1149,11 @@ fn resynth_one(
             let pm = similarity_permille(&spoken, &tr.text);
             let note = if pm >= ASR_WARN_PERMILLE {
                 format!("反向检查 {}", fmt_permille(pm))
+            } else if pm < TTS_FAILED_CHECK_PERMILLE {
+                format!(
+                    "反向检查 {}（低于 100‰，产出与原文完全无关，已进待决队列）",
+                    fmt_permille(pm)
+                )
             } else {
                 format!("反向检查 {}（低于 0.9，可能有读错的字）", fmt_permille(pm))
             };
@@ -1190,6 +1204,8 @@ fn resynth_one(
             .collect(),
         words_estimated,
         asr_permille,
+        // D112：asr_permille < 100 记 failed_check（仍锁定，只进待决队列）。
+        failed_check: asr_permille.is_some_and(|pm| pm < TTS_FAILED_CHECK_PERMILLE),
     };
     lock.entries.insert(id.to_string(), entry);
     if let Err(e) = write_lock(dir, lock) {
@@ -1248,6 +1264,8 @@ mod tests {
     enum MockAsr {
         Echo,
         Wrong,
+        /// 与原文零共享字符的英文句：相似度 0‰，走失败档。
+        Unrelated,
         Fail,
     }
 
@@ -1305,7 +1323,15 @@ mod tests {
             match self.asr {
                 MockAsr::Fail => Err("ASR 模拟失败".to_string()),
                 MockAsr::Wrong => {
-                    let text = "完全不一样的句子".to_string();
+                    // 与原文 466‰（警告档 100–900 内），但词序打乱、对不齐。
+                    let text = "指标达标，三年里没有一项数据显示。".to_string();
+                    Ok(Transcript {
+                        words: self.asr_words(&text),
+                        text,
+                    })
+                }
+                MockAsr::Unrelated => {
+                    let text = "the quick brown fox jumps over the lazy dog".to_string();
                     Ok(Transcript {
                         words: self.asr_words(&text),
                         text,
@@ -1703,6 +1729,33 @@ mod tests {
     }
 
     #[test]
+    fn asr_unrelated_marks_failed_check_but_still_locks() {
+        // D112：反向检查相似度 <100‰（产出与原文完全无关）→ 仍锁定，
+        // 锁记录记 failed_check: true，进待决队列；note 写清已进待决队列。
+        let dir = copy_fixture("mismatch");
+        let mock = Mock::new(48_000, MockAsr::Unrelated);
+        let outcomes = run(
+            &dir,
+            Some("n:S2.2"),
+            || Ok(Box::new(mock.clone()) as Box<dyn TtsProvider>),
+            &mock,
+        )
+        .unwrap();
+        assert_eq!(outcomes[0].status, OutcomeStatus::Synthesized);
+        let pm = outcomes[0].asr_permille.unwrap();
+        assert!(pm < TTS_FAILED_CHECK_PERMILLE, "{pm}");
+        assert!(
+            outcomes[0].detail.contains("已进待决队列"),
+            "{}",
+            outcomes[0].detail
+        );
+        let lock = read_lock_json(&dir);
+        assert_eq!(lock["entries"]["n:S2.2"]["asr_permille"], pm);
+        assert_eq!(lock["entries"]["n:S2.2"]["failed_check"], true);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn asr_mismatch_warns_but_still_locks() {
         let dir = copy_fixture("mismatch");
         let mock = Mock::new(48_000, MockAsr::Wrong);
@@ -1721,7 +1774,7 @@ mod tests {
             "{}",
             outcomes[0].detail
         );
-        // 听错太多（匹配率 133 < 500）：词时间回落到估算，不标“真实”
+        // 听错太多（匹配率 466 < 500）：词时间回落到估算，不标“真实”
         assert!(outcomes[0].words_estimated);
         assert!(
             outcomes[0].detail.contains("词时间估算"),

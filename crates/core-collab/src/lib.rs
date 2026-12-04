@@ -1066,8 +1066,9 @@ fn lookup_music(p: &Project, need: &MusicNeed) -> MusicLookup {
 
 /// Generate 配乐的槽位需求（设计 D55）：调用方只传 spec 已有的维度。
 /// BPM 区间设计未定 spec 键（music spec 只有 mood/style/duration/instrumental，
-/// 无 `bpm` 键），不限；tags 未接线（mood/style 是自由文本，provenance tags
-/// 是来源分类，匹配语义未定，U12 相关），不限；`include_unknown` 恒为 false
+/// 无 `bpm` 键），不限；tags 不接线（D110：mood/style 是自由文本，provenance tags
+/// 是来源受控分类，匹配语义无法用确定函数定义；`music_need` 的 tags 恒为空，
+/// tags 筛选只供直接调 `lookup_music` 的调用方）；`include_unknown` 恒为 false
 /// ——Generate 侧不设显式包含开关（与 `lookup_shots` 同款口径）。
 fn music_need(min_duration_s: Option<f64>) -> MusicNeed {
     MusicNeed {
@@ -4813,6 +4814,16 @@ mod tests {
         let ids: Vec<&str> = found.candidates.iter().map(|id| id.as_str()).collect();
         // 中点 120：M3（0）< M1（8）< M2（20）。
         assert_eq!(ids, vec!["M3", "M1", "M2"]);
+    }
+
+    #[test]
+    fn music_need_never_passes_tags() {
+        // D110：Generate 侧 mood/style 是自由文本，不接线到 provenance tags；
+        // music_need 的 tags 恒为空（tags 筛选只供直接调 lookup_music 的调用方）。
+        let need = music_need(Some(30.0));
+        assert!(need.tags.is_empty());
+        assert_eq!(need.min_duration_s, Some(30.0));
+        assert!(!need.include_unknown);
     }
 
     #[test]

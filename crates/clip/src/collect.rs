@@ -681,7 +681,7 @@ pub enum CollectSource {
 
 /// `clip collect <工程> --from <来源> ...` 的执行入口。
 /// 返回人类可读的汇总（成功数、warnings、暂存路径），失败时返回 Err。
-/// 暂存无论成功失败都会清理（失败时先把暂存路径写进 Err，方便人检查——
+/// 暂存（D111）：成功时删除，失败时保留、路径写进 Err 供人检查（检查完人手动删）；
 /// 暂存目录后缀：进程 id + 毫秒时间戳（只在收集边界上读时钟，不进求解器状态，
 /// 与 `ingest::now_iso8601` 同款 allow 口径）。
 #[allow(clippy::disallowed_methods)]
@@ -693,7 +693,8 @@ fn staging_suffix() -> String {
     format!("{}-{ms}", std::process::id())
 }
 
-/// 清理前已把失败原因记下；需要留现场时可先手动复制暂存目录）。
+/// 暂存清理（D111）：成功删、失败留现场。失败原因已在 Err 里，暂存路径也写进
+/// Err（检查完请手动删除暂存目录）。
 pub fn run_collect(
     dir: &Path,
     source: &CollectSource,
@@ -702,9 +703,21 @@ pub fn run_collect(
     let staging = std::env::temp_dir().join(format!("clip-collect-{}", staging_suffix()));
     std::fs::create_dir_all(&staging)
         .map_err(|e| format!("创建暂存 {} 失败：{e}", staging.display()))?;
-    let out = run_collect_inner(dir, source, opts, &staging);
-    std::fs::remove_dir_all(&staging).ok();
-    out
+    finish_collect(&staging, run_collect_inner(dir, source, opts, &staging))
+}
+
+/// 暂存收尾（D111 的可测部分）：Ok 时删暂存；Err 时留暂存、路径写进 Err。
+fn finish_collect(staging: &Path, out: Result<String, String>) -> Result<String, String> {
+    match out {
+        Ok(s) => {
+            std::fs::remove_dir_all(staging).ok();
+            Ok(s)
+        }
+        Err(e) => Err(format!(
+            "{e}（暂存保留在 {}，检查完请手动删除）",
+            staging.display()
+        )),
+    }
 }
 
 fn run_collect_inner(
@@ -1109,6 +1122,25 @@ mod tests {
             "abc.mp4"
         );
         assert_eq!(direct_file_name("https://example.com/"), "download.bin");
+    }
+
+    #[test]
+    fn finish_collect_deletes_staging_on_success_and_keeps_it_on_failure() {
+        // D111：成功删暂存、失败留现场且 Err 里带路径。
+        let staging =
+            std::env::temp_dir().join(format!("clip-collect-test-finish-{}", std::process::id()));
+        std::fs::create_dir_all(&staging).unwrap();
+        let out = finish_collect(&staging, Ok("ok".to_string()));
+        assert!(out.is_ok());
+        assert!(!staging.exists(), "成功时暂存应删除");
+        std::fs::create_dir_all(&staging).unwrap();
+        let out = finish_collect(&staging, Err("下载失败".to_string()));
+        let e = out.unwrap_err();
+        assert!(e.contains("下载失败"), "{e}");
+        assert!(e.contains("暂存保留在"), "{e}");
+        assert!(e.contains(&staging.display().to_string()), "{e}");
+        assert!(staging.exists(), "失败时暂存应保留供检查");
+        std::fs::remove_dir_all(&staging).ok();
     }
 
     #[test]

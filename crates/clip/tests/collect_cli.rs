@@ -54,8 +54,9 @@ fn collect_bad_source_is_format_error() {
 }
 
 #[test]
-fn collect_direct_unreachable_url_fails() {
+fn collect_direct_unreachable_url_fails_and_keeps_staging() {
     // 直链指向本地未监听端口：curl 立即失败，不跑真实网络。
+    // D111：失败时暂存保留、路径写进 stderr。
     let dir = tmp_dir("unreachable");
     std::fs::create_dir_all(&dir).unwrap();
     let out = run_collect(
@@ -72,6 +73,15 @@ fn collect_direct_unreachable_url_fails() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("下载"), "{stderr}");
+    let marker = "暂存保留在 ";
+    let pos = stderr.find(marker).expect("失败输出应带暂存路径");
+    let rest = &stderr[pos + marker.len()..];
+    let path = rest.split('，').next().unwrap().trim();
+    assert!(
+        std::path::Path::new(path).is_dir(),
+        "失败时暂存应保留：{path}"
+    );
+    std::fs::remove_dir_all(path).ok();
     std::fs::remove_dir_all(&dir).ok();
 }
 

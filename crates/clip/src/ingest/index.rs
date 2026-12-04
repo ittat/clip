@@ -86,7 +86,7 @@ pub struct Provenance {
     pub source_platform: String,
     /// 作者 / 频道名原文；未知为空串，不编造。
     pub author: String,
-    /// 枚举（D40）：cc0/pd/cc-by/cc-by-sa/pixabay/pexels/nasa/unknown。
+    /// 枚举（D40）：cc0/pd/cc-by/cc-by-sa/pixabay/pexels/nasa/own/unknown。
     pub license: String,
     /// 许可原文链接；未知为空串。
     pub license_url: String,
@@ -103,9 +103,9 @@ pub struct Provenance {
     pub tags: Vec<String>,
 }
 
-/// `license` 枚举值（D40 写死）。
+/// `license` 枚举值（D40 写死；D106 加 `own`：自有素材）。
 pub const LICENSES: &[&str] = &[
-    "cc0", "pd", "cc-by", "cc-by-sa", "pixabay", "pexels", "nasa", "unknown",
+    "cc0", "pd", "cc-by", "cc-by-sa", "pixabay", "pexels", "nasa", "own", "unknown",
 ];
 
 /// `source_platform` 枚举值（D40 写死）。
@@ -163,19 +163,17 @@ pub fn check_risk(v: &str) -> Result<(), String> {
 
 /// D31 映射表（原则④：映射是确定函数，不是每次现判）+ D37：
 /// `license` → `risk`，CC BY 类缺 `attribution` 时记 `unknown` 并返回 warning。
-/// 唯一例外：`source_platform=user_upload` 时 `risk=clean`，与 `license` 无关。
-/// 返回 `(risk, Option<warning>)`。
+/// D106：`own` → `clean`（自有素材）；`user_upload` 例外已删——权利归属由 `license`
+/// 一条线定，平台字段不再旁路映射表。返回 `(risk, Option<warning>)`。
 pub fn derive_risk(
     license: &str,
-    source_platform: &str,
+    _source_platform: &str,
     attribution: &str,
 ) -> (String, Option<String>) {
-    if source_platform == "user_upload" {
-        return ("clean".to_string(), None);
-    }
     let base = match license {
         "cc0" | "pd" => "clean",
         "pixabay" | "pexels" => "clean",
+        "own" => "clean",
         "cc-by" | "cc-by-sa" => "attribution",
         "nasa" => "attribution",
         _ => "unknown",
@@ -189,6 +187,24 @@ pub fn derive_risk(
         );
     }
     (base.to_string(), None)
+}
+
+/// D109 读盘 risk 重算校验（纯函数）：对 `provenance` 表全量跑一遍 D31 映射，
+/// 存盘 `risk` 与推导值不一致的行各记一条 warning（运行时用存盘值，不悄悄改写）。
+/// 行按 `src` 排序（BTreeMap 顺序），输出顺序确定。CC BY 缺 attribution 时推导
+/// 值为 `unknown`（D37），与之不符同样报。
+pub fn provenance_risk_warnings(provenance: &BTreeMap<String, Provenance>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (src, row) in provenance {
+        let (derived, _) = derive_risk(&row.license, &row.source_platform, &row.attribution);
+        if derived != row.risk {
+            out.push(format!(
+                "provenance {src}：存盘 risk `{}` 与 D31 映射推导的 `{derived}` 不符（license={}，source_platform={}），按存盘值使用；用 `clip provenance set {src}` 修复",
+                row.risk, row.license, row.source_platform
+            ));
+        }
+    }
+    out
 }
 
 /// 现有 `media/index.yaml` 解析后的内容（合并用）。
@@ -1198,9 +1214,10 @@ mod tests {
     #[test]
     fn derive_risk_follows_mapping_and_cc_by_needs_attribution() {
         // D31 映射 + D37：CC BY 类缺 attribution 记 unknown 并 warning；
-        // user_upload 例外与 license 无关。
+        // D106：`own` → clean，`user_upload` 例外已删（权利只由 license 定）。
         assert_eq!(derive_risk("cc0", "openverse", "").0, "clean");
         assert_eq!(derive_risk("pixabay", "pixabay", "").0, "clean");
+        assert_eq!(derive_risk("own", "user_upload", "").0, "clean");
         assert_eq!(
             derive_risk("cc-by", "incompetech", "Kevin MacLeod").0,
             "attribution"
@@ -1210,8 +1227,53 @@ mod tests {
         assert!(warn.is_some(), "缺 attribution 须有 warning");
         assert_eq!(derive_risk("nasa", "nasa", "NASA").0, "attribution");
         assert_eq!(derive_risk("unknown", "x", "").0, "unknown");
-        assert_eq!(derive_risk("unknown", "user_upload", "").0, "clean");
-        assert_eq!(derive_risk("cc-by", "user_upload", "").0, "clean");
+        // 平台不再旁路映射：license 不明就是 unknown，哪怕是用户上传；
+        // license 写明 cc-by 就是 attribution（缺署名时 unknown），不因上传变 clean。
+        assert_eq!(derive_risk("unknown", "user_upload", "").0, "unknown");
+        assert_eq!(
+            derive_risk("cc-by", "user_upload", "Kevin MacLeod").0,
+            "attribution"
+        );
+        assert_eq!(derive_risk("cc-by", "user_upload", "").0, "unknown");
+    }
+
+    #[test]
+    fn provenance_risk_warnings_flags_mismatch_only() {
+        // D109：一行不符 → 一条 warning，带 src 与两边的值；相符的行不报。
+        let mut prov = BTreeMap::new();
+        prov.insert(
+            "media/a.mp4".to_string(),
+            Provenance {
+                license: "pixabay".to_string(),
+                risk: "clean".to_string(),
+                ..Default::default()
+            },
+        );
+        prov.insert(
+            "media/b.mp4".to_string(),
+            Provenance {
+                license: "pixabay".to_string(),
+                risk: "unknown".to_string(),
+                source_platform: "pixabay".to_string(),
+                ..Default::default()
+            },
+        );
+        prov.insert(
+            "media/c.mp4".to_string(),
+            Provenance {
+                license: "cc-by".to_string(),
+                risk: "attribution".to_string(),
+                attribution: "Someone".to_string(),
+                ..Default::default()
+            },
+        );
+        let w = provenance_risk_warnings(&prov);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("media/b.mp4"), "{:?}", w);
+        assert!(w[0].contains("`unknown`"), "{:?}", w);
+        assert!(w[0].contains("`clean`"), "{:?}", w);
+        assert!(w[0].contains("clip provenance set"), "{:?}", w);
+        assert!(provenance_risk_warnings(&BTreeMap::new()).is_empty());
     }
 
     #[test]
