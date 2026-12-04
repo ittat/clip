@@ -46,13 +46,26 @@ use crate::ingest::vectors::{self, VectorStore};
 /// 锁文件相对路径（U22 已定：`locks/generate.lock.json`，与 TTS 锁同族）。
 const GENERATE_LOCK_FILE: &str = "locks/generate.lock.json";
 
-/// 生图比对的阈值（D103 语义度量已校准，2026-12-04）：650‰（余弦 0.65）。
-/// 校准样本：真实 VLM 描述（A7 样片 5 镜头 + C-M1 验收库 + U24 真帧）；
-/// 匹配 10 对字段总分（min 余弦）最低 0.77、跨事件不匹配 58 对最高 0.545，
-/// 650 落在间隙 (0.545, 0.77) 正中：匹配通过 10/10、跨事件误通过 0/58。
-/// D97 的 300‰ 是字符级 Levenshtein 分数的阈值，已作废（度量换了，阈值不能沿用）。
-/// 必须写进锁记录的 check 里；换描述模型重校准（D68/D103）。
+/// 生图比对的阈值（D103 语义度量已校准，2026-12-04 样本扩充后仍维持）：
+/// 650‰（余弦 0.65）。校准样本：真实 VLM 描述（A7 样片 5 镜头 + C-M1
+/// 验收库 + U24 真帧）；匹配 25 对最低 0.638、跨事件不匹配 440 对最高
+/// 0.629，650 落在间隙 (0.629, 0.638) 上沿：匹配通过 24/25、跨事件误通过
+/// 0/440。D97 的 300‰ 是字符级 Levenshtein 分数的阈值，已作废（度量换了，
+/// 阈值不能沿用）。必须写进锁记录的 check 里；换描述模型重校准（D68/D103）。
 pub const IMAGE_CHECK_THRESHOLD_PERMILLE: i64 = 650;
+
+/// 生图比对的失败档（D112，U7 校准 2026-12-04）：总分低于 200‰ 时记
+/// `failed_check` 进待决队列（仍锁定、不阻塞、不删除）。校准依据：540 对
+/// 不匹配全部 ≥222‰，200 低于全部不匹配，是保守 tripwire；匹配侧最低
+/// 0.638，失败档远在其下。零字段总分 0 不算失败（无可比对字段，不是“完全
+/// 无关”）：`image_failed_check` 要求至少一个字段有分。
+pub const IMAGE_FAILED_CHECK_PERMILLE: i64 = 200;
+
+/// 生图失败档判定（D112）：总分低于失败档，且至少一个字段有可比对分数
+/// （零字段总分 0 是“无证据”，不是“完全无关”，不进失败档）。
+fn image_failed_check(total_permille: i64, fields: [Option<i64>; 3]) -> bool {
+    total_permille < IMAGE_FAILED_CHECK_PERMILLE && fields.iter().any(|f| f.is_some())
+}
 
 type YamlValue = serde_yaml_ng::Value;
 type YamlMapping = serde_yaml_ng::Mapping;
@@ -545,11 +558,34 @@ fn decide(
                         &note,
                     );
                 }
-                ImageCheckVerdict::Demote => LockCheck {
-                    verdict: "warn".to_string(),
-                    note: c.reasons.join("；"),
-                    ..base
-                },
+                ImageCheckVerdict::Demote => {
+                    // D112：总分低于失败档且有可比对字段 → failed_check
+                    // （仍锁定、不阻塞、不删除，只进待决队列）。
+                    if image_failed_check(
+                        c.total_permille,
+                        [
+                            c.subject_permille,
+                            c.action_permille,
+                            c.environment_permille,
+                        ],
+                    ) {
+                        LockCheck {
+                            verdict: "failed_check".to_string(),
+                            note: format!(
+                                "{}（总分低于失败档 {}‰，已进待决队列）",
+                                c.reasons.join("；"),
+                                IMAGE_FAILED_CHECK_PERMILLE
+                            ),
+                            ..base
+                        }
+                    } else {
+                        LockCheck {
+                            verdict: "warn".to_string(),
+                            note: c.reasons.join("；"),
+                            ..base
+                        }
+                    }
+                }
                 ImageCheckVerdict::Pass => LockCheck {
                     verdict: "pass".to_string(),
                     note: format!(
@@ -701,6 +737,16 @@ fn decide(
             entry_ref: Some(candidate.clone()),
             created_by,
             entry_hash: entry_hash(&resolved, &candidate, &p.media),
+            // D115：重找键随锁写下（src 内容哈希 + 视频窗口）；旧锁缺失即 None。
+            src_hash: p.media.sources.get(resolved.src()).cloned(),
+            src_in: match &resolved {
+                LibraryEntry::Video(shot) => Some(shot.src_in.0),
+                _ => None,
+            },
+            src_out: match &resolved {
+                LibraryEntry::Video(shot) => Some(shot.src_out.0),
+                _ => None,
+            },
             library_version: library_version.to_string(),
             pick,
             provenance: snapshot,
@@ -709,12 +755,14 @@ fn decide(
     }
 }
 
-/// 每条的处理结果（输出用）。
+/// 每条的处理结果（输出用）。`failed_check` 为真时该条已进待决队列
+/// （D112：仍锁定、不阻塞、不删除）。
 struct ItemResult {
     id: String,
     kind: String,
     outcome: &'static str,
     reason: String,
+    failed_check: bool,
 }
 
 fn print_results(results: &[ItemResult], json_out: bool) {
@@ -722,6 +770,7 @@ fn print_results(results: &[ItemResult], json_out: bool) {
     let skipped = results.iter().filter(|r| r.outcome == "skipped").count();
     let refused = results.iter().filter(|r| r.outcome == "refused").count();
     let backfilled = results.iter().filter(|r| r.outcome == "backfilled").count();
+    let failed_check = results.iter().filter(|r| r.failed_check).count();
     if json_out {
         println!(
             "{}",
@@ -737,6 +786,7 @@ fn print_results(results: &[ItemResult], json_out: bool) {
                 "skipped": skipped,
                 "refused": refused,
                 "backfilled": backfilled,
+                "failed_check": failed_check,
             })
         );
     } else {
@@ -746,6 +796,9 @@ fn print_results(results: &[ItemResult], json_out: bool) {
         println!("锁定 {locked} 条，跳过 {skipped} 条，拒绝 {refused} 条");
         if backfilled > 0 {
             println!("补写引用 {backfilled} 条");
+        }
+        if failed_check > 0 {
+            println!("失败检查 {failed_check} 条（已进待决队列，不阻塞）");
         }
     }
 }
@@ -956,7 +1009,10 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
             Decision::Locked { record } => {
                 let candidate = record.entry_ref.clone().unwrap_or_default();
                 let slot = record.slot.clone();
-                let warn_note = if record.check.verdict == "warn" {
+                let failed_check = record.check.verdict == "failed_check";
+                let warn_note = if failed_check {
+                    format!("（失败检查：{}）", record.check.note)
+                } else if record.check.verdict == "warn" {
                     format!("（警告：{}）", record.check.note)
                 } else if record.check.verdict == "incomplete" {
                     format!("（{}）", record.check.note)
@@ -1026,6 +1082,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                     kind,
                     outcome: "locked",
                     reason: format!("已锁定 {candidate}{ref_note}{warn_note}"),
+                    failed_check,
                 });
             }
             Decision::Skipped { reason } => {
@@ -1055,6 +1112,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                             id: entry_id,
                             kind,
                             outcome: "skipped",
+                            failed_check: false,
                             reason: "已锁定：段落已冻结，引用不补写".to_string(),
                         });
                     } else {
@@ -1063,6 +1121,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                                 id: entry_id,
                                 kind,
                                 outcome: "skipped",
+                                failed_check: false,
                                 reason: "已锁定：content.yaml 读不到，引用不补写".to_string(),
                             }),
                             Some(text) => {
@@ -1108,6 +1167,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                                                 id: entry_id,
                                                 kind,
                                                 outcome: "backfilled",
+                                                failed_check: false,
                                                 reason: format!(
                                                     "已锁定：引用已补写进 {entry_slot}"
                                                 ),
@@ -1117,6 +1177,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                                             id: entry_id,
                                             kind,
                                             outcome: "skipped",
+                                            failed_check: false,
                                             reason: format!("已锁定：引用补写失败：{e}"),
                                         }),
                                     },
@@ -1125,6 +1186,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                                             id: entry_id,
                                             kind,
                                             outcome: "skipped",
+                                            failed_check: false,
                                             reason: "已锁定，引用已在".to_string(),
                                         });
                                     }
@@ -1132,12 +1194,14 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                                         id: entry_id,
                                         kind,
                                         outcome: "skipped",
+                                        failed_check: false,
                                         reason: format!("已锁定：引用已指向 {other}，不覆盖"),
                                     }),
                                     Err(e) => results.push(ItemResult {
                                         id: entry_id,
                                         kind,
                                         outcome: "skipped",
+                                        failed_check: false,
                                         reason: format!(
                                             "已锁定：槽位引用状态读不到（{e}），不补写"
                                         ),
@@ -1151,6 +1215,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                         id: entry_id,
                         kind,
                         outcome: "skipped",
+                        failed_check: false,
                         reason: "已锁定：锁记录不在 locks/generate.lock.json，引用不补写"
                             .to_string(),
                     });
@@ -1159,6 +1224,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                         id: entry_id,
                         kind,
                         outcome: "skipped",
+                        failed_check: false,
                         reason,
                     });
                 }
@@ -1209,6 +1275,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                     id: entry_id,
                     kind,
                     outcome: "refused",
+                    failed_check: false,
                     reason,
                 });
             }
@@ -1245,6 +1312,17 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_failed_check_needs_score_below_floor_and_a_comparable_field() {
+        // D112：总分 <200 且有字段分 → 失败；零字段总分 0 是“无证据”不算失败；
+        // 总分 ≥200 不算失败（哪怕低于 650 阈值、只记 warn）。
+        assert!(image_failed_check(199, [Some(199), None, None]));
+        assert!(image_failed_check(0, [Some(0), None, None]));
+        assert!(!image_failed_check(0, [None, None, None]));
+        assert!(!image_failed_check(200, [Some(200), None, None]));
+        assert!(!image_failed_check(333, [Some(333), Some(400), None]));
+    }
 
     #[test]
     fn library_version_is_deterministic_and_sensitive() {
@@ -1379,6 +1457,9 @@ mod tests {
             entry_ref: Some("img:factory".to_string()),
             created_by: "human".to_string(),
             entry_hash: "aaaaaaaaaaaaaaaa".to_string(),
+            src_hash: None,
+            src_in: None,
+            src_out: None,
             library_version: "bbbbbbbbbbbbbbbb".to_string(),
             pick: 1,
             provenance: ProvenanceSnapshot::default(),

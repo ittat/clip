@@ -13,7 +13,9 @@ use serde_json::{json, Map, Value};
 use crate::ask::{close_question, list_questions};
 use crate::change::{internal, print_value, reject_exit};
 use crate::ingest::emb::{EmbProvider, EMB_DIM, EMB_MODEL_ID};
-use crate::ingest::index::{read_existing, read_images, IndexImage, IndexShot, Provenance};
+use crate::ingest::index::{
+    provenance_risk_warnings, read_existing, read_images, IndexImage, IndexShot, Provenance,
+};
 use crate::ingest::vectors::read_store;
 use crate::recall::{
     cosine, recall, score_band, Candidate, Risk, Route, ShotView, Tier, TIER_HIGH_MIN, TIER_MID_MIN,
@@ -253,6 +255,9 @@ pub fn load_find_inputs(dir: &Path, include_unknown: bool) -> Result<FindInputs,
             "因缺来源记录隐藏了 {hidden_missing_provenance_images} 张图片（risk 缺省为 unknown；用 --include-unknown 可查看）"
         ));
     }
+    // D109：读盘 risk 重算校验——全量跑一遍 D31 映射（纯函数，零 token），
+    // 不一致只记 warning（存盘值胜出），不阻塞召回。
+    warnings.extend(provenance_risk_warnings(&index.provenance));
     let mut shot_vecs: BTreeMap<String, Vec<f32>> = BTreeMap::new();
     let mut image_vecs: BTreeMap<String, Vec<f32>> = BTreeMap::new();
     if store.model == EMB_MODEL_ID && store.dim == EMB_DIM {

@@ -323,6 +323,16 @@ pub struct LockRecord {
     /// （`media.sources` 表）做规范化哈希；漂移只看它（原则⑦：确定性可算）。
     #[serde(default)]
     pub entry_hash: String,
+    /// 锁定时 src 的内容哈希（D115，U6 跨工程重找的键）：`media.sources`
+    /// 表里的值；旧锁无此字段（None），无法重找、如实报。只在有值时序列化。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_hash: Option<String>,
+    /// 锁定时视频窗口（D115）：同一文件多镜头时 src_hash alone 有歧义，
+    /// 用 src_in/src_out（flicks）消歧；非视频条目为 None。只在有值时序列化。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_in: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_out: Option<i64>,
     /// 库版本（U22）：FNV-1a hex，对 `media/index.yaml` 字节 + 有
     /// `media/images.yaml` 时其字节做哈希；只作审计，不做漂移判定。
     #[serde(default)]
@@ -680,6 +690,9 @@ mod tests {
             entry_ref: Some("shot:B.12".to_string()),
             created_by: "human".to_string(),
             entry_hash: "0123456789abcdef".to_string(),
+            src_hash: Some("deadbeefdeadbeef".to_string()),
+            src_in: None,
+            src_out: None,
             library_version: "fedcba9876543210".to_string(),
             pick: 1,
             provenance: ProvenanceSnapshot {
@@ -704,7 +717,8 @@ mod tests {
         };
         let text = serde_json::to_string(&rec).unwrap();
         // 字段顺序即 struct 声明顺序（provider、model、fingerprint、kind、slot、
-        // entry_ref、created_by、entry_hash、library_version、pick、provenance、check）。
+        // entry_ref、created_by、entry_hash、src_hash、library_version、pick、
+        // provenance、check；src_in/src_out 为 None 时不序列化）。
         let order = [
             "\"provider\"",
             "\"model\"",
@@ -714,6 +728,7 @@ mod tests {
             "\"entry_ref\"",
             "\"created_by\"",
             "\"entry_hash\"",
+            "\"src_hash\"",
             "\"library_version\"",
             "\"pick\"",
             "\"provenance\"",

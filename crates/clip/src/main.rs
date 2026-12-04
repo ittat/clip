@@ -11,10 +11,13 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use core_compile::{compile, CompileError, Status};
-use core_store::{remove_source, write_build, write_source, SourceSet, SOLVER_LOCK};
+use core_store::{
+    load_for_execute, remove_source, write_build, write_source, SourceSet, SOLVER_LOCK,
+};
 use serde_json::json;
 
 mod ask;
+mod attribution;
 mod change;
 mod collect;
 mod diff;
@@ -27,7 +30,9 @@ mod geobase;
 mod golden;
 mod ingest;
 mod mcp;
+mod provenance;
 mod recall;
+mod relink;
 mod resynth;
 mod tools;
 mod web;
@@ -227,6 +232,15 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// 跨工程重找锁引用（D115，U6）：库迁移后 entry_ref 断链时，按锁记录里的
+    /// src_hash（+ 视频窗口）重找；唯一命中才重绑（重算 entry_hash、同步改
+    /// generators.yaml 的 candidate），零命中/多命中/旧锁无 src_hash 退出 1
+    /// 且不动锁；漂移条目只报数、不处理
+    Relink {
+        dir: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// 入库：视频切分 + ASR + VLM 描述 + 画质 + 锚点，写 media/index.yaml
     Ingest {
         dir: PathBuf,
@@ -264,6 +278,11 @@ enum Cmd {
         force: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// 来源元数据收口（D106–D109）：回填旧库、轻量修补一行
+    Provenance {
+        #[command(subcommand)]
+        cmd: ProvenanceCmd,
     },
     /// 素材收集（C-M3 §7.3）：Pixabay / Openverse / 直链 / yt-dlp（X、YouTube），
     /// 下载到暂存、写 provenance sidecar 后入库。Pixabay 音乐走非官方 API；
@@ -339,6 +358,37 @@ enum LockCmd {
     Accept { dir: PathBuf },
     /// 检查锁：求解器版本或区结果和锁不一致时退出码 1
     Check { dir: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum ProvenanceCmd {
+    /// 轻量修补一行 provenance：只改元数据、不重算分析（D107）；无 --risk，
+    /// risk 改后按 D31 映射重算
+    Set {
+        dir: PathBuf,
+        /// src，例如 media/user_upload/sea.mp4
+        src: String,
+        #[arg(long)]
+        license: Option<String>,
+        #[arg(long)]
+        source_platform: Option<String>,
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(long)]
+        source_url: Option<String>,
+        #[arg(long)]
+        license_url: Option<String>,
+        #[arg(long)]
+        attribution: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 回填旧库缺失的 provenance 行（D108）；定不了来源的留缺行，不编造
+    Backfill {
+        dir: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -549,6 +599,7 @@ fn real_main() -> ExitCode {
             json,
         } => resynth_cmd(&dir, sentence.as_deref(), dry_run, json),
         Cmd::Execute { dir, id, json } => execute::execute_cmd(&dir, id.as_deref(), json),
+        Cmd::Relink { dir, json } => relink::relink_cmd(&dir, json),
         Cmd::Discard { dir, id, json } => discard::discard_cmd(&dir, &id, json),
         Cmd::Answer {
             dir,
@@ -579,6 +630,34 @@ fn real_main() -> ExitCode {
             ingest_cmd(&dir, &files, opts, json)
         }
         Cmd::Embed { dir, force, json } => embed_cmd(&dir, force, json),
+        Cmd::Provenance { cmd } => match cmd {
+            ProvenanceCmd::Set {
+                dir,
+                src,
+                license,
+                source_platform,
+                author,
+                source_url,
+                license_url,
+                attribution,
+                json,
+            } => provenance::provenance_set_cmd(
+                &dir,
+                &src,
+                &provenance::ProvenanceChanges {
+                    license,
+                    source_platform,
+                    author,
+                    source_url,
+                    license_url,
+                    attribution,
+                },
+                json,
+            ),
+            ProvenanceCmd::Backfill { dir, json } => {
+                provenance::provenance_backfill_cmd(&dir, json)
+            }
+        },
         Cmd::IngestImage {
             dir,
             files,
@@ -965,6 +1044,21 @@ fn export_cmd(dir: &Path, out: Option<&Path>, json: bool, exclude_unresolved: bo
                 Some(p) => p.to_path_buf(),
                 None => dir.join(core_compile::otio::EXPORT),
             };
+            // D116：署名清单与 .otio 同一次编译结果、同目录（--out 改路径时跟走）。
+            // provenance 从工程索引读（load_for_execute 与 compile 同源）。
+            let p = match load_for_execute(&src) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("工程无效：{e}");
+                    return ExitCode::from(EXIT_FORMAT);
+                }
+            };
+            let (attribution_text, attribution_count, unknown_count) =
+                attribution::build_attribution(
+                    &attribution::used_srcs(&timeline),
+                    &p.media.provenance,
+                );
+            let attribution_path = path.with_file_name("attribution.txt");
             if let Some(parent) = path.parent() {
                 if let Err(e) = std::fs::create_dir_all(parent) {
                     eprintln!("创建目录失败：{e}");
@@ -973,6 +1067,10 @@ fn export_cmd(dir: &Path, out: Option<&Path>, json: bool, exclude_unresolved: bo
             }
             if let Err(e) = std::fs::write(&path, &bytes) {
                 eprintln!("写入 {} 失败：{e}", path.display());
+                return ExitCode::from(EXIT_INTERNAL);
+            }
+            if let Err(e) = std::fs::write(&attribution_path, &attribution_text) {
+                eprintln!("写入 {} 失败：{e}", attribution_path.display());
                 return ExitCode::from(EXIT_INTERNAL);
             }
             let clips: usize = timeline
@@ -988,10 +1086,14 @@ fn export_cmd(dir: &Path, out: Option<&Path>, json: bool, exclude_unresolved: bo
             if json {
                 println!(
                     "{}",
-                    json!({"status": "ok", "file": path.display().to_string(), "clips": clips})
+                    json!({"status": "ok", "file": path.display().to_string(), "clips": clips, "attribution": attribution_path.display().to_string(), "attribution_count": attribution_count, "unknown_count": unknown_count})
                 );
             } else {
                 println!("写入 {}（{} 个片段）", path.display(), clips);
+                println!(
+                    "署名清单 {}（attribution {attribution_count} 条，来源不明 {unknown_count} 条）",
+                    attribution_path.display()
+                );
             }
             ExitCode::SUCCESS
         }

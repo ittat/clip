@@ -90,6 +90,13 @@
   .tl-clip.v { background: #ede9fe; border-color: #6d28d9; color: #5b21b6; }
   .tl-clip.retime { background: repeating-linear-gradient(45deg, #ede9fe 0 6px, #ddd6fe 6px 12px); }
   .tl-clip.music { background: #fce7f3; border-color: #be185d; color: #9d174d; }
+  /* 占位卡（D117，U8；§6.1 斜纹 + 虚线边）：中性灰斜纹，不冒充真素材 */
+  .tl-clip.ph { background: repeating-linear-gradient(45deg, #f3f4f6 0 6px, #e5e7eb 6px 12px); border: 1px dashed #6b7280; color: #374151; cursor: default; }
+  /* 脚本视图里的占位 inline 卡：灰色左条 + 虚线边，与时间线同款中性灰 */
+  .ph-card { border: 1px dashed #6b7280; border-left: 4px solid #9ca3af; background: #f9fafb; border-radius: 6px; padding: 6px 10px; margin: 6px 0; font-size: 12px; color: #374151; }
+  .ph-card .ph-kind { font-weight: bold; margin-right: 6px; }
+  .ph-card .ph-state { color: #6b7280; margin-left: 6px; }
+  .ph-card .ph-detail { color: #6b7280; margin-top: 2px; }
   .tl-clip.sel { outline: 2px solid #2563eb; outline-offset: 1px; }
   .tl-el.preview { opacity: 0.55; }
   .tl-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #f59e0b; margin-right: 3px; vertical-align: 1px; }
@@ -104,6 +111,9 @@
   /* 小屏幕只留脚本视图（设计 §10）：大纲、时间线、素材库、补丁都隐藏 */
   @media (max-width: 640px) {
     header nav, #layoutToggle, #outline, #timeline, #media, #patches { display: none; }
+    /* 占位卡折叠形态（D117，U8）：小屏只留脚本视图，占位卡只留一行
+       （种类 + spec 一句话 + 状态），包/原因/下一步等细节隐藏 */
+    .ph-card .ph-detail { display: none; }
   }
   /* 预算与冻结 */
   .budget-row { display: flex; gap: 10px; align-items: center; font-size: 12px; color: #555; margin: 2px 0 10px; flex-wrap: wrap; }
@@ -355,6 +365,32 @@ function warningText(c) {
   return code;
 }
 
+// 占位卡（D117，U8）：kind/state 文案；slot 归属（画面槽位→节拍，配乐槽位→段落）
+const PH_KIND = { video: '视频占位', image: '图片占位', music: '配乐占位' };
+const PH_STATE = { generating: '生成中', library_miss: '库里没有', stale_ref: '引用已失效' };
+function phKindLabel(k) { return PH_KIND[k] || (k + '占位'); }
+function phStateLabel(s) { return PH_STATE[s] || s; }
+// 占位卡归属的节拍 id（画面槽位 S2.b2.visual[0] → S2.b2；配乐槽位是段落 id，返 null）
+function phBeatId(ph) {
+  const m = /^(S\d+\.b\d+)\/visual\[\d+\]$/.exec(ph.slot || '');
+  return m ? m[1] : null;
+}
+function phCardEl(ph) {
+  const card = document.createElement('div');
+  card.className = 'ph-card';
+  card.dataset.ph = ph.id;
+  const line = document.createElement('div');
+  line.className = 'ph-line';
+  line.innerHTML = '<span class="ph-kind">' + esc(phKindLabel(ph.kind)) + '</span><span class="ph-spec">' + esc(ph.spec_summary || ph.id) + '</span><span class="ph-state">' + esc(phStateLabel(ph.state)) + '</span>';
+  card.appendChild(line);
+  const detail = document.createElement('div');
+  detail.className = 'ph-detail';
+  detail.textContent = '包 ' + (ph.package || '—') + (ph.reason ? ' · ' + ph.reason : '') + (ph.fallback ? ' · 下一步：' + ph.fallback : '');
+  card.appendChild(detail);
+  card.title = ph.id + ' · ' + (ph.spec_summary || '') + (ph.reason ? '\n' + ph.reason : '') + (ph.fallback ? '\n下一步：' + ph.fallback : '');
+  return card;
+}
+
 function render(p) {
   pausePlayback(); // 改动后重渲染：停掉播放（播放头位置留着），数据变了不能再按旧时间播
   warmupAudio(p); // 有新工程数据就预热旁白音频（同一对象只预热一次）
@@ -466,6 +502,14 @@ function render(p) {
         div.appendChild(meta);
       }
       sec.appendChild(div);
+      // 占位卡（D117）：挂在这个节拍下的画面槽位占位（inline 卡，不进时间线）
+      for (const ph of (p.placeholders || [])) {
+        if (phBeatId(ph) === b.id) sec.appendChild(phCardEl(ph));
+      }
+    }
+    // 占位卡（D117）：配乐槽位是段落 id，挂在段落末尾
+    for (const ph of (p.placeholders || [])) {
+      if (!phBeatId(ph) && ph.slot === s.id) sec.appendChild(phCardEl(ph));
     }
     host.appendChild(sec);
   }
@@ -1003,6 +1047,29 @@ function renderTimeline(p) {
   for (const s of p.sections) for (const b of s.beats) beatById[b.id] = { beat: b, section: s };
   const patchById = {};
   for (const pt of p.patches || []) patchById[pt.id] = pt;
+  // 占位块（D117，U8）：第一帧画 spec 一句话（中性灰斜纹底，不冒充真素材）；
+  // 时长未知时按槽位节拍的 body 时长画（求解器已算出的节拍时长，不是估计的
+  // 生成时长）；槽位解析不出来时不画时间线块（脚本视图里仍有卡）。
+  const phSpan = (ph) => {
+    if (!ph.slot) return null;
+    const m = /^(S\d+\.b\d+)\/visual\[(\d+)\]$/.exec(ph.slot);
+    if (m) {
+      const b = beatById[m[1]];
+      if (!b) return null;
+      return { lane: (+m[2] === 0) ? 'V1' : 'V2', beat: m[1], start: b.beat.start_cs, end: b.beat.start_cs + b.beat.body_cs };
+    }
+    const sec = p.sections.find((s) => s.id === ph.slot);
+    if (sec && sec.beats.length) {
+      const first = sec.beats[0], last = sec.beats[sec.beats.length - 1];
+      return { lane: 'A2', beat: first.id, start: first.start_cs, end: last.start_cs + last.dur_cs };
+    }
+    return null;
+  };
+  const phByLane = { V1: [], V2: [], A1: [], A2: [] };
+  for (const ph of (p.placeholders || [])) {
+    const span = phSpan(ph);
+    if (span) phByLane[span.lane].push({ ph, span });
+  }
   const frozenOf = (id) => (beatById[id] ? beatById[id].section.frozen : false);
   // 片段第二行：先找提到该画面槽位的代价原因，再补补丁文本（裁头/曝光等）
   const clipSub = (c) => {
@@ -1075,7 +1142,8 @@ function renderTimeline(p) {
   for (const [name, label] of lanes) {
     const clips = tracks[name] || [];
     const frozenClips = clips.filter((c) => frozenOf(c.origin)).length;
-    h += '<div class="tl-row"><div class="tl-head"><b>' + name + ' · ' + label + '</b><div class="th-sub">' + clips.length + ' 个片段' + (frozenClips ? ' · <span class="th-lock">📌 ' + frozenClips + ' 锁定</span>' : '') + '</div></div><div class="tl-lane" style="width:' + contentW + 'px">';
+    const phList = phByLane[name] || [];
+    h += '<div class="tl-row"><div class="tl-head"><b>' + name + ' · ' + label + '</b><div class="th-sub">' + clips.length + ' 个片段' + (frozenClips ? ' · <span class="th-lock">📌 ' + frozenClips + ' 锁定</span>' : '') + (phList.length ? ' · ' + phList.length + ' 个占位' : '') + '</div></div><div class="tl-lane" style="width:' + contentW + 'px">';
     for (const c of clips) {
       let cls = 'tl-el tl-clip' + (name.startsWith('V') ? ' v' : '') + (name === 'A2' ? ' music' : '');
       let tag = '';
@@ -1107,6 +1175,14 @@ function renderTimeline(p) {
         + '<span class="tl-name">' + pin + esc(src) + esc(tag) + noAudioBadge + '</span>'
         + (sub ? '<span class="tl-sub">' + esc(sub) + '</span>' : '')
         + trimHandles
+        + '</div>';
+    }
+    // 占位块（D117）：斜纹 + 虚线边，第一行写 spec 一句话；时长按节拍 body 画
+    for (const { ph, span } of phList) {
+      const phTitle = ph.id + ' · ' + (ph.spec_summary || '') + '\n占位卡：时长按节拍 body 画，生成物到位后换成真片段' + (ph.reason ? '\n' + ph.reason : '');
+      h += '<div class="tl-el tl-clip ph' + (beatSelected(span.beat) ? ' sel' : '') + '" data-beat="' + esc(span.beat) + '" data-start-cs="' + span.start + '" style="left:' + x(span.start) + 'px;width:' + w(span.end - span.start) + 'px" title="' + esc(phTitle) + '">'
+        + '<span class="tl-name">占位 · ' + esc(phKindLabel(ph.kind)) + ' · ' + esc(ph.spec_summary || ph.id) + '</span>'
+        + '<span class="tl-sub">' + esc(phStateLabel(ph.state)) + (ph.package ? ' · ' + esc(ph.package) : '') + '</span>'
         + '</div>';
     }
     h += '</div></div>';

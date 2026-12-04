@@ -18,7 +18,7 @@
 > - **待定①**：geo-base 接不接确定型生成插件（stage6-plan.md 决策表第 7 行，建议接）。
 > - **待定②**：样片题材沿不沿用 §15 混合解说片（stage6-plan.md 决策表第 6 行，题材待定）。
 >
-> 决策编号：D1–D105（每条写清原则依据）；未决：U5–U23（U1–U4、U13、U20、U22、U24 已定，见 §12）；验收：A1–A10（见 §10）。
+> 决策编号：D1–D117（每条写清原则依据）；未决：U5、U17–U19、U23（U1–U16、U20–U22、U24 已定，见 §12）；验收：A1–A10（见 §10）。
 
 ## 1. 定位与推导链：为什么是“库优先”
 
@@ -498,7 +498,7 @@ generators.yaml 里的状态、由 execute 写，load 不写占位；`{gen:}` �
 - 合并排序：镜头与图片同一列表，按分数带交错合并——分数带（`floor(score / SCORE_BAND)`，与镜头侧 `score_band` 同款）高者在前；带相同则镜头在前（图片是补充材料）；各自内部顺序不变（镜头侧的原有排序一字不动）；截断 `n` 在合并后做（各自先截到 n 不影响合并后的 top n：落在各自第 n 位之后的元素进不了合并后的前 n 名）。
 - 风险口径与镜头侧一致：默认只返回 clean/attribution（D32/D36/D46 同款，unknown 默认不进；缺 provenance 行默认隐藏并 warning）；`authorized == Some(false)` 硬过滤（`--include-unknown` 永远不解除）；`--include-unknown` 语义与镜头侧一致。
 - 输出：JSON 候选加 `"kind": "shot" | "image"`；图片候选字段 image/desc/src/risk/source_platform/attribution，duration_s 为 null；人类文本以 `[图片]` 标记；查不到时文案改为“没有找到候选镜头或图片”。
-- 阈值校准（D105，2026-12-04，U20 同款语料）：整描述余弦——匹配 10 对 [0.836–0.936] 最低 0.836，跨事件 58 对最高 0.492、p50 0.418；≥0.55 时跨事件误召回 0/58、匹配召回 10/10；同事件不同镜头 0.688–0.884（同一事件，不是误判）。下限 0.55 取 `TIER_HIGH_MIN`（不另起一个数），落在间隙 (0.492, 0.836) 内。校准脚本与完整报告见 `~/workspace/clip-acceptance/u102-calibration/`（`u102-calibrate.py` + `CALIBRATION-REPORT.md`，与 D103 同一份报告）。
+- 阈值校准（D105，2026-12-04，U20 同款语料；2026-12-04 样本扩充后见 D114）：整描述余弦——匹配 10 对 [0.836–0.936] 最低 0.836，跨事件 58 对最高 0.492、p50 0.418；≥0.55 时跨事件误召回 0/58、匹配召回 10/10；同事件不同镜头 0.688–0.884（同一事件，不是误判）。下限 0.55 取 `TIER_HIGH_MIN`（不另起一个数），落在间隙 (0.492, 0.836) 内。扩充后（D114）：匹配 25 对最低 0.750、跨事件 440 对最高 0.646，≥0.55 时误召回 24/440、但全部排在真匹配之下，0.55 维持（下限的活是截长尾、精度由排序保证）。校准脚本与完整报告见 `~/workspace/clip-acceptance/u102-calibration/`（`u102-calibrate.py` + `CALIBRATION-REPORT.md`，与 D103 同一份报告；扩充见 `CALIBRATION-SUPPLEMENT-2026-12-04.md`）。
 - 原则①⑦：图片与镜头分数同是余弦、才可比（不可比的分数硬排一列是假排序）；图片是补充材料、带内镜头优先，是“镜头为主、图片为辅”的显式口径，不是默认。
 
 **D95——写侧衔接（U24 ⑤，已定 2026-12-03）：** execute 的 D88 写引用对 image 放开：`write_gen_ref` 加 "image" 臂，与 "video" 同款行编辑（旧键以槽位现有的为准：`shot:` 或 `image:` 原位换成 `gen:`，kind 只决定 gen 指向镜头还是图片）；冻结段 visual 整条跳过的口径对图片同样适用（decide() 的冻结检查本来就含 image）；`replaced` 记旧 shot id（与 video 同款）；rigid 槽位拒绝锁定（decide() 里查槽位 fit：image + rigid → Refused，理由写明“图片没有天然时长，fit: rigid 不适用，改 fit: fixed + len 或 fit: fill”——与冻结检查并列，锁定的最后一道门）。
@@ -539,6 +539,21 @@ generators.yaml 里的状态、由 execute 写，load 不写占位；`{gen:}` �
   仿 find 的退出码 0 口径）；工程目录无效、generators.yaml 损坏等才按既有口径报错
   （format 2 / internal 3，仿 `resynth_cmd`/`find`）。没有 generators.yaml 的工程：
   退出 0，注明“没有待执行的 generate 条目”。
+
+### 4.5 导出时自动拼署名清单（D116）
+
+**D116——`clip export` 在写 `export.otio` 的同时写 `build/attribution.txt`（U16 已定
+2026-12-04）：** 选 export.otio 同目录的 attribution.txt，不选时间线元数据：署名清单是给人
+（发布时贴进视频描述）看的文本，不是给机器读的时间线字段；塞进 OTIO 元数据里人还要再导一遍才
+看得到，多一道工序（原则①：清单的读者是人，就写成人直接能打开的文本文件）。内容按编译出的
+时间线里**实际用到**的 src（片段的 `src` 字段去重排序）对 provenance 表拼：clean 素材不列、
+attribution 素材必列（一行一条：`src | 署名串 | license | source_url`）、unknown 素材标
+“来源不明，需人工复核”（缺行也算 unknown，D31，不编造来源）；`gen/` 下的合成产物（TTS 音频
+等）是本工程自己产的、没有外部来源，不进清单。`--out` 改路径时 attribution.txt 跟 .otio 走
+（同目录）。清单与 .otio 是同一次编译结果，写盘点在 D27 出口检查通过后、与 .otio 同一批写盘；
+Web `/api/export` 只返 OTIO 字节流（单文件下载，无处放第二文件），暂不发 attribution.txt（待定
+残留：以后 Web 要发时再定是打包下载还是另开接口，不在本条硬定）。原则⑤：署名串的主人是
+provenance 表（collect 时写下的 attribution 字段），导出只照抄、不重写、不编造。
 
 ## 5. 锁定与换服务商
 
@@ -609,6 +624,8 @@ generators.yaml 条目里的指针字符串 `"locks/generate.lock.json#<gen: id>
 | `entry_ref` | 命中的条目 id（如 `img:factory`、`shot:D.1`、`M1`） | 锁引用（D24），不复制文件 |
 | `created_by` | 占位卡里的 created_by，没有则 `"human"` | design.md §3.1 的 by 口径 |
 | `entry_hash` | FNV-1a hex，对条目索引记录 + 其 src 内容哈希（`media.sources` 表）做规范化哈希，确定性可算 | 漂移判定只看它 |
+| `src_hash` | `media.sources` 表里的 src 内容哈希（D115，U6：跨工程重找的键） | 锁定时写下；旧锁缺失即 `None`、无法重找 |
+| `src_in` / `src_out` | 视频窗口（flicks，D115） | 同一文件多镜头时消歧；非视频条目为 `None` |
 | `library_version` | FNV-1a hex，对 `media/index.yaml` 字节 + 有 `media/images.yaml` 时其字节做哈希 | 只作审计，不做漂移判定 |
 | `pick` | 条目的 1-based pick | 选过的就是事实 |
 | `provenance` | 该 src 的 8 字段快照 + 有 `content_id` 时带上 | 主人是 provenance 表，锁里只存快照；若 src 无 provenance 行则拒绝锁定、不编造 |
@@ -620,6 +637,22 @@ generators.yaml 条目里的指针字符串 `"locks/generate.lock.json#<gen: id>
 哈希会把“库变了”误读成“这次锁错了”）。条目已不在库里 → 拒绝锁定，占位卡 state 改为
 `stale_ref`、reason 写“库条目已删”（编译不阻塞，导出阻塞，D27）；`entry_hash` 变了但条目还在
 → 本次仍锁定（锁的是当前条目），变化留给编译时的漂移比对。
+
+**D115——锁引用跨工程复用：按内容重找，不打包文件（U6 已定 2026-12-04）：** 工程文件夹单独
+拷贝、或库迁移到另一台机器时，`entry_ref` 指向的库可能不存在。选 (a) 按内容重找，不选 (b)
+导出/拷贝时打包引用的文件：(b) 要把“工程文件夹”变成“工程 + 素材包”两种形态，拷贝的语义从
+“复制一个文件夹”变成“复制 + 打包 + 解包时重建引用”，多一套打包格式与版本口径；(a) 只在锁记
+录里多记三个字段（`src_hash` + 视频的 `src_in`/`src_out`），重找是纯函数比对，不动文件、不动
+格式（原则①：不造新概念；原则⑦：重找规则确定、可预测）。命令是显式的 `clip relink <DIR>`
+（不在 load 时自动改——自动改会让“打开工程”这一读操作悄悄写锁，违反原则⑦可预测）：逐条
+锁记录处理——引用还在且哈希一致 → 不动；引用还在但哈希变了 → 漂移，不归 relink 管，只报数、
+不动；引用不在了 → 按 `src_hash` + kind（+ 视频的 `src_in`/`src_out`）在当前库里找，唯一命中
+才重绑（`entry_ref` 改新 id、`entry_hash` 按新 id/src 重算、`generators.yaml` 的 `candidate`
+同步改新 id——execute 读它解析，不改则下次 execute 仍按旧 id 找、仍断链），零命中/多命中/旧锁
+无 `src_hash` 都干净报错、不静默错锁，锁文件原样不动；`library_version` 保留锁定时的值（审
+计用：锁是何时对哪个库版本建的）；`src_hash` 重绑前后值相同（它就是匹配键）。退出码：有条目
+仍断链（找不到/多命中/无 `src_hash`）时退出 1，否则 0；漂移条目不影响退出码。幂等：已绑好的
+条目不动，二次运行无变化时不写任何文件。
 
 ### 5.3 确定型（图表/地图）只存源描述的含义
 
@@ -684,6 +717,23 @@ placeholder:
 时间线渲染：占位卡按槽位估算时长画一块带斜纹的块（硬元素画实心、弹性元素带伸缩纹理的既有口径，
 design.md §10：占位卡是第三种纹理——斜纹 + 虚线边），时长取自 slot 的 `dur` 或 TTS 的锁文件旧句长；
 时长未知时按 `fit: fill` 的弹性画，不写死数字。
+
+**D117——占位卡在时间线/脚本视图里的具体渲染（U8 已定 2026-12-04）：** §6.1 只定了字段与纹理
+方向，三点渲染口径如下。**明确说明：这三点没有 §1 原则可推导，按界面惯例定，不硬编原则依据。**
+- 第一帧画面：画 spec 一句话（`spec_summary`），不画纯色块、不画生成图。纯色块不告诉人“这里该是
+  什么”，等于把信息藏起来；生成图没有服务商可接、现画一张假图会冒充真素材（与“占位卡不冒充正式
+  资产”冲突）。中性灰斜纹底（`tl-clip.ph`）+ 种类标签 + spec 一句话，第一行即认得出这是什么。
+- 时长未知时块画多长：按槽位节拍的 body 时长画（求解器已算出的节拍时长），不是估计的生成时长。
+  生成物的时长在生成前本来就不知道，编一个数就是假数据；节拍 body 是“这个槽位在成片里占的位置”，
+  块画在那里、占那个宽度，生成物到位后 execute 换成真片段、块消失。画面槽位 `S2.b2.visual[0]` →
+  V1 轨（`visual[1]` 及以上 → V2 轨），配乐槽位（段落 id，如 `S2`）→ A2 轨、跨度为整段；槽位解析
+  不出来时不画时间线块（脚本视图里仍有卡，不静默丢信息）。
+- 手机小屏（≤640px）只留脚本视图时的折叠形态：时间线本来就隐藏（阶段 4 硬约束），占位卡只在脚本
+  视图里出现，折叠成一行（种类 + spec 一句话 + 状态），包/原因/下一步等细节隐藏（`.ph-card
+  .ph-detail` 在 ≤640px 下 `display: none`）。脚本视图里占位卡是挂在所属节拍下的 inline 卡（画面
+  槽位挂节拍下，配乐槽位挂段落末尾），与旁白 textarea 同列，不另开视图。
+- 数据：`GET /api/project` 另给 `placeholders` 数组（每条含同 id 的 generator 条目的 `slot`，无表
+  时为空数组，不拖垮主接口）；渲染只读它，不另开接口。
 
 **D26——占位卡与正式资产共用同一个 `gen:` id；生成完后原地替换 id 不变，下游引用
 （content.yaml 里的 `{gen: …}`）不需改写。** 原则⑤、⑧：ID 永久有效、不复用（design.md §3.1）；
@@ -825,7 +875,9 @@ warning 的形式出现在编译报告 JSON（`build/solve_report.json` 的 `war
 | `cc-by`、`cc-by-sa` | attribution | CC BY 类必须署名；`cc-by-sa` 另须同许可证分享，分享要求写进 `attribution` 字段的备注里，不另开字段 |
 | `nasa` | attribution | NASA 影像美国公共领域为主，但须署名 NASA（来源调研已写），所以不是 clean |
 | `unknown` | unknown | 未判定 |
-| 例外：`source_platform=user_upload` | clean（与 `license` 无关） | 用户上传即权利自认；`license` 字段按 D40 记 `unknown`，`risk` 不走映射表。这是映射表唯一的例外，见未决 U9（枚举是否加 `own` 值） |
+| `own` | clean | 自有素材：用户上传即权利自认（D106） |
+
+**D106——`license` 枚举加 `own` 值（U9 已定 2026-12-04）：** 选 `own` 不选 `user`：`own` 说的是权利归属（自有素材），与枚举里其他权利名（`cc0` / `pd` / `pixabay`）同类；`user` 说的是人/角色，会与 `source_platform=user_upload` 混淆。D31 同步修订：加行 `own → clean`，删 `user_upload` 例外行——例外被吸收进映射表，映射是确定函数、不再有例外（`derive_risk` 的 `user_upload` 分支随之删除，行为由 `license` 一条线定）。D40：`license` 枚举加 `own`。新上传行：`upload_provenance` 的 `license` 写 `own`（D49 修订）。旧行：只由 D108 回填迁移（`license=unknown` ∧ `source_platform=user_upload` → `own`），其他行不动。原则④⑤：权利归属是 `license` 字段自己的事实，不再靠平台字段例外来表达；同一事实只有一个主人。
 
 #### 7.1.2 默认召回口径：硬过滤，不是降级
 
@@ -928,15 +980,24 @@ warning 的形式出现在编译报告 JSON（`build/solve_report.json` 的 `war
 | `fetched_at` | string | 抓取时间，ISO 8601 字符串；首次抓取时间，复用时不动（D44） |
 
 **D40：枚举值写死。** 原则④⑦：`license`：`cc0` / `pd` / `cc-by` / `cc-by-sa` / `pixabay` /
-`pexels` / `nasa` / `unknown`（来源调研的 8 值，一个不少）。`source_platform`：
+`pexels` / `nasa` / `own`（D106 新增：自有素材）/ `unknown`（来源调研的 8 值 + `own`）。`source_platform`：
 `user_upload` / `x` / `youtube` / `pixabay` / `pexels` / `openverse` / `archive` /
 `wikimedia` / `nasa` / `incompetech` / `fma`（调研文档列出的 8 个 + 三个已定补充来源 Openverse /
 Incompetech / FMA）。新平台加值时只改枚举，不改表结构。
 
 **D41：`risk` 随 `provenance` 存盘（8 字段之要求），但写入时由收集器按 D31 映射表推导，
 禁止手写。** 原则⑤：推导只有一个主人——映射表；手写 risk 等于让同一事实有两个主人。
-重算校验（读盘时按 `license` + `source_platform` 重算 `risk`，不一致时 warning 还是 Err）列入未决
-U11，不在本文硬编。
+读盘重算校验见 D109（U11 已定 2026-12-04）。
+
+**D109：读盘时按 D31 映射重算 `risk`，与存盘值不一致时记 warning，不报 Err（U11 已定 2026-12-04）：**
+warning，不报 Err，理由三条：第一，D27 已定“漂移不阻塞”——不一致是不一致，不是损坏，D45 已把 Err
+留给非法枚举值（数据损坏）；第二，可预测（原则⑦）：load 的输出须与盘上一致，悄悄改写等于让同一事实
+有两个主人；第三，warning 已够人修——文本带 `src` 与两边的值，并指引 `clip provenance set` 修复。
+运行时用存盘值。落点：纯函数 `provenance_risk_warnings(&BTreeMap<String, Provenance>) -> Vec<String>`
+（`ingest/index.rs`），在 `load_find_inputs`（`tools.rs`）里全量跑一遍——纯字符串匹配，零 token、
+零网络（原则②：成本可忽略）。`find` 与 `query` 共用该入口，两者都带 warning。`read_existing` 不改
+签名（无 warnings 通道，全仓改签名不成比例）；`execute` 不重算——锁记录快照原样抄存盘值（原则⑤：
+存盘行是事实主人），不一致由 `find` 先报，`find` 是 `risk` 真正起门禁作用的地方。
 
 **D42：`source_url` 只存稳定的原始页面，不存 24 小时过期的下载直链；任何密钥、签名 URL
 都不写入 `index.yaml` / `provenance`。** 原则⑨⑤：Pixabay 下载直链 24 小时过期，存进工程记忆等于
@@ -961,8 +1022,33 @@ U11，不在本文硬编。
 是首次抓取时间，复用不动、`--force` 重跑或重新下载时刷新。** 原则③⑨：`run_ingest` 的合并判定是
 “哈希一致就复用”（原则③：看是一次性成本）；复用意味着“这份素材没变”，它的来源事实也不该变。
 缺口如实写出：同一文件内容不变、但元数据想补（例如后补 `attribution`）时，哈希判定会复用旧条目、
-元数据补不进去——补元数据的轻量入口列入未决 U10（`--force` 重跑是现有兜底，但它会重算全部分析，
-成本不对等）。
+元数据补不进去——补元数据的轻量入口见 D107（U10 已定 2026-12-04），`--force` 重跑仍是兜底。
+
+**D107：`provenance` 轻量修补入口是 `clip provenance set <DIR> <SRC>`（U10 已定 2026-12-04）：**
+选独立子命令、不选 `ingest` 的 `--provenance` 参数——`ingest` 是重算分析的入口（原则③：看是一次性
+成本），把“只改元数据”挂在它下面会让人误以为会重算；独立子命令的语义就是“只改元数据、不重算分析”。
+用法：`clip provenance set <DIR> <SRC> [--license L] [--source-platform P] [--author A]
+[--source-url U] [--license-url U] [--attribution A]`。实现复用 `merge_provenance`（`index.rs`）：
+只重写 `index.yaml` 的 `provenance` 表，`shots` / `music` / `marks` / `analysis` / `sources` 一字不动。
+无 `--risk` flag（D41：`risk` 只由映射推导，禁止手写）；改 `license` / `source_platform` /
+`attribution` 后用 `derive_risk` 重算 `risk` 存盘；CC BY 类缺 `attribution` 时 `risk=unknown` +
+warning（D37）。`fetched_at`：旧行保留（D44 首次抓取时间不动）；新行填当前时间。`entry_hash` 不变：
+`entry_hash` 只取条目索引记录规范文本 + `sources` 内容哈希（`core-store/src/entry_hash.rs`），
+`provenance` 不参与——所以 `set` 不触发漂移判定、不动锁（原则⑤：`provenance` 的主人是索引，改它
+不是条目内容变了）。`SRC` 须在 `sources` 表或 `images.yaml` 里，否则输入错误退出 2；至少给一个
+改字段 flag，否则输入错误。JSON 输出 `{src, changed, risk, warnings}`。
+
+**D108：旧索引回填命令是 `clip provenance backfill <DIR>`（U15 已定 2026-12-04，与 `clip embed`
+同款回填口径）：** 判定集是 `sources` 表的键 ∪ `shots` / `music` 的 `src` ∪ `images.yaml` 的 `src`
+（手写旧索引可能没有 `sources` 表，镜头引用的 `src` 同样在判定集里）；只处理缺 `provenance` 行的
+`src` 与迁移集。计数四档：`backfilled`——缺行且可判定：`src` 在 `media/user_upload/` 下 →
+`source_platform=user_upload`、`license=own`、`risk=clean`，其余字段留空（`fetched_at` 空串，不伪造
+抓取时间；不编造）；`migrated`——已有行 `license=unknown` ∧ `source_platform=user_upload` → `own`，
+`risk` 重算仍为 `clean`；`reused`——已有行且不在迁移集；`skipped`——缺行且判定不了（不在
+`user_upload/` 下），留缺行，输出里列出 `src` 与原因，不编造。手写夹具 `min_explainer` 的镜头在
+`media/` 根下 → 全 `skipped`，D46 行为不变（默认 `find` 仍返回空 + warning）。JSON 输出
+`{backfilled, migrated, reused, skipped, skipped_srcs, warnings}`。原则⑤⑨：回填只补“能确定”的事实，
+定不了的宁可留空也不编造；旧库的迁移是加法，不动已有行以外的任何东西。
 
 **D45：`provenance` 缺字段按缺省补（`license` / `risk` 缺省 `unknown`，其余缺省空串）；
 非法枚举值读盘报 Err，不静默丢数据。** 原则⑦：缺失 = 未记录，按最保守的值补；非法 = 数据损坏，
@@ -994,16 +1080,24 @@ U11，不在本文硬编。
 **D48：收集器只产两样东西——文件 + `provenance` sidecar（JSON，8 字段），不直接写
 `media/index.yaml`；`run_ingest` 是来源事实唯一的落盘入口。** 原则⑤：`run_ingest` 今天是
 `index.yaml` 唯一的完整写入方（`patch_analysis_emb` 只改 `analysis` 那一行）；收集器绕过它直接改索引，
-等于给同一事实造第二个主人。sidecar 文件名约定与 `run_ingest` 如何读取它，待实现阶段核实（U14）。
-收集器建议的统一入口为 `clip collect`（子命令名待实现阶段核实），四路共用“下载 → 写 sidecar →
+等于给同一事实造第二个主人。sidecar 文件名约定与 `run_ingest` 如何读取它，见 D111。
+收集器建议的统一入口为 `clip collect`（子命令名见 D111），四路共用“下载 → 写 sidecar →
 调 `run_ingest`”三步，区别只在前两步的来源。
+
+**D111——收集器实现细节收口（U14 已定 2026-12-04）：**
+- 子命令名：`clip collect <工程> --from <来源> ...`（已实现，`CollectSource` 四路：Pixabay / Openverse / Direct / YtDlp）。
+- 暂存（staging）：`std::env::temp_dir()/clip-collect-<pid>-<毫秒时间戳>/`，每次 `collect` 运行建一个；**成功时删除，失败时保留**（失败原因与暂存路径都写进 Err 输出，供人检查；检查完人手动删。成功不需要证据、失败需要现场，原则⑧；暂存泄漏以“失败才留 + 人手动删”兜底，不做自动过期——自动过期是另一套时钟口径，不引入）。
+- sidecar：`<下载文件>.provenance.json`，与下载文件同目录；`run_ingest` 入库时读输入文件旁边的同名 sidecar（`ingest::read_sidecar`），`risk` 按 D31 映射重算，不信任 sidecar 手写的 risk；sidecar 里的 `tags` 进 provenance 表（D110）。
+- 下载缓存：**暂不建**。D58 只说“工程外只允许一个下载缓存”，“允许”不是“必须”。不建的理由：Pixabay 直链 24 小时过期，URL 作缓存键天然过期；按内容哈希去重只能在下载后省磁盘、省不了下载本身；缓存的失效与清理是无界的持续成本（原则③的反面）。以后真要建：只能建一个、在工程外、按内容哈希键、只存原始文件、绝不参与索引/provenance/向量（D58 原口径不变）。
+- Brave key：**CLI 里没有 Brave 的配置位置**。搜索本身不在 CLI 里做（低频场景走 `browser.search` 人工给链接，D50）；Brave Search API 只在文档 §7.3 里作为“程序化批量”的候选，额度用完回落 `browser.search`。以后真接程序化搜索：key 从环境变量 `BRAVE_API_KEY` 读（D42 同款：只从环境变量读，不进索引、不进日志）。Pixabay key 同款：官方 API `PIXABAY_API_KEY`、音乐非官方 API `PIXABAY_MUSIC_API_KEY`，只从环境变量读。
+- 原则④⑤⑦：映射、过滤、校验全是确定函数；来源事实只有一个主人（`run_ingest` 落盘）；超限即停、不重试风暴，失败说清原因。
 
 #### 7.3.1 第一路：用户上传入口
 
 - **触发**：人手动给文件。**输入**：本地文件（一个或多个）。**输出**：`media/` 下的文件 + 索引条目 +
   `provenance` 行。
 - **D49：用户上传零改动，走现有 `clip ingest <工程> <文件>...` 链路；`provenance` 由上传动作本身定
-  （`source_platform=user_upload`、`risk=clean`、`source_url` 为空串）。** 原则②③④：`run_ingest`
+  （`source_platform=user_upload`、`license=own`（D106）、`risk=clean`、`source_url` 为空串）。** 原则②③④：`run_ingest`
   现状已覆盖复制进 `media/`、同名不同内容改名（`<stem>-<hash 前 8 位>.<ext>`）、哈希复用、切分 / ASR /
   VLM / 节拍检测全套流程；上传入口不需要第二套 ingest。用户上传是零风险最干净的一档（来源调研已定），
   不需要授权判定步骤。
@@ -1027,7 +1121,7 @@ U11，不在本文硬编。
   人做判断；成片商用前的人工复核流程见未决 U18）。
 - **失败与降级**：Brave 额度用完 → 回落 `browser.search`（低频）；yt-dlp 失败（DRM / 地区限制 /
   已删除）→ 该条记失败，不写半条 `provenance`、不进库；FxTwitter 失败 → 该条跳过；`probe` 判既无视频流
-  又无音频流 → 按 `run_ingest` 现有口径报输入错误。暂存目录位置待实现阶段核实（U14）；原则只有一个：
+  又无音频流 → 按 `run_ingest` 现有口径报输入错误。暂存目录见 D111；原则只有一个：
   未校验的文件不进 `media/`、不进索引。
 
 #### 7.3.3 第三路：Pixabay 一家通跑
@@ -1094,7 +1188,7 @@ U11，不在本文硬编。
 | 拍号 meter | 是 | 固定 4/4（`METER`） |
 | first_bar / bars | 是 | `analyze` 实测 / `bars_for` 推导 |
 | 时长 | 是（推导） | `bars × 4 × 60/bpm + first_bar` 近似总长；`IndexMusic` 无独立 duration 字段，不另存 |
-| 风格 / 情绪 | 否（收集时带来，非音频实测） | Pixabay 检索参数 `genre` / `mood` 与 API 返回的 tags；Incompetech / FMA 的风格来自站内分类与文件名。落点未决 U12 |
+| 风格 / 情绪 | 否（收集时带来，非音频实测） | Pixabay 检索参数 `genre` / `mood` 与 API 返回的 tags；Incompetech / FMA 的风格来自站内分类与文件名。落点见 D110 |
 | 能量 / 响度 | 否 | `music.rs` 现有公开函数只有 `analyze` / `snap_bpm` / `bars_for`，无响度函数；设计 §8 要求的“音乐检查节拍和响度”里响度一项未实现，见未决 U13 |
 
 **D55：配乐检索不走 `recall.rs` 的镜头召回，走独立的确定性筛选：BPM 区间 + 时长 ≥ 槽位需求 +
@@ -1102,7 +1196,20 @@ U11，不在本文硬编。
 原则①②④：`recall.rs` 是镜头召回纯核心，`ShotView` 无音乐字段，硬套等于改核心的输入契约；
 BPM 接近程度与时长够不够是数值比较，不是语义向量比对。`Generate` 的 `music` kind 走库查找时，
 找不到报“库里没有”（stage6-plan.md C-M3 验收口径），不是“没有管线”。配乐是否以后也做描述向量召回，
-不在 C-M3 做（见 U12）。
+不在 C-M3 做（见 U12，已定见 D110）。
+
+**D110——配乐风格/情绪 tags 的落点是 `provenance.tags`（U12 已定 2026-12-04）：** 选 provenance
+不选 `IndexMusic`。tags 是来源分类（Pixabay 检索参数 `genre`/`mood` 与 API 返回的 `tags`、Incompetech
+站内分类、收集查询词），不是音频实测属性；`IndexMusic` 的主人是实测的音乐自身事实（`bpm`/`meter`/
+`first_bar`/`bars`/响度），tags 不是其中之一。原则⑤：同一事实一个主人——tags 只写 provenance 一处
+（collect sidecar → `run_ingest` 的 `read_sidecar` → provenance 表），`lookup_music` 只读它（D55 的
+tags 匹配：`need.tags` 全命中才可用，空 = 不限）。tags 从哪来：Pixabay 图片/视频取 `tags` 首项、音乐取
+`tags` 数组（无数组时取 `genre`+`mood`）、Openverse 不写 tags、直链/yt-dlp 不写 tags、用户上传不写
+tags（无来源分类）；`clip provenance set` 不设 `--tags`（D107 口径不变：tags 不是权利元数据，修 tags
+走重新收集，不手改）。**Generate 侧 `mood`/`style` 不接线**：spec 的 `mood`/`style` 是自由文本，
+provenance tags 是来源受控分类，两者匹配语义无法用确定函数定义（“欢快” vs `upbeat` 接不上；只接
+英文等值是接一半，比不接更误导，原则⑦）；`music_need` 的 tags 恒为空，tags 筛选只供直接调
+`lookup_music` 的调用方（以后接“按风格选乐”时由调用方传受控 tags）。
 
 #### 7.4.2 Content ID 风险字段记在哪里
 
@@ -1114,6 +1221,17 @@ clean，风险是成片发布时被认领，不是不能用。填写规则分来
 `true` / `false`，并优先选无盾牌标记的曲目（来源调研已定）；Incompetech 偶有误认领，入库时无法预知，
 缺省为未核查；`content_id=true` 的曲目仍可入库、仍进干净库召回——候选卡注明“已注册 Content ID”，
 由人决定用不用（原则⑧）。`write_index` 的改动仍是 D43 的一处（`provenance` 表发射），不另改 music 行。
+
+**D113——音乐节拍检测置信度门 1.5 维持不变（U21 重校准，已定 2026-12-04）：** 按更多真实曲目
+重跑分布后决定不改。校准报告见 `~/workspace/clip-acceptance/u21-calibration/CALIBRATION-REPORT.md`。
+通过侧 4 首节拍清晰配乐全部 ≥1.581（vibe-bgm 1.581，地面真值 112.9、检测 113；kulakovka 1.805；
+atlas 1.908；vaitsez 2.630；BPM 跨 20 秒摘录/全曲稳定）；拒绝侧全部 BPM 不可信（nastelbom 1.185，
+BPM 174 是搜索范围边缘值、与纯白噪声检测值相同；古琴 1.164；zero-point 氛围垫子 1.019；bgm-track
+混音 1.27–1.34；开罗实拍音轨 1.02–1.07）；白噪声 10 样本上限 1.046（8 秒 1.042–1.046、30 秒
+1.010–1.011，BPM 全是 174）；旁白 4 句 1.36–1.51（一句 1.507 略过门，已知局限：置信度量的是周期性
+强弱、不是“是不是音乐”，音乐入库只对配乐文件跑，不改门）。降门到 1.2 会放进错 BPM，升门到 1.6 会
+拒掉 vibe-bgm。原则⑦：门只按实测分布定，不拍脑袋；改了要写清新值与分布依据，不改也要写清为什么
+1.5 仍成立——本条就是“不改”的依据。
 
 ### 7.5 库的物理形态
 
@@ -1144,7 +1262,7 @@ design.md §3.1 第 3 条写“只引用，不复制”，而 C-M1 已实现的 
 （索引、`provenance`、向量都不读它）。** 原则⑤⑨③：共享库会让两个工程对同一文件的描述、授权、向量
 各执一词；记忆存在工程里（原则⑨）：工程文件夹是记忆的单位，不是共享库。重复计算的代价是可接受的
 （原则③：看是一次性成本，同一文件进两个工程各算一次描述 / 向量，是有界的一次性成本；反之共享库的
-一致性维护是无界的持续成本）。缓存的失效与清理策略待实现阶段定（U14）；共享库如果以后要做，应是
+一致性维护是无界的持续成本）。缓存暂不建（见 D111）；共享库如果以后要做，应是
 “库本身作为一个工程”的另一个设计，不是本文改口径。
 
 ### 7.6 图片 VLM 入库命令（D98）
@@ -1364,6 +1482,21 @@ spec 的主体对入库 `主体`、spec 的动作对入库 `动作`、spec 的�
   `CALIBRATION-REPORT.md`）。换描述模型重校准（D68/D97 同款口径保留）。
 - 原则①⑦：度量局限说清、不拿阈值冒充语义理解（D97 的教训）；阈值是确定的、可复现的数（校准分布在案）。
 
+**D114——D103/D105 阈值样本扩充后仍维持（已定 2026-12-04）：** D103 的匹配样本只有 10 对，
+太小。用真实图片/描述扩充后重跑阈值扫描（补充报告见
+`~/workspace/clip-acceptance/u102-calibration/CALIBRATION-SUPPLEMENT-2026-12-04.md`，原报告与原
+向量未动）。新增匹配 15 对（C-M1 库未进 matched 集的镜头：arkansas.2、columbus.2/.4/.5/.6/.7/.8、
+dymer.2/.3/.5/.7/.9/.11/.12/.13，手写同义 brief）+ 跨域描述 4 条（min_explainer：主持人/演播室、
+工厂/黄昏、报表/办公室）；匹配 10→25 对、跨事件不匹配 58→440 对、新增跨域 100 对、同事件不同镜头
+32→160 对；新嵌 136 条文本（4096 维，同一模型，走 second 上 Magpie）。结果：匹配最低 0.638
+（columbus.4，查实是 brief 写松了——环境 brief 加了描述里没有的“撞坏的”），跨事件最高 0.629，
+间隙从 (0.545, 0.77) 收窄到 (0.629, 0.638) 只剩 0.009；650 时匹配通过 24/25、跨事件误通过 0/440；
+不降到 600（会让 0.629 那对误通过，错图静默锁定更坏）。整描述余弦：匹配最低 0.750，跨事件最高
+0.646，≥0.55 有 24/440（U102 报告“0/58”是小样本假象），但全部误召回排在真匹配之下，0.55 维持
+（下限的活是截长尾、精度由排序保证；升到 0.70 会逼近真匹配最低 0.750，有漏真图风险）。**结论：
+650‰ 与 0.55 下限都维持，不改。** 原则⑦：阈值只按实测分布定；间隙收窄是事实，如实写进报告，
+不因为“间隙变小”就去挪阈值凑好看——650 仍在间隙上沿、误通过仍为 0。
+
 **D97（生图比对阈值校准值，U20 已定 2026-12-03）**：阈值 **300‰**（interim 500‰ 作废）。
 样本：真实 VLM 描述 20+ 条（A7 样片 5 个镜头 + C-M1 验收库 15+ 个镜头 + U24 两张真帧）；
 匹配样本 10 对（同一画面意思的同义改写 brief vs 同一描述），总分
@@ -1417,6 +1550,25 @@ D67 同款字段比对与 spec 比较；低于阈值的生成图按 D68 同款�
 **D75（不接插件时没有数据可校验，也就没有“检查通过”的图表）**：若最终决定不接 geo-base 插件
 （§9 分支 B），chart kind 直接按 §9.4 的拒绝文案拒绝，不存在“先放一张占位图、以后再校验”的中间态。
 原则⑦：没有数据源就没有可校验的图表，不编一个假通过。
+
+### 8.6 失败档：failed_check（D112）
+
+**D112——反向检查“失败即进待决队列”的阈值（U7 已定 2026-12-04）：** D10 的例外（产出与源描述
+完全无关时记 `failed_check`）里“完全无关”的阈值按真实失败样本校准，不是拍脑袋。校准报告见
+`~/workspace/clip-acceptance/u7-calibration/CALIBRATION-REPORT.md`。
+- TTS：`asr_permille < 100` 时记 `failed_check`（锁记录 `locks/tts.lock.json` 条目加 `failed_check:
+  true`，只在触发时序列化；旧条目无此字段，读作 false、写回逐字节不变）。校准：正确配对 960–1000‰
+  （锁文件旧记录 n:S1.1 为 666，本次重跑同一音频得 1000——同一音频两次转录可差 334‰）；交叉错配 6 对
+  0–80‰（最高 80）；静音 0；英文访谈 vs 中文原文 0。失败档 100 落在 (80, 666) 之间，远离正确配对
+  下沿（转录抖动 334‰ 够不到 100）。TTS 仍保留“< 900 警告”一档（低于 900 只警告并标注）。
+- image：execute 时 `compare_image_desc` 总分 < 200‰ 时 verdict 记 `failed_check`（不是 `warn`）。
+  校准：540 对不匹配全部 ≥222‰，200 低于全部不匹配，是保守 tripwire；匹配侧最低 0.638，失败档远在
+  其下。零字段总分 0 不算失败（无可比对字段是“无证据”，不是“完全无关”）：判定要求至少一个字段有分。
+- music / video 不设失败档：music 节拍不够与响度拒绝在 execute 里已是拒绝锁定（比 `failed_check`
+  更强）；video 不新增检查（D70），只验条目仍在库里。
+- 失败档的后果：**仍锁定、不阻塞、不删除**；锁记录 `check.verdict` 记 `failed_check`；execute 汇总
+  行单列“失败检查 N 条”；待决队列 = 锁文件里 verdict 为 `failed_check` 的条目（不另建文件）。
+  原则⑧：检查的目的是让人看见问题，不是让程序替人决定产出能不能用——失败档只记一笔、不替人删锁。
 
 ## 9. geo-base 确定型生成插件的接缝（只写接口形态，不决定接不接）
 
@@ -1582,6 +1734,24 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | `find_image_unknown_hidden_by_default_and_shown_with_flag` | D105/D46：缺 provenance 行的图片默认隐藏并 warning；`--include-unknown` 放行（2026-12-04 新增，`tools.rs`） |
 | `find_image_authorized_false_never_returned` | D105：`authorized == Some(false)` 硬过滤，`--include-unknown` 也不解除（2026-12-04 新增，`tools.rs`） |
 | `merge_find_candidates_interleaves_by_band_shot_first_on_tie` | D105：分数带高者在前；带相同则镜头在前；截断在合并后；n=0 → 空（2026-12-04 新增，`tools.rs`） |
+| `derive_risk_follows_mapping_and_cc_by_needs_attribution` | D106：`own` → clean，`user_upload` 例外已删——license 不明就是 unknown、cc-by 有署名就是 attribution，不因上传变 clean（2026-12-04 更新，`ingest/index.rs`） |
+| `provenance_risk_warnings_flags_mismatch_only` | D109：存盘 risk 与推导值不符的行记一条 warning（带 src 与两边的值、指引 `clip provenance set`）；相符的行不报；空表无 warning（2026-12-04 新增，`ingest/index.rs`） |
+| `apply_set_rewrites_risk_and_keeps_fetched_at` | D107：改 license + attribution 后 risk 重算为 attribution；旧行 fetched_at 保留；只改给出的字段（2026-12-04 新增，`provenance.rs`） |
+| `apply_set_cc_by_without_attribution_demotes_risk_with_warning` | D107/D37：CC BY 缺署名 → risk=unknown + warning，仍写入（2026-12-04 新增，`provenance.rs`） |
+| `apply_set_new_row_stamps_fetched_at_and_rejects_empty` | D107：新行填 fetched_at；一个字段都不给 → 输入错误；非法 license → 输入错误（2026-12-04 新增，`provenance.rs`） |
+| `plan_backfill_splits_four_buckets` | D108：user_upload 下缺行 → backfilled、其他缺行 → skipped、unknown+user_upload 旧行 → migrated、其余已有行 → reused（2026-12-04 新增，`provenance.rs`） |
+| `plan_backfill_covers_image_srcs` | D108：images.yaml 的 src 同样纳入判定集（2026-12-04 新增，`provenance.rs`） |
+| `image_failed_check_needs_score_below_floor_and_a_comparable_field` | D112：总分 <200 且有字段分 → 失败；零字段总分 0 是“无证据”不算失败；总分 ≥200 不算失败（2026-12-04 新增，`execute.rs`） |
+| `asr_unrelated_marks_failed_check_but_still_locks` | D112：反向检查相似度 <100‰（产出与原文完全无关）→ 仍锁定，锁记录 `failed_check: true`、note 写清已进待决队列（2026-12-04 新增，`resynth.rs`） |
+| `music_need_never_passes_tags` | D110：Generate 侧 `music_need` 的 tags 恒为空（mood/style 自由文本不接线到 provenance tags；tags 筛选只供直接调 `lookup_music` 的调用方）（2026-12-04 新增，`core-collab`） |
+| `finish_collect_deletes_staging_on_success_and_keeps_it_on_failure` | D111：成功删暂存、失败留现场且 Err 里带暂存路径（2026-12-04 新增，`collect.rs`） |
+| `relink_candidates_image_unique_hit` | D115：图片按 src_hash 重找；同哈希两张图都命中（调用方判多命中）；无命中为空（2026-12-04 新增，`relink.rs`） |
+| `relink_candidates_video_window_disambiguates` | D115：同文件双镜头时 src_hash alone 有歧义，窗口消歧；窗口未记时两镜头都命中（多命中门把关）（2026-12-04 新增，`relink.rs`） |
+| `relink_candidates_music_unique_hit` | D115：配乐按 src_hash 重找唯一命中（2026-12-04 新增，`relink.rs`） |
+| `resolve_current_returns_none_for_missing_or_bad_id` | D115：引用不在库里、id 不合法、kind 未知 → None；正常 id 解析到条目（2026-12-04 新增，`relink.rs`） |
+| `used_srcs_collects_clip_srcs_deduped` | D116：时间线各 track 片段的 `src` 去重收集（2026-12-04 新增，`attribution.rs`） |
+| `build_attribution_lists_attribution_and_unknown_not_clean` | D116：clean 不列、attribution 必列、unknown 标来源不明、缺行按 unknown、`gen/` 合成产物不进清单（2026-12-04 新增，`attribution.rs`） |
+| `project_json_includes_placeholders_with_slot` | D117：`/api/project` 带 placeholders 数组，每条带同 id 的 generator 条目的 slot；无表时为空数组（2026-12-04 新增，`web.rs`） |
 | `attach_loudness_measures_and_stores_lufs` | U13 入库：`attach_loudness` 对真实 wav 量出响度并写进草稿；数字静音测不出（-inf）时草稿保持 None、不拦入库；无 ffmpeg 时跳过（2026-12-03 U13 新增，`ingest/music.rs`） |
 | `music_loudness_round_trips` | U13 落盘：响度字段随 music 行落盘、读回（一位小数）；无响度字段的旧库行不写字段、逐字节不变（2026-12-03 U13 新增，`ingest/index.rs`） |
 | `chart_data_mismatch_rejected` | 反向检查图表分支：回执数据与 spec 任一值不等即拒绝入库并报错（**已存在**，`generate_check.rs`） |
@@ -1671,6 +1841,12 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | `execute_video_entry_deleted_is_stale_ref` | 执行命令：库条目已删 → 拒绝锁定，占位卡 state 改为 `stale_ref`、reason 写“库条目已删”（2026-12-02 执行命令 lane 新增） |
 | `execute_missing_provenance_refused` | 执行命令：锁定时 provenance 缺行 → 拒绝锁定，不编造快照（2026-12-02 执行命令 lane 新增） |
 | `execute_no_generators_yaml_exits_zero` | 执行命令：没有 generators.yaml 的工程退出 0，注明“没有待执行的 generate 条目”（2026-12-02 执行命令 lane 新增） |
+| `backfill_fills_upload_missing_migrates_old_and_skips_unknown` | D108：a 补 own/clean 行、c 迁为 own、d 复用、b 跳过不编造；回填后 find 里 a/c/d 出现、b 仍隐藏；再跑幂等（2026-12-04 新增，`provenance_cmd_cli.rs`） |
+| `backfill_on_min_explainer_keeps_d46` | D108/D46：手写夹具无 sources、无 provenance——全跳过；默认 find 仍返回空 + warning 有数（2026-12-04 新增，`provenance_cmd_cli.rs`） |
+| `set_rewrites_risk_and_keeps_other_tables_byte_stable` | D107：改 license + attribution 后 risk 重算为 attribution；shots 表逐字节不变；fetched_at 保留；该镜头仍可召回、署名进理由（2026-12-04 新增，`provenance_cmd_cli.rs`） |
+| `set_creates_row_for_image_src_without_reanalysis` | D107：images.yaml 的 src 无行时 set 建新行并填 fetched_at；images.yaml 本身不动（2026-12-04 新增，`provenance_cmd_cli.rs`） |
+| `set_rejects_unknown_src_empty_changes_and_bad_enum` | D107：src 不在索引里、一个字段都不给、非法 license —— 都是输入错误退出 2（2026-12-04 新增，`provenance_cmd_cli.rs`） |
+| `find_warns_on_hand_edited_risk_without_blocking` | D109：存盘 risk 被手改（cc-by 有署名应为 attribution、存盘写 clean）：find 成功、候选照常出现（存盘值胜出）、warning 带两边的值与修复指引（2026-12-04 新增，`provenance_cmd_cli.rs`） |
 | `gen_refs_execute_then_compile_same_as_direct` | U4：真二进制端到端——`{gen:}` 引用编译前拒绝（未锁定，退出 2 并提示跑 `clip execute`）；execute 锁定后编译通过，时间线与报告与直接写 `shot:`/`cue:` 的对照组逐字节一致，时间线里不含 `gen:`（2026-12-02 U4 新增，`clip/tests/gen_ref_cli.rs`） |
 | `export_no_placeholders_succeeds` | D27：无占位卡时 `clip export` 照常，退出 0、`build/export.otio` 落盘（2026-12-02 D27 新增，`export_guard_cli.rs`） |
 | `export_library_miss_blocked` | D27：`library_miss` 占位卡默认阻塞，退出 1，报错列出 id/kind/state/spec_summary/fallback 与三个选项，不写 `export.otio`（2026-12-02 D27 新增） |
@@ -1699,6 +1875,13 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | `discard_unlocked_removes_placeholder` / `discard_locked_refused_and_files_untouched` / `discard_twice_is_idempotent` / `discard_missing_entry_exits_two` / `discard_last_placeholder_unblocks_export` | 打包 lane D101：丢弃未锁定删占位卡、已锁定拒绝退出 1 且文件不变、两次丢弃幂等、缺条目退出 2、丢弃最后一张占位卡后 D27 出口放行、导出成功（2026-12-03 新增，`discard_cli.rs`） |
 | `swap_on_gen_slot_rejected` / `swap_on_image_slot_rejected` / `swap_on_shot_slot_passes` | 打包 lane D99：gen 槽位 / 图片槽位 Swap 拒绝、shot 槽位对照通过（2026-12-03 新增，`swap_cli.rs`；`clip propose --json` 的拒绝走 stdout JSON） |
 | `ingest_image_writes_row_and_provenance` / `ingest_image_rejects_non_image` / `ingest_image_same_name_different_content_renames` | 打包 lane D98：写 images.yaml 行 + provenance 行、复用不重复建行、非图片退出 2、同名不同内容改名入库（2026-12-03 新增，`ingest_image_cli.rs`；`--no-vlm` 走确定性路径，VLM 真调用只在 live 验收跑） |
+| `collect_direct_unreachable_url_fails_and_keeps_staging` | D111：直链下载失败时暂存保留、路径写进 stderr（2026-12-04 新增，`collect_cli.rs`） |
+| `relink_image_unique_hit_rebinds_and_syncs_candidate` | D115：图片迁移（id 与 src 路径都变、内容哈希不变）→ 唯一命中重绑，entry_ref 与 generators.yaml 的 candidate 同步改新 id，entry_hash 重算；二次 relink 幂等（2026-12-04 新增，`relink_cli.rs`） |
+| `relink_image_content_changed_reports_not_found_and_leaves_lock` | D115：内容变了（sources 哈希不同）→ 找不到，退出 1，锁文件原样不动（2026-12-04 新增，`relink_cli.rs`） |
+| `relink_image_two_same_content_reports_ambiguous_and_leaves_lock` | D115：两张图同一内容哈希 → 多命中，退出 1，不静默错锁，锁文件原样不动（2026-12-04 新增，`relink_cli.rs`） |
+| `relink_video_window_disambiguates_same_file_shots` | D115：同文件双镜头（B.2 3–5.5s、B.3 12–18s）→ 按窗口消歧，只绑对的那条（2026-12-04 新增，`relink_cli.rs`） |
+| `export_writes_attribution_txt_next_to_otio` | D116：真实 `clip export` 写出 `build/export.otio` 的同时写 `build/attribution.txt`（clean 不列、attribution 必列、unknown 标来源不明；JSON 含 attribution 计数）（2026-12-04 新增，`attribution_cli.rs`） |
+| `export_with_custom_out_keeps_attribution_beside_otio` | D116：`--out` 改路径时 attribution.txt 跟 .otio 走（同目录），不写默认位置（2026-12-04 新增，`attribution_cli.rs`） |
 
 ## 12. 未决
 
@@ -1751,37 +1934,50 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 - **U5（Lyria 3 Pro 的 SynthID 不可闻水印与成片“不带 AI 标识”口径的关系）**：调研文档只确认了
   “每条音轨带不可闻 SynthID 水印”；Veo 3.1 的可见水印已被调研明确标为“与用户成片不带 AI 标识的口径冲突，
   须用户定夺”，Lyria 的不可闻水印是否同样冲突，由用户定夺，不在本文定。
-- **U6（锁引用（D24 方案 A）的跨工程复用）**：工程文件夹单独拷贝、或库迁移到另一台机器时，
-  `entry_id` 指向的库可能不存在。处理办法（锁记录里附文件内容哈希 + 失败时按内容重找？或导出时打包
-  引用的文件？）待定。本文只定了单工程内的漂移处理（§5.2），没定跨工程的。
-- **U7（反向检查“失败即进待决队列”的阈值）**：D10 的例外（产出与源描述完全无关时记 `failed_check`）里，
-  “完全无关”的阈值是多少（如 ASR 匹配率 0，还是 < 0.1）？TTS 现状只有“< 0.9 警告”一档，没有失败档。
-  阈值待实现阶段按真实失败样本校准，不拍脑袋定。
-- **U8（占位卡在时间线/脚本视图里的具体渲染）**：§6.1 只定了字段与斜纹+虚线边的纹理方向；第一帧画面
-  用什么（纯色？spec 文本？）、时长未知时块画多长、手机小屏上只留脚本视图时占位卡怎么折叠，是 UI 细节，
-  没有 §1 原则可推导，待界面阶段定。
-- **U9（`license` 枚举是否加 `own` / `user` 值）**：现状：用户上传的 `license` 记 `unknown`、
-  `risk` 靠 `source_platform=user_upload` 例外为 clean（D31）。加值更干净，但改枚举是已定口径的变更，
-  由 parent 定。
-- **U10（`provenance` 的轻量修补入口）**：缺口：哈希复用时元数据补不进去（D44）；`--force` 重跑能补，
-  但会重算全部分析，成本不对等。是否加 `clip provenance set`（建议名）或 `ingest` 的 `--provenance`
-  参数，待实现阶段定。
-- **U11（`risk` 重算校验）**：读盘时按 D31 映射重算 `risk`，与存盘值不一致时记 warning 还是报 Err，待定。
-- **U12（配乐风格 / 情绪 tags 的落点）**：二选一：`IndexMusic` 加 `tags` 字段，或 `provenance` 加
-  `tags` 字段。目前 tags 无落点，风格 / 情绪只存在于收集时的查询词里。配乐是否以后做描述向量召回，
-  不在 C-M3 做（D55 已定：确定性筛选）。
+- **U6（锁引用（D24 方案 A）的跨工程复用，已定 2026-12-04，见 D115）：** 选 (a) 按内容重找，不选
+  (b) 导出/拷贝时打包文件。锁记录新增 `src_hash`（`media.sources` 表里的 src 内容哈希）+ 视频的
+  `src_in`/`src_out`（flicks，消歧）；显式命令 `clip relink <DIR>`（不在 load 时自动改）；唯一命中
+  才重绑（重算 `entry_hash`、同步改 generators.yaml 的 `candidate`），零命中/多命中/旧锁无 `src_hash`
+  都干净报错、不静默错锁；漂移条目只报数、不处理；仍断链时退出 1。
+- **U7（反向检查“失败即进待决队列”的阈值，已定 2026-12-04，见 D112）：** TTS `asr_permille < 100`
+  记 `failed_check`（锁记录 `locks/tts.lock.json` 条目加 `failed_check: true`，只在触发时序列化）；
+  image 总分 < 200‰ 记 `failed_check`（零字段总分 0 不算失败）；music/video 不设失败档（music 拒绝锁定
+  已更强、video 不新增检查）。后果：仍锁定、不阻塞、不删除；待决队列 = 锁文件里 verdict 为
+  `failed_check` 的条目（不另建文件）；execute 汇总行单列“失败检查 N 条”。校准报告见
+  `~/workspace/clip-acceptance/u7-calibration/CALIBRATION-REPORT.md`。
+- **U8（占位卡在时间线/脚本视图里的具体渲染，已定 2026-12-04，见 D117）：** 三点按界面惯例定（没有
+  §1 原则可推导，如实写、不硬编）：第一帧画 spec 一句话（中性灰斜纹底，不画纯色块、不画生成图）；
+  时长未知时按槽位节拍的 body 时长画（画面槽位 `visual[0]` → V1、`visual[1]+` → V2，配乐槽位 → A2
+  整段）；≤640px 只留脚本视图时占位卡折叠成一行（种类 + spec 一句话 + 状态），细节隐藏。数据由
+  `GET /api/project` 的 `placeholders` 数组供（每条带 slot）。
+- **U9（`license` 枚举是否加 `own` / `user` 值，已定 2026-12-04，见 D106）：** 加 `own`（不选 `user`）；
+  D31 加行 `own → clean`、删 `user_upload` 例外行；新上传行 `license` 写 `own`；旧行由 D108 回填迁移。
+- **U10（`provenance` 的轻量修补入口，已定 2026-12-04，见 D107）：** 入口是 `clip provenance set`
+  子命令（不选 `ingest --provenance`）；只改元数据、不重算分析；无 `--risk` flag，`risk` 改后重算；
+  `fetched_at` 旧行保留；`entry_hash` 不变、不触发漂移。
+- **U11（`risk` 重算校验，已定 2026-12-04，见 D109）：** 不一致记 warning，不报 Err；运行时用存盘值；
+  落点是 `load_find_inputs` 全量重算（纯函数，零 token）；`read_existing` 不改签名，`execute` 不重算。
+- **U12（配乐风格 / 情绪 tags 的落点，已定 2026-12-04，见 D110）：** 落点是 `provenance.tags`
+ （`IndexMusic` 不加字段）；tags 从 collect sidecar 来（Pixabay 取 `tags` 首项 / 音乐取 `tags` 数组或
+  `genre`+`mood`）；`lookup_music` 的 tags 匹配全命中才可用；Generate 侧 `mood`/`style` 不接线
+  （自由文本 vs 来源受控分类，匹配语义无法用确定函数定义）。配乐描述向量召回不在 C-M3 做（D55 已定）。
 - **U13（音乐响度，已定 2026-12-03，见 D96）**：量 = ffmpeg loudnorm 综合响度 LUFS + 真峰 dBTP；
   目标 -16.0 LUFS、可补 12 dB、静音下限 -60.0 LUFS、削波上限 +1.0 dBTP（10 个真实音频文件实测校准，
   旧测试常量 -1.0 dBTP 被证伪）。入库时量一次存字段，检查只读存量；旧库无字段 → Incomplete，
   回填走 `clip ingest --force`。能量 / 情绪仍无音频分析器，不在本 lane 做。校准报告见
   `~/workspace/clip-acceptance/u13-u20-calibration/CALIBRATION-REPORT.md`。
-- **U14（收集器实现细节）**：`clip collect` 的子命令名、staging（暂存）目录位置、sidecar 文件名约定
-  与 `run_ingest` 的读取方式、下载缓存的失效与清理策略、Brave / Pixabay key 的配置位置
-  （只定一条：key 不进索引，D42）。
-- **U15（旧索引迁移）**：无 `provenance` 的旧库回填命令（思路同 `clip embed` 的向量回填），以及手写夹具
-  `min_explainer` 在默认 `find` 下返回空的测试影响（D46 的后果）。
-- **U16（署名在成片发布时的拼装）**：Incompetech 署名格式固定、成片发布时放进视频描述（来源调研已写）；
-  clip 是否在导出时自动拼署名清单，涉及渲染 / 导出，未决。
+- **U14（收集器实现细节，已定 2026-12-04，见 D111）**：子命令 `clip collect`；暂存
+  `temp_dir()/clip-collect-<pid>-<毫秒时间戳>/`，成功删、失败留（路径写进 Err）；sidecar
+  `<下载文件>.provenance.json`，`run_ingest` 的 `read_sidecar` 读它；下载缓存暂不建；Brave key 无 CLI
+  配置位置（以后真接从环境变量 `BRAVE_API_KEY` 读）；Pixabay key 只从环境变量读。
+- **U15（旧索引迁移，已定 2026-12-04，见 D108）：** 回填命令是 `clip provenance backfill`（思路同
+  `clip embed` 的向量回填）；缺行且在 `media/user_upload/` 下的补写 `own`/`clean` 行，定不了的留缺行
+  不编造；`license=unknown` ∧ `source_platform=user_upload` 的旧行迁移为 `own`；手写夹具
+  `min_explainer` 全 `skipped`，D46 行为不变。
+- **U16（署名在成片发布时的拼装，已定 2026-12-04，见 D116）：** `clip export` 在写 `export.otio`
+  的同时写同目录的 `build/attribution.txt`（`--out` 改路径时跟走）；按时间线实际用到的 src 对
+  provenance 表拼：clean 不列、attribution 必列、unknown 标“来源不明，需人工复核”（缺行也算 unknown）；
+  `gen/` 合成产物不进清单。Web `/api/export` 只返 OTIO 字节流，暂不发 attribution.txt（待定残留）。
 - **U17（Pixabay 图片 1280px 上限）**：原图须申请 full API access，申不申请、竖屏视频在无
   `orientation` 参数下的召回率，待实测后定。
 - **U18（成片商用前的人工复核流程）**：clip 只记 `risk`、不裁决合法性（D50）；`unknown` 素材进成片前
@@ -1790,13 +1986,21 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
   约束的是层与层之间的引用（同节第 61 行“上层只引用语义单位，不写时间码”）；ingest 把文件复制进
   `media/` 是媒体入库的做法。两者是否冲突、§3.1 是否要修订，由 parent 定，不在本文硬编。
   D24（锁引用）的原则依据是⑤，不依赖 §3.1 的解读。
-- **U20（生图比对阈值，已定 2026-12-03，见 D97；2026-12-04 度量换成语义，见 D103）**：阈值 **650‰**
-  （D97 的 300‰ 是字符级 Levenshtein 分数的阈值，已作废）。校准：字段总分（3 字段余弦的最小值）匹配 10 对
-  最低 0.77、跨事件不匹配 58 对最高 0.545，650 落在间隙 (0.545, 0.77) 正中，匹配通过 10/10、跨事件误通过 0/58。
-  换描述模型重校准。残留已结：字符级 Levenshtein 看不懂同义词（3 对匹配失败）已由 D103 的语义度量结掉；
-  一句话 spec 恒降级是 brief 展开缺口（D67 注记），已定见 D100（2026-12-03：不展开，只比已指定字段）。
-- **U21（C-M1 音乐置信度 1.5 的重校准）**：C-M1 遗留（白噪声约 1.01–1.04、真实 BGM 1.58，余量不大），
-  C-M3 不改它；更多真实曲目校准后另行定。
+- **U20（生图比对阈值，已定 2026-12-03，见 D97；2026-12-04 度量换成语义，见 D103；同日样本扩充后
+  仍维持，见 D114）**：阈值 **650‰**（D97 的 300‰ 是字符级 Levenshtein 分数的阈值，已作废）。校准：
+  字段总分（3 字段余弦的最小值）匹配 10 对最低 0.77、跨事件不匹配 58 对最高 0.545，650 落在间隙
+  (0.545, 0.77) 正中，匹配通过 10/10、跨事件误通过 0/58。扩充后（D114）：匹配 25 对最低 0.638、
+  跨事件 440 对最高 0.629，间隙收窄到 (0.629, 0.638)，650 仍在间隙上沿、匹配通过 24/25、跨事件误
+  通过 0/440，维持。整描述余弦下限 0.55 同样维持（D114：扩充后匹配最低 0.750、跨事件最高 0.646，
+  ≥0.55 误召回 24/440、但全部排在真匹配之下）。换描述模型重校准。残留已结：字符级 Levenshtein
+  看不懂同义词（3 对匹配失败）已由 D103 的语义度量结掉；一句话 spec 恒降级是 brief 展开缺口
+  （D67 注记），已定见 D100（2026-12-03：不展开，只比已指定字段）。
+- **U21（C-M1 音乐置信度 1.5 的重校准，已定 2026-12-04，见 D113）：** 1.5 维持不变，不改。校准：
+  通过侧 4 首节拍清晰配乐全部 ≥1.581（vibe-bgm 1.581、kulakovka 1.805、atlas 1.908、vaitsez 2.630），
+  拒绝侧全部 BPM 不可信（白噪声 10 样本上限 1.046、古琴 1.164、氛围垫子 1.019、混音 1.27–1.34、
+  实拍音轨 1.02–1.07）；降门到 1.2 会放进错 BPM，升门到 1.6 会拒掉 vibe-bgm。校准报告见
+  `~/workspace/clip-acceptance/u21-calibration/CALIBRATION-REPORT.md`。旁白 1.507 略过门是已知局限
+  （置信度量周期性强弱、不是“是不是音乐”），音乐入库只对配乐文件跑，不改门。
 - **U22（库查找锁的形态，已定 2026-12-02）**：锁文件 `locks/generate.lock.json`，与 TTS 锁同族形状
   `{"entries": {"<gen: id>": <记录>}, "format": 1}`，pretty JSON + 末尾换行；写盘在 core-store 加
   `write_generate_lock`（仿 `write_tts_lock`），因为 `write_edited` 拒绝写 locks/、变更集绝不能写锁
@@ -1876,7 +2080,7 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | D38 | 新增顶层 provenance 表，sources 保持 src→哈希不变 | ⑤、⑦ |
 | D39 | provenance 的键是 src，不是 shot id；8 字段全是文件级 | ⑤ |
 | D40 | license 与 source_platform 枚举值写死 | ④、⑦ |
-| D41 | risk 由收集器按映射表推导，禁止手写 | ⑤ |
+| D41 | risk 由收集器按映射表推导，禁止手写；读盘重算校验见 D109 | ⑤ |
 | D42 | source_url 只存稳定原始页面；密钥、签名 URL 不写入索引 | ⑨、⑤ |
 | D43 | index.rs 内三处改动（ExistingIndex/read_existing/write_index/drop_src） | ⑦ |
 | D44 | provenance 跟着 drop_src 走；哈希复用时旧 provenance 保留；fetched_at 是首次抓取时间 | ③、⑨ |
@@ -1941,7 +2145,10 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | D103 | 字段相似度换成余弦语义度量，阈值重校准为 650‰（D97 的 300‰ 作废）；无向量时 Demote 警告仍锁定 | ①、⑦、§8.3 |
 | D104 | 已锁定条目再次 execute 时缺引用补写；引用指另一条目时不覆盖；冻结段跳过 | ⑤、⑨、§4.4 |
 | D105 | `clip find` 返回图片候选：向量路（整描述余弦 ≥0.55）+ 实体路；分数带交错合并、带内镜头优先；risk 口径与镜头侧一致 | ①、⑦、§4.4 |
-
+| D106 | license 枚举加 `own`：D31 加行 `own → clean`、删 user_upload 例外行；新上传行 license 写 own | ④、⑤、§7.2 |
+| D107 | `clip provenance set`：只改元数据、不重算分析；无 --risk；risk 改后重算；entry_hash 不变 | ③、⑤、§7.2 |
+| D108 | `clip provenance backfill`：缺行且在 media/user_upload/ 下补 own/clean 行；定不了留缺行不编造；旧 own 行迁移 | ⑤、⑨、§7.2 |
+| D109 | 读盘 risk 重算校验：不一致记 warning 不报 Err；存盘值胜出；落点 load_find_inputs 全量重算 | ⑤、⑦、§7.2 |
 
 
 
