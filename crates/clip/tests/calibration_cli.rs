@@ -335,9 +335,12 @@ fn music_true_peak_refused() {
 
 #[test]
 fn image_total_333_passes_at_calibrated_threshold() {
-    // U20：阈值 300‰。spec 主体“工厂” vs 漂移后的入库主体“废弃的工厂区”：
-    // subject 333‰、动作/环境 1000‰，总分 333‰——在 300 与 interim 500 之间，
-    // 校准后通过（interim 500 时会降级）。漂移用 commit 后改 images.yaml 模拟。
+    // D103：语义度量下阈值 650‰（D97 的 300‰ 是 Levenshtein 分数，已作废）。
+    // 测试环境无 Magpie 密钥，spec 向量算不出：spec 主体“工厂” vs 漂移后的
+    // 入库主体“废弃的工厂区”（语义上仍是同一物）降级警告、仍锁定，
+    // 阈值 650 写进 check；近似命中在 650 下通过由 generate_check.rs 的
+    // 固定向量单测覆盖，live 由 second 验收覆盖。漂移用 commit 后改
+    // images.yaml 模拟。
     let dir = fresh_dir("img-333");
     write_library(
         &dir,
@@ -363,10 +366,10 @@ fn image_total_333_passes_at_calibrated_threshold() {
     let out = execute_ok(&dir);
     assert!(out.contains("gen:img.S2.1 locked"), "{out}");
     let check = &lock_file(&dir)["entries"]["gen:img.S2.1"]["check"];
-    assert_eq!(check["verdict"], "pass");
-    assert_eq!(check["threshold_permille"], 300);
-    assert_eq!(check["total_permille"], 333);
-    assert_eq!(check["subject_permille"], 333);
+    assert_eq!(check["verdict"], "warn");
+    assert_eq!(check["threshold_permille"], 650);
+    assert_eq!(check["total_permille"], 0);
+    assert!(check["subject_permille"].is_null(), "{check}");
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(tmp_dir("img-333")).ok();
 }

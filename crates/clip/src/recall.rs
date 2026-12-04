@@ -294,7 +294,8 @@ fn cmp_candidates(a: &Acc, b: &Acc) -> std::cmp::Ordering {
 
 /// 余弦 → 分数带（带宽 `SCORE_BAND`）。带内分差视为模型噪声，用证据排；
 /// 带间分差视为真实差距，分数说了算。无向量（0.0）落在 0 带，沉底。
-fn score_band(score: f32) -> i32 {
+/// `clip find` 的镜头/图片合并也用同一分数带（D105）。
+pub fn score_band(score: f32) -> i32 {
     (score / SCORE_BAND).floor() as i32
 }
 

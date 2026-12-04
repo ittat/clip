@@ -9,7 +9,9 @@
 //! `locks/generate.lock.json` 的入口（仿 TTS 锁的 `write_tts_lock` 守卫：
 //! 变更集绝不能写锁）。
 //!
-//! 确定性（原则⑦）：全程不调网络、不读时钟、不写时间戳；锁记录里不含时间、
+//! 确定性（原则⑦）：除 image 检查的 spec 向量外不调网络（D103：
+//! spec 字段向量在检查时一次批量 embed；无密钥/调用失败时向量记 None、
+//! 检查降级警告，仍锁定）、不读时钟、不写时间戳；锁记录里不含时间、
 //! 路径以外的过程量。`library_version` 与 `entry_hash` 都是内容的函数。
 //! 幂等：已锁定的跳过、不写任何东西；拒绝的条目再次执行得同一结果、文件
 //! 不再重复写（只在值真的变了时才写盘）。
@@ -22,7 +24,7 @@ use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
-use core_collab::gen_ref::write_gen_ref;
+use core_collab::gen_ref::{read_slot_ref, write_gen_ref};
 use core_collab::generate::{self, LockCheck, LockRecord, ProvenanceSnapshot};
 use core_model::{BeatId, Fit, ImageId, Music, MusicId, Project, SectionId, ShotId};
 use core_store::{
@@ -33,22 +35,24 @@ use serde_json::json;
 
 use super::{EXIT_FORMAT, EXIT_INTERNAL};
 use crate::generate_check::{
-    check_music_beats, classify_loudness, compare_image_desc, FramingOutcome, ImageBrief,
+    check_music_beats, classify_loudness, compare_image_desc, FieldVecs, FramingOutcome,
     ImageCheckVerdict, ImageDesc, LoudnessMeasurement, LoudnessVerdict, MusicBeatCheck,
     MusicBeatInfo, LOUDNESS_CLIP_TRUE_PEAK_DB, LOUDNESS_MAX_ATTEN_DB, LOUDNESS_SILENCE_FLOOR_LUFS,
     LOUDNESS_TARGET_LUFS,
 };
+use crate::ingest::emb;
+use crate::ingest::vectors::{self, VectorStore};
 
 /// 锁文件相对路径（U22 已定：`locks/generate.lock.json`，与 TTS 锁同族）。
 const GENERATE_LOCK_FILE: &str = "locks/generate.lock.json";
 
-/// 生图比对的阈值（U20 已校准，D97，2026-12-03）：300‰。
+/// 生图比对的阈值（D103 语义度量已校准，2026-12-04）：650‰（余弦 0.65）。
 /// 校准样本：真实 VLM 描述（A7 样片 5 镜头 + C-M1 验收库 + U24 真帧）；
-/// 匹配（同义改写）总分 [0, 166, 166, 400, 428, 500, 545, 555, 571, 1000]，
-/// 跨事件不匹配 58 对全部恰好 0；阈值 300 时匹配通过 7/10、跨事件误通过 0/58，
-/// interim 500 时匹配仅通过 5/10。300 落在平台区（166, 400] 正中。
-/// 必须写进锁记录的 check 里；换描述模型重校准（D68）。
-pub const IMAGE_CHECK_THRESHOLD_PERMILLE: i64 = 300;
+/// 匹配 10 对字段总分（min 余弦）最低 0.77、跨事件不匹配 58 对最高 0.545，
+/// 650 落在间隙 (0.545, 0.77) 正中：匹配通过 10/10、跨事件误通过 0/58。
+/// D97 的 300‰ 是字符级 Levenshtein 分数的阈值，已作废（度量换了，阈值不能沿用）。
+/// 必须写进锁记录的 check 里；换描述模型重校准（D68/D103）。
+pub const IMAGE_CHECK_THRESHOLD_PERMILLE: i64 = 650;
 
 type YamlValue = serde_yaml_ng::Value;
 type YamlMapping = serde_yaml_ng::Mapping;
@@ -239,12 +243,66 @@ fn section_beats_of_slot(p: &Project, slot: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// spec 提供了哪些字段（D100）：spec 映射里出现的键；
+/// 供人分辨“未指定”与“不匹配”，framing 也记（不进总分）。
+fn spec_fields_of(spec: &YamlMapping) -> Vec<String> {
+    let mut out = Vec::new();
+    for k in ["subject", "action", "environment", "framing"] {
+        if spec.get(yaml_key(k)).is_some() {
+            out.push(k.to_string());
+        }
+    }
+    out
+}
+
+/// spec 已指定字段的语义向量（D103）：一次批量 embed，按
+/// [subject, action, environment] 顺序；未指定的字段记 None。
+/// 无密钥或调用失败时全记 None（调用方按 D103 降级处理，不报错、不阻塞锁定）。
+fn embed_spec_fields(spec: &YamlMapping, specified: &[String]) -> [Option<Vec<f32>>; 3] {
+    let mut out: [Option<Vec<f32>>; 3] = [None, None, None];
+    if !emb::available() {
+        return out;
+    }
+    let fields = ["subject", "action", "environment"];
+    let mut idx: Vec<usize> = Vec::new();
+    let mut texts: Vec<String> = Vec::new();
+    for (i, f) in fields.iter().enumerate() {
+        if !specified.iter().any(|k| k == f) {
+            continue;
+        }
+        if let Some(s) = get_str(spec, f) {
+            if !s.trim().is_empty() {
+                idx.push(i);
+                texts.push(s.to_string());
+            }
+        }
+    }
+    if texts.is_empty() {
+        return out;
+    }
+    let Ok(provider) = emb::EmbProvider::from_env() else {
+        return out;
+    };
+    let Ok(vecs) = provider.embed(&texts) else {
+        return out;
+    };
+    for (i, v) in idx.into_iter().zip(vecs.into_iter()) {
+        out[i] = Some(v);
+    }
+    out
+}
+
 /// 对一条 generator 条目做决策（只读，不写盘；写盘由调用方按决策统一做）。
+/// `vec_store` 是 vectors.bin 的入库字段向量（D103；模型/维度不符时调用方
+/// 传空库）；`spec_vecs` 是本条目 spec 已指定字段的语义向量（D103，
+/// 调用方在第一遍里一次批量 embed；无向量时记 None）。
 fn decide(
     entry: &YamlMapping,
     placeholders: &[PlaceholderLite],
     p: &Project,
     library_version: &str,
+    vec_store: &VectorStore,
+    spec_vecs: &[Option<Vec<f32>>; 3],
 ) -> Decision {
     let id = get_str(entry, "id").unwrap_or("?");
     let kind = get_str(entry, "kind").unwrap_or("");
@@ -419,20 +477,10 @@ fn decide(
     // 反向检查（用 `generate_check.rs` 的纯函数；检查结果写进锁记录或条目 check）。
     let check = match resolved {
         LibraryEntry::Image(img) => {
-            let brief = ImageBrief {
-                subject: get_str(spec, "subject").unwrap_or("").to_string(),
-                action: get_str(spec, "action").unwrap_or("").to_string(),
-                environment: get_str(spec, "environment").unwrap_or("").to_string(),
-            };
             // spec 提供了哪些字段要记明，供人分辨“未指定”与“不匹配”；
             // D100：一句话 spec 只比写了的字段——没写的字段不参与总分
             // （`expand_image_brief_fields` 从 spec_fields 算出），不编 0 分。
-            let mut spec_fields = Vec::new();
-            for k in ["subject", "action", "environment", "framing"] {
-                if spec.get(yaml_key(k)).is_some() {
-                    spec_fields.push(k.to_string());
-                }
-            }
+            let spec_fields = spec_fields_of(spec);
             let specified = crate::generate_check::expand_image_brief_fields(&spec_fields);
             let spec_framing = get_str(spec, "framing");
             let desc = ImageDesc {
@@ -441,12 +489,30 @@ fn decide(
                 action: img.desc.get("动作").cloned().unwrap_or_default(),
                 environment: img.desc.get("环境").cloned().unwrap_or_default(),
             };
+            // D103：入库字段向量来自 vectors.bin 的 `img:<id>#field` 键
+            // （入库时算好）；spec 向量由调用方一次批量 embed。
+            // 任一侧缺失时该字段记 None、不参与总分（不编 0 分）。
+            let desc_vecs: [Option<Vec<f32>>; 3] = ["subject", "action", "environment"]
+                .iter()
+                .map(|f| {
+                    vec_store
+                        .entries
+                        .get(&format!("{candidate}#{f}"))
+                        .map(|e| e.vec.clone())
+                })
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap_or([None, None, None]);
+            let field_vecs = FieldVecs {
+                spec: spec_vecs.clone(),
+                desc: desc_vecs,
+            };
             let c = compare_image_desc(
-                &brief,
                 spec_framing,
                 &desc,
                 IMAGE_CHECK_THRESHOLD_PERMILLE,
                 &specified,
+                Some(&field_vecs),
             );
             let framing = match c.framing {
                 FramingOutcome::Equal => "equal",
@@ -655,6 +721,7 @@ fn print_results(results: &[ItemResult], json_out: bool) {
     let locked = results.iter().filter(|r| r.outcome == "locked").count();
     let skipped = results.iter().filter(|r| r.outcome == "skipped").count();
     let refused = results.iter().filter(|r| r.outcome == "refused").count();
+    let backfilled = results.iter().filter(|r| r.outcome == "backfilled").count();
     if json_out {
         println!(
             "{}",
@@ -669,6 +736,7 @@ fn print_results(results: &[ItemResult], json_out: bool) {
                 "locked": locked,
                 "skipped": skipped,
                 "refused": refused,
+                "backfilled": backfilled,
             })
         );
     } else {
@@ -676,6 +744,9 @@ fn print_results(results: &[ItemResult], json_out: bool) {
             println!("{} {}：{}", r.id, r.outcome, r.reason);
         }
         println!("锁定 {locked} 条，跳过 {skipped} 条，拒绝 {refused} 条");
+        if backfilled > 0 {
+            println!("补写引用 {backfilled} 条");
+        }
     }
 }
 
@@ -807,6 +878,13 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
     let lib_version = library_version(&index_bytes, images_bytes.as_deref());
 
     // 第一遍：只读决策（不写盘）。
+    // D103：image 检查用的入库字段向量（vectors.bin；模型/维度不符或损坏
+    // 按无向量处理——检查降级警告，不因此拒绝锁定）。
+    let vec_store = match vectors::read_store(dir) {
+        Ok(s) if s.model == emb::EMB_MODEL_ID && s.dim == emb::EMB_DIM => s,
+        Ok(s) if s.model.is_empty() && s.entries.is_empty() => s,
+        _ => VectorStore::default(),
+    };
     let placeholders = placeholders_of(&root);
     let mut decisions: Vec<(usize, Decision)> = Vec::new();
     for i in 0..gen_count {
@@ -822,7 +900,30 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                 continue;
             }
         }
-        let d = decide(entry, &placeholders, &p, &lib_version);
+        // D103：只有走到 image 检查的条目才 embed spec（一次批量调用）；
+        // 其余条目不花这次调用。
+        let kind = get_str(entry, "kind").unwrap_or("");
+        let status = get_str(entry, "status").unwrap_or("");
+        let locked = get_str(entry, "lock_ref").is_some_and(|s| !s.is_empty());
+        let spec_vecs = if kind == "image" && status == "library_hit" && !locked {
+            match entry.get(yaml_key("spec")).and_then(|v| v.as_mapping()) {
+                Some(spec) => {
+                    let fields = spec_fields_of(spec);
+                    embed_spec_fields(spec, &fields)
+                }
+                None => [None, None, None],
+            }
+        } else {
+            [None, None, None]
+        };
+        let d = decide(
+            entry,
+            &placeholders,
+            &p,
+            &lib_version,
+            &vec_store,
+            &spec_vecs,
+        );
         decisions.push((i, d));
     }
 
@@ -928,12 +1029,139 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                 });
             }
             Decision::Skipped { reason } => {
-                results.push(ItemResult {
-                    id: entry_id,
-                    kind,
-                    outcome: "skipped",
-                    reason,
-                });
+                // D104：已锁定条目再次 execute 时，若 content.yaml 里对应槽位
+                // 缺引用（被手删），补写引用；引用已在则仍跳过幂等；引用指另
+                // 一条目时跳过不覆盖（原则⑤：槽位只有一个主人，覆盖会毁另一条
+                // 锁）；冻结段跳过（D88 同款）；content.yaml 读不到时跳过并报清。
+                // 判定口径：以条目 lock_ref（非空）+ 锁记录仍在为准，不靠 reason 文本。
+                let entry_map = root
+                    .get("generators")
+                    .and_then(|v| v.as_sequence())
+                    .and_then(|s| s.get(i))
+                    .and_then(|v| v.as_mapping());
+                let entry_slot = entry_map
+                    .and_then(|m| get_str(m, "slot"))
+                    .unwrap_or("")
+                    .to_string();
+                let entry_locked = entry_map
+                    .and_then(|m| get_str(m, "lock_ref"))
+                    .is_some_and(|s| !s.is_empty());
+                if entry_locked && lock.entries.contains_key(&entry_id) {
+                    let frozen = (kind == "image" || kind == "video")
+                        && section_of_slot(&p, &entry_slot)
+                            .is_some_and(|sid| p.frozen.contains_key(&sid));
+                    if frozen {
+                        results.push(ItemResult {
+                            id: entry_id,
+                            kind,
+                            outcome: "skipped",
+                            reason: "已锁定：段落已冻结，引用不补写".to_string(),
+                        });
+                    } else {
+                        match &content_text {
+                            None => results.push(ItemResult {
+                                id: entry_id,
+                                kind,
+                                outcome: "skipped",
+                                reason: "已锁定：content.yaml 读不到，引用不补写".to_string(),
+                            }),
+                            Some(text) => {
+                                let beats = section_beats_of_slot(&p, &entry_slot);
+                                match read_slot_ref(text, &kind, &entry_slot, &beats) {
+                                    Ok(None) => match write_gen_ref(
+                                        text,
+                                        &kind,
+                                        &entry_slot,
+                                        &entry_id,
+                                        &beats,
+                                    ) {
+                                        Ok((new_text, replaced)) => {
+                                            if !replaced.is_empty() {
+                                                // 旧值记进条目 `replaced`（D88 同款；
+                                                // 已有 replaced 时合并，不丢旧记录）。
+                                                let entry = root
+                                                    .get_mut("generators")
+                                                    .and_then(|v| v.as_sequence_mut())
+                                                    .and_then(|s| s.get_mut(i))
+                                                    .and_then(|v| v.as_mapping_mut())
+                                                    .expect("已校验过条目是映射");
+                                                let mut rep = entry
+                                                    .get(yaml_key("replaced"))
+                                                    .and_then(|v| v.as_mapping())
+                                                    .cloned()
+                                                    .unwrap_or_default();
+                                                for (addr, old) in &replaced {
+                                                    rep.insert(
+                                                        yaml_key(addr),
+                                                        YamlValue::String(old.clone()),
+                                                    );
+                                                }
+                                                entry.insert(
+                                                    yaml_key("replaced"),
+                                                    YamlValue::Mapping(rep),
+                                                );
+                                                gens_changed = true;
+                                            }
+                                            content_text = Some(new_text);
+                                            content_changed = true;
+                                            results.push(ItemResult {
+                                                id: entry_id,
+                                                kind,
+                                                outcome: "backfilled",
+                                                reason: format!(
+                                                    "已锁定：引用已补写进 {entry_slot}"
+                                                ),
+                                            });
+                                        }
+                                        Err(e) => results.push(ItemResult {
+                                            id: entry_id,
+                                            kind,
+                                            outcome: "skipped",
+                                            reason: format!("已锁定：引用补写失败：{e}"),
+                                        }),
+                                    },
+                                    Ok(Some(other)) if other == entry_id => {
+                                        results.push(ItemResult {
+                                            id: entry_id,
+                                            kind,
+                                            outcome: "skipped",
+                                            reason: "已锁定，引用已在".to_string(),
+                                        });
+                                    }
+                                    Ok(Some(other)) => results.push(ItemResult {
+                                        id: entry_id,
+                                        kind,
+                                        outcome: "skipped",
+                                        reason: format!("已锁定：引用已指向 {other}，不覆盖"),
+                                    }),
+                                    Err(e) => results.push(ItemResult {
+                                        id: entry_id,
+                                        kind,
+                                        outcome: "skipped",
+                                        reason: format!(
+                                            "已锁定：槽位引用状态读不到（{e}），不补写"
+                                        ),
+                                    }),
+                                }
+                            }
+                        }
+                    }
+                } else if entry_locked {
+                    results.push(ItemResult {
+                        id: entry_id,
+                        kind,
+                        outcome: "skipped",
+                        reason: "已锁定：锁记录不在 locks/generate.lock.json，引用不补写"
+                            .to_string(),
+                    });
+                } else {
+                    results.push(ItemResult {
+                        id: entry_id,
+                        kind,
+                        outcome: "skipped",
+                        reason,
+                    });
+                }
             }
             Decision::Refused {
                 check,
@@ -1095,7 +1323,14 @@ mod tests {
             entry.insert(yaml_key(k), YamlValue::String(v.to_string()));
         }
         entry.insert(yaml_key("pick"), YamlValue::Number(1.into()));
-        let d = decide(&entry, &[], &p, "test");
+        let d = decide(
+            &entry,
+            &[],
+            &p,
+            "test",
+            &VectorStore::default(),
+            &[None, None, None],
+        );
         match d {
             Decision::Refused {
                 placeholder_reason, ..
