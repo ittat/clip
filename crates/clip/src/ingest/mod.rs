@@ -851,9 +851,10 @@ pub fn run_ingest(
 ///   `--force` 时重描述、重写行；
 /// - risk=unknown 的行照常入库（provenance 如实记），`lookup_images` 默认不返回
 ///   unknown（既有口径，不在本函数另设过滤）；
-/// - 向量不写：`clip embed`（`run_embed`）会把 vectors.bin 里非镜头键全清掉，
-///   现在写图片向量会被下一次 `clip embed` 静默删掉；且 `lookup_images` 是纯文本
-///   匹配（D93），向量写了也无人读。图片向量进 vectors.bin 另行定（见 D98 残留）。
+/// - 向量：写完 images.yaml 后调 `embed_fresh_items` 给新鲜图片算向量
+///   （D102：整描述一条 + 三字段各一条，见 `image_embed_items_for`；
+///   失败只记 warning，不中断整批，与视频钩子同款；无密钥时跳过）。
+///   `clip embed` 回填时图片与镜头同跑一次，不会清掉图片键。
 ///
 /// 错误分两类（与 `run_ingest` 同款）：`输入错误：…` 是用户给的东西有问题
 /// （空输入、非图片后缀、读不出宽高），其余是内部错误。
@@ -883,6 +884,7 @@ pub fn run_ingest_images(
     let mut used_vlm = false;
     let mut outcomes: Vec<serde_json::Value> = Vec::new();
     let mut reused: Vec<String> = Vec::new();
+    let mut fresh_ids: Vec<String> = Vec::new();
     let mut seen: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
     for file in files {
         if !seen.insert(file.clone()) {
@@ -1040,12 +1042,35 @@ pub fn run_ingest_images(
                 authorized: None,
             },
         );
+        fresh_ids.push(id.clone());
         existing.sources.insert(src_rel.clone(), hash);
         // provenance：复用旧行原样保留（D44），旧行缺失时才用 sidecar 行补。
         if !existing.provenance.contains_key(&src_rel) {
             existing.provenance.insert(src_rel.clone(), provenance);
         }
         outcomes.push(json!({"id": id, "src": src_rel, "reused": false, "vlm": vlm_used}));
+    }
+    // 向量（D102）：给本轮新鲜图片算向量（整描述 + 三字段），失败只 warning。
+    // 在写盘前算：analysis["emb"] 随本次写盘一起落，不另起一次写盘。
+    let mut fresh_items: BTreeMap<String, String> = BTreeMap::new();
+    for id in &fresh_ids {
+        if let Some(img) = images.get(id) {
+            for (k, t) in image_embed_items_for(id, img) {
+                fresh_items.insert(k, t);
+            }
+        }
+    }
+    if !fresh_items.is_empty()
+        && embed_fresh_items(
+            dir,
+            &fresh_items,
+            |key| vector_key_alive(key, &existing.shots, &images),
+            &mut warnings,
+        )
+    {
+        existing
+            .analysis
+            .insert("emb".to_string(), emb::EMB_MODEL_ID.to_string());
     }
     index::write_images(dir, &images)?;
     // analysis 的 vlm 键只在新调了 VLM 时才写（与 run_ingest 同款口径）。
@@ -1070,64 +1095,99 @@ pub fn run_ingest_images(
     }))
 }
 
-/// 哪些镜头要补向量（纯函数，供单测与 ingest 钩子、`run_embed` 共用）。
+/// 哪些条目要补向量（纯函数，供单测与 ingest 钩子、`run_embed` 共用）。
 /// 判定只看三样东西：描述文本（空描述跳过）、sidecar 模型 id、desc_hash。
 pub struct EmbedPlan {
-    /// 待算向量的镜头：(shot id, desc_text)，按 shot id 排序。
+    /// 待算向量的条目：(条目键, desc_text)，按键排序。
     pub to_embed: Vec<(String, String)>,
     /// 复用的条数（模型一致且哈希一致，`force` 时为 0）。
     pub reused: usize,
-    /// 跳过的镜头数（desc 为空，无文本可算）。
+    /// 跳过的条目数（desc 为空，无文本可算）。
     pub skipped: usize,
 }
 
 /// 补向量判定（纯函数，不调网络、不读写文件）：
 /// - desc_text 为空 → skipped（无文本可算，不是失败）；
 /// - `force` 为真 → 全重算（复用判定跳过）；
-/// - sidecar 模型 id 与当前模型一致、且该镜头的 desc_hash 一致、
+/// - sidecar 模型 id 与当前模型一致、且该条目的 desc_hash 一致、
 ///   且存量向量维度为 4096 → reused；
 /// - 其余 → to_embed（一次批量请求）。
-pub fn plan_embed(
-    shots: &BTreeMap<String, IndexShot>,
-    store: &VectorStore,
-    force: bool,
-) -> EmbedPlan {
+///
+/// `items` 是 (条目键, 文本) 列表，调用方保证按键排序、键不重复。
+pub fn plan_embed_items(items: &[(String, String)], store: &VectorStore, force: bool) -> EmbedPlan {
     let mut plan = EmbedPlan {
         to_embed: Vec::new(),
         reused: 0,
         skipped: 0,
     };
-    for shot in shots.values() {
-        let text = vectors::desc_text(&shot.desc);
+    for (key, text) in items {
         if text.is_empty() {
             plan.skipped += 1;
             continue;
         }
-        let hash = vectors::desc_hash(&text);
+        let hash = vectors::desc_hash(text);
         let reused = !force
             && store.model == emb::EMB_MODEL_ID
             && store
                 .entries
-                .get(&shot.id)
+                .get(key)
                 .is_some_and(|e| e.desc_hash == hash && e.vec.len() == emb::EMB_DIM);
         if reused {
             plan.reused += 1;
         } else {
-            plan.to_embed.push((shot.id.clone(), text));
+            plan.to_embed.push((key.clone(), text.clone()));
         }
     }
     plan
 }
 
-/// ingest 钩子：给本轮新鲜视频镜头算向量（`run_ingest` 步骤 8）。
+/// 图片的向量条目（D102，带 id）：整描述一条 + 每个非空字段一条。
+/// 键：`img:<id>`（整描述）与 `img:<id>#subject|#action|#environment`（单字段）。
+/// 文本：整描述走 `desc_text`（四字段顺序拼），单字段取字段原文。
+pub fn image_embed_items_for(id: &str, img: &IndexImage) -> Vec<(String, String)> {
+    let mut items = Vec::new();
+    let whole = vectors::desc_text(&img.desc);
+    if !whole.is_empty() {
+        items.push((id.to_string(), whole));
+    }
+    for (field, key) in [
+        ("主体", "subject"),
+        ("动作", "action"),
+        ("环境", "environment"),
+    ] {
+        if let Some(v) = img.desc.get(field) {
+            let v = v.trim();
+            if !v.is_empty() {
+                items.push((format!("{id}#{key}"), v.to_string()));
+            }
+        }
+    }
+    items
+}
+
+/// 向量库条目键是否还活着（D102）：`#` 前是条目 id——镜头键看 index shots，
+/// 图片键（含 `#field` 派生键）看 images.yaml；两边都没有就清掉。
+/// 派生键的主人是图片行（原则⑤），图片删了派生键一并清掉。
+pub fn vector_key_alive(
+    key: &str,
+    shots: &BTreeMap<String, IndexShot>,
+    images: &BTreeMap<String, IndexImage>,
+) -> bool {
+    let base = key.split('#').next().unwrap_or(key);
+    shots.contains_key(base) || images.contains_key(base)
+}
+
+/// ingest 钩子：给本轮新鲜条目算向量（`run_ingest` 步骤 8、`run_ingest_images`
+/// 同款）。`fresh_items` 是 (条目键, 文本) 映射（按键排序）；
+/// `keep` 判定 sidecar 里哪些键还活着（D102 清理口径）。
 /// 返回 true = 本轮向量库里已有当前模型的有效向量（新算或复用），
 /// 调用方据此写 `analysis["emb"]`。任何一步失败都只记 warning，
 /// 入库继续成功；无密钥时跳过并记 warning。
 /// 损坏的 sidecar 报 warning 后按空库重建（不静默丢：warning 写明原因）。
-fn embed_fresh_shots(
+fn embed_fresh_items(
     dir: &Path,
-    fresh_shots: &BTreeMap<String, IndexShot>,
-    all_shots: &BTreeMap<String, IndexShot>,
+    fresh_items: &BTreeMap<String, String>,
+    keep: impl Fn(&str) -> bool,
     warnings: &mut Vec<String>,
 ) -> bool {
     let mut store = match vectors::read_store(dir) {
@@ -1137,12 +1197,16 @@ fn embed_fresh_shots(
             VectorStore::default()
         }
     };
-    // sidecar 只挂 index 里存在的镜头：重跑替换掉的旧镜头向量一并清掉
-    //（原则⑤：镜头只有一个主人 index，sidecar 不能比它多出镜头）。
+    // sidecar 只挂还活着的条目：重跑替换掉的旧条目向量一并清掉
+    //（原则⑤：条目只有一个主人 index/images.yaml，sidecar 不能比它多出条目）。
     let before = store.entries.len();
-    store.entries.retain(|id, _| all_shots.contains_key(id));
+    store.entries.retain(|id, _| keep(id));
     let pruned = store.entries.len() != before;
-    let plan = plan_embed(fresh_shots, &store, false);
+    let items: Vec<(String, String)> = fresh_items
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let plan = plan_embed_items(&items, &store, false);
     if plan.to_embed.is_empty() {
         if pruned {
             if let Err(e) = vectors::write_store(dir, &store) {
@@ -1190,21 +1254,47 @@ fn embed_fresh_shots(
     true
 }
 
-/// 向量回填（`clip embed`）：读 index + sidecar，逐镜头复用判断
+/// 镜头版 `embed_fresh_items`（薄壳：`run_ingest` 步骤 8 用）。
+fn embed_fresh_shots(
+    dir: &Path,
+    fresh_shots: &BTreeMap<String, IndexShot>,
+    all_shots: &BTreeMap<String, IndexShot>,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let items: BTreeMap<String, String> = fresh_shots
+        .values()
+        .map(|shot| (shot.id.clone(), vectors::desc_text(&shot.desc)))
+        .collect();
+    embed_fresh_items(dir, &items, |id| all_shots.contains_key(id), warnings)
+}
+
+/// 向量回填（`clip embed`）：读 index + images.yaml + sidecar，逐条目复用判断
 /// （`force` 时全重算），一次批量 embed 缺失的，写 sidecar；
 /// index.yaml 只改 `analysis:` 那一行（合并 emb 键，不动其他行）。
+/// 镜头与图片同跑一次回填（D102）：图片整描述 + 三字段文本各为一条。
 /// embed 本身失败时返回 Err（回填就是它的主流程，不降级）；全部复用时
 /// 不调网络、不要求密钥。返回 {embedded, reused, skipped, model} 汇总。
 pub fn run_embed(dir: &Path, force: bool) -> Result<serde_json::Value, String> {
     let existing = index::read_existing(dir)?;
+    let images = index::read_images(dir)?;
     let mut store = vectors::read_store(dir)?;
-    // sidecar 只挂 index 里存在的镜头（与 ingest 钩子同一口径）。
+    // sidecar 只挂还活着的条目（D102：镜头看 index shots，图片看 images.yaml，
+    // `#field` 派生键的主人是图片行）。
     let before = store.entries.len();
     store
         .entries
-        .retain(|id, _| existing.shots.contains_key(id));
+        .retain(|id, _| vector_key_alive(id, &existing.shots, &images));
     let pruned = store.entries.len() != before;
-    let plan = plan_embed(&existing.shots, &store, force);
+    let mut items: Vec<(String, String)> = existing
+        .shots
+        .values()
+        .map(|shot| (shot.id.clone(), vectors::desc_text(&shot.desc)))
+        .collect();
+    for (id, img) in &images {
+        items.extend(image_embed_items_for(id, img));
+    }
+    items.sort();
+    let plan = plan_embed_items(&items, &store, force);
     let mut embedded = 0usize;
     if !plan.to_embed.is_empty() {
         let provider = emb::EmbProvider::from_env().map_err(|e| format!("输入错误：{e}"))?;
@@ -1806,10 +1896,17 @@ mod tests {
         }
     }
 
+    fn shot_items(shots: &BTreeMap<String, IndexShot>) -> Vec<(String, String)> {
+        shots
+            .values()
+            .map(|shot| (shot.id.clone(), vectors::desc_text(&shot.desc)))
+            .collect()
+    }
+
     #[test]
     fn plan_embed_reuses_matching_model_and_hash() {
         let shots = plan_shots();
-        let plan = plan_embed(&shots, &plan_store(), false);
+        let plan = plan_embed_items(&shot_items(&shots), &plan_store(), false);
         assert_eq!(plan.reused, 1, "模型与哈希一致就复用");
         assert!(plan.to_embed.is_empty());
         assert_eq!(plan.skipped, 1, "空 desc 的镜头跳过");
@@ -1825,7 +1922,7 @@ mod tests {
             .unwrap()
             .desc
             .insert("环境".to_string(), "室外".to_string());
-        let plan = plan_embed(&changed, &plan_store(), false);
+        let plan = plan_embed_items(&shot_items(&changed), &plan_store(), false);
         assert_eq!(plan.reused, 0);
         assert_eq!(plan.to_embed.len(), 1);
         assert_eq!(plan.to_embed[0].0, "shot:demo.1");
@@ -1833,18 +1930,124 @@ mod tests {
         // 模型换了 → 全重算。
         let mut other_model = plan_store();
         other_model.model = "openrouter/nvidia/nemotron-3.5-embed-8b:free".to_string();
-        let plan = plan_embed(&shots, &other_model, false);
+        let plan = plan_embed_items(&shot_items(&shots), &other_model, false);
         assert_eq!(plan.reused, 0);
         assert_eq!(plan.to_embed.len(), 1);
         // force → 全重算，哪怕哈希一致。
-        let plan = plan_embed(&shots, &plan_store(), true);
+        let plan = plan_embed_items(&shot_items(&shots), &plan_store(), true);
         assert_eq!(plan.reused, 0);
         assert_eq!(plan.to_embed.len(), 1);
         // 空库 → 全算。
-        let plan = plan_embed(&shots, &VectorStore::default(), false);
+        let plan = plan_embed_items(&shot_items(&shots), &VectorStore::default(), false);
         assert_eq!(plan.reused, 0);
         assert_eq!(plan.to_embed.len(), 1);
         assert_eq!(plan.skipped, 1);
+    }
+
+    #[test]
+    fn image_embed_items_for_builds_whole_and_field_keys() {
+        // D102：整描述一条 + 每个非空字段一条（键 `img:<id>` 与 `img:<id>#field`）。
+        let mut desc = BTreeMap::new();
+        desc.insert("景别".to_string(), "远".to_string());
+        desc.insert("主体".to_string(), "工厂".to_string());
+        desc.insert("动作".to_string(), "静止".to_string());
+        desc.insert("环境".to_string(), "黄昏".to_string());
+        let img = IndexImage {
+            src: "media/pixabay/factory.jpg".to_string(),
+            desc,
+            w: Some(1920),
+            h: Some(1080),
+            authorized: None,
+        };
+        let items = image_embed_items_for("img:factory", &img);
+        assert_eq!(items.len(), 4);
+        assert_eq!(
+            items[0],
+            (
+                "img:factory".to_string(),
+                "远，工厂，静止，黄昏".to_string()
+            )
+        );
+        assert_eq!(
+            items[1],
+            ("img:factory#subject".to_string(), "工厂".to_string())
+        );
+        assert_eq!(
+            items[2],
+            ("img:factory#action".to_string(), "静止".to_string())
+        );
+        assert_eq!(
+            items[3],
+            ("img:factory#environment".to_string(), "黄昏".to_string())
+        );
+        // 空字段不建条目（整描述只剩非空字段拼）。
+        let mut desc2 = BTreeMap::new();
+        desc2.insert("主体".to_string(), "工厂".to_string());
+        let img2 = IndexImage {
+            src: "x".to_string(),
+            desc: desc2,
+            w: None,
+            h: None,
+            authorized: None,
+        };
+        let items2 = image_embed_items_for("img:x", &img2);
+        assert_eq!(items2.len(), 2);
+        assert_eq!(items2[0], ("img:x".to_string(), "工厂".to_string()));
+        assert_eq!(items2[1], ("img:x#subject".to_string(), "工厂".to_string()));
+    }
+
+    #[test]
+    fn vector_key_alive_keeps_image_keys_and_drops_stale() {
+        // D102：`#field` 派生键的主人是图片行——图片在，派生键就活着。
+        let shots = plan_shots();
+        let mut images = BTreeMap::new();
+        images.insert(
+            "img:factory".to_string(),
+            IndexImage {
+                src: "media/pixabay/factory.jpg".to_string(),
+                desc: BTreeMap::new(),
+                w: None,
+                h: None,
+                authorized: None,
+            },
+        );
+        assert!(vector_key_alive("shot:demo.1", &shots, &images));
+        assert!(vector_key_alive("img:factory", &shots, &images));
+        assert!(vector_key_alive("img:factory#subject", &shots, &images));
+        assert!(vector_key_alive("img:factory#action", &shots, &images));
+        assert!(!vector_key_alive("shot:gone", &shots, &images));
+        assert!(!vector_key_alive("img:gone", &shots, &images));
+        assert!(!vector_key_alive("img:gone#subject", &shots, &images));
+        assert!(!vector_key_alive("foo", &shots, &images));
+    }
+
+    #[test]
+    fn plan_embed_items_reuses_image_entries_by_hash() {
+        // D102：镜头与图片同跑一次回填，复用判定只看模型 + 哈希，与键种类无关。
+        let mut store = plan_store();
+        store.entries.insert(
+            "img:factory".to_string(),
+            VectorEntry {
+                shot: "img:factory".to_string(),
+                desc_hash: vectors::desc_hash("远，工厂，静止，黄昏"),
+                vec: vec![0.0; emb::EMB_DIM],
+            },
+        );
+        let items = vec![
+            (
+                "shot:demo.1".to_string(),
+                "近，男子，说话，室内".to_string(),
+            ),
+            (
+                "img:factory".to_string(),
+                "远，工厂，静止，黄昏".to_string(),
+            ),
+            ("img:sea".to_string(), "远，海浪，拍打，海岸".to_string()),
+        ];
+        let plan = plan_embed_items(&items, &store, false);
+        assert_eq!(plan.reused, 2, "镜头与图片各复用一条");
+        assert_eq!(plan.to_embed.len(), 1);
+        assert_eq!(plan.to_embed[0].0, "img:sea");
     }
 
     #[test]

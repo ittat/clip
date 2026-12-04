@@ -222,13 +222,20 @@ fn execute_library_hit_end_to_end() {
         prov.get("content_id").is_none(),
         "无 content_id 时不带该字段"
     );
-    // check 记录：四字段全中，通过，阈值 300 写进去了（U20 已校准，D97）。
+    // check 记录：D103——测试环境无 Magpie 密钥，spec 向量算不出，
+    // 语义比对降级警告（verdict "warn"、各字段 null、总分 0），仍锁定；
+    // 阈值 650 写进去了（D103 已校准）。语义 Pass 路径由 generate_check.rs
+    // 的固定向量单测与 second live 覆盖。
     let check = &img["check"];
     assert_eq!(check["kind"], "image");
-    assert_eq!(check["verdict"], "pass");
-    assert_eq!(check["threshold_permille"], 300);
-    assert_eq!(check["total_permille"], 1000);
-    assert_eq!(check["subject_permille"], 1000);
+    assert_eq!(check["verdict"], "warn");
+    assert_eq!(check["threshold_permille"], 650);
+    assert_eq!(check["total_permille"], 0);
+    assert!(check["subject_permille"].is_null(), "{check}");
+    assert!(
+        check["note"].as_str().unwrap().contains("无语义向量"),
+        "{check}"
+    );
     assert_eq!(
         check["spec_fields"],
         serde_json::json!(["subject", "action", "environment", "framing"])
@@ -290,16 +297,18 @@ fn execute_one_sentence_spec_passes_when_subject_matches() {
     let id = p["id"].as_str().unwrap().to_string();
     commit(&dir, &id);
     let out = execute_ok(&dir, &[]);
-    // D100：一句话 spec 只比写了的字段——主体 1000‰ 通过，不再因
-    // 动作/环境未指定而恒降级；未指定字段记 null，不编 0 分。
+    // D100：一句话 spec 只比写了的字段——未指定字段记 null，不编 0 分。
+    // D103：测试环境无 Magpie 密钥，spec 向量算不出，语义比对降级警告、
+    // 仍锁定（verdict "warn"、总分 0）；语义 Pass 路径由 generate_check.rs
+    // 的固定向量单测与 second live 覆盖。
     assert!(out.contains("gen:img.S2.1 locked"), "{out}");
-    assert!(!out.contains("警告"), "{out}");
+    assert!(out.contains("警告"), "{out}");
     let lock = lock_file(&dir);
     let check = &lock["entries"]["gen:img.S2.1"]["check"];
-    assert_eq!(check["verdict"], "pass");
-    assert_eq!(check["threshold_permille"], 300);
-    assert_eq!(check["total_permille"], 1000);
-    assert_eq!(check["subject_permille"], 1000);
+    assert_eq!(check["verdict"], "warn");
+    assert_eq!(check["threshold_permille"], 650);
+    assert_eq!(check["total_permille"], 0);
+    assert!(check["subject_permille"].is_null(), "{check}");
     assert!(check["action_permille"].is_null(), "{check}");
     assert!(check["environment_permille"].is_null(), "{check}");
     // spec 只提供了 subject：check 里记明，供人分辨“未指定”与“不匹配”。
@@ -343,7 +352,7 @@ fn execute_image_framing_conflict_refused() {
     assert!(entry["lock_ref"].is_null(), "{gens}");
     assert_eq!(entry["check"]["verdict"], "refused");
     assert_eq!(entry["check"]["framing"], "conflict");
-    assert_eq!(entry["check"]["threshold_permille"], 300);
+    assert_eq!(entry["check"]["threshold_permille"], 650);
     let ph = placeholder(&gens, "gen:img.S2.1").expect("占位卡应还在");
     assert_eq!(
         ph["state"], "generating",
@@ -594,4 +603,81 @@ fn execute_no_generators_yaml_exits_zero() {
     assert!(!dir.join("locks/generate.lock.json").exists());
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(tmp_dir("no-gens")).ok();
+}
+
+#[test]
+fn execute_backfills_deleted_ref_for_locked_entry() {
+    // D104：已锁定条目再次 execute 时，content.yaml 里被手删的引用要补写；
+    // 补写后再次 execute 仍跳过幂等（引用已在）。
+    let dir = fresh_dir("backfill");
+    write_test_library(&dir);
+    let p = propose(
+        &dir,
+        "backfill",
+        &[gen_op(
+            "image",
+            serde_json::json!({"subject": "工厂", "action": "静止", "environment": "黄昏", "framing": "远景"}),
+            "S2.b1.visual[1]",
+        )],
+    );
+    let id = p["id"].as_str().unwrap().to_string();
+    commit(&dir, &id);
+    let out = execute_ok(&dir, &[]);
+    assert!(out.contains("gen:img.S2.1 locked"), "{out}");
+    let content = std::fs::read_to_string(dir.join("content.yaml")).unwrap();
+    assert!(content.contains("{gen: \"gen:img.S2.1\""), "{content}");
+    // 手删引用、恢复成原图片 id（模拟用户改回去了）。
+    let content = content.replace("{gen: \"gen:img.S2.1\"", "{image: img:factory");
+    std::fs::write(dir.join("content.yaml"), &content).unwrap();
+    let out2 = execute_ok(&dir, &[]);
+    assert!(out2.contains("gen:img.S2.1 backfilled"), "{out2}");
+    assert!(out2.contains("补写引用 1 条"), "{out2}");
+    let content = std::fs::read_to_string(dir.join("content.yaml")).unwrap();
+    assert!(content.contains("{gen: \"gen:img.S2.1\""), "{content}");
+    // 旧值照记进条目 replaced（D88 同款）。
+    let gens = generators(&dir);
+    let entry = gen_entry(&gens, "gen:img.S2.1");
+    assert_eq!(
+        entry["replaced"]["S2.b1.visual[1]"], "img:factory",
+        "{entry}"
+    );
+    // 第三次 execute：引用已在，仍跳过、不再补写。
+    let out3 = execute_ok(&dir, &[]);
+    assert!(out3.contains("gen:img.S2.1 skipped"), "{out3}");
+    assert!(out3.contains("引用已在"), "{out3}");
+    assert!(!out3.contains("补写引用"), "{out3}");
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(tmp_dir("backfill")).ok();
+}
+
+#[test]
+fn execute_does_not_overwrite_ref_pointing_at_other_entry() {
+    // D104：引用已在、但指向另一条目时跳过不覆盖（原则⑤：槽位只有一个主人）。
+    let dir = fresh_dir("backfill-other");
+    write_test_library(&dir);
+    let p = propose(
+        &dir,
+        "backfill-other",
+        &[gen_op(
+            "image",
+            serde_json::json!({"subject": "工厂", "action": "静止", "environment": "黄昏", "framing": "远景"}),
+            "S2.b1.visual[1]",
+        )],
+    );
+    let id = p["id"].as_str().unwrap().to_string();
+    commit(&dir, &id);
+    let out = execute_ok(&dir, &[]);
+    assert!(out.contains("gen:img.S2.1 locked"), "{out}");
+    let content = std::fs::read_to_string(dir.join("content.yaml")).unwrap();
+    let content = content.replace("gen: \"gen:img.S2.1\"", "gen: \"gen:vid.S9.9\"");
+    std::fs::write(dir.join("content.yaml"), &content).unwrap();
+    let out2 = execute_ok(&dir, &[]);
+    assert!(out2.contains("gen:img.S2.1 skipped"), "{out2}");
+    assert!(out2.contains("引用已指向 gen:vid.S9.9，不覆盖"), "{out2}");
+    assert!(!out2.contains("补写引用"), "{out2}");
+    let content = std::fs::read_to_string(dir.join("content.yaml")).unwrap();
+    assert!(content.contains("gen: \"gen:vid.S9.9\""), "{content}");
+    assert!(!content.contains("gen: \"gen:img.S2.1\""), "{content}");
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(tmp_dir("backfill-other")).ok();
 }

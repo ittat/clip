@@ -21,6 +21,94 @@ use std::collections::BTreeMap;
 use super::visual_target;
 use super::yedit::{format_map, parse_map, q, unquote, Doc};
 
+/// 只读：读 content.yaml 里某槽位现有的 `{gen:}` 引用（D104 补写判定用）。
+///
+/// - video/image：slot 形如 `S2.b1.visual[0]`。槽位写了 `gen:` → `Some(gen-id)`；
+///   只写了 `shot:`/`image:`（无引用）→ `None`；槽位缺失/不是行内写法 → `Err`。
+///   槽位同时写了 `shot:` 与 `gen:`（混写）时以 gen 为准：引用在，调用方按
+///   “已在”处理，不猜、不改。
+/// - music：slot 是段落 id，`section_beats` 给出该段落的节拍顺序。全部带 music 的
+///   节拍都写了同一个 gen → `Some(gen-id)`；一个都没写 → `None`；
+///   部分写了、或两个节拍写了不同的 gen（引用不一致）→ `Err`（不猜，调用方跳过报清）。
+/// - 其余 kind → `Err`。
+///
+/// 不改任何文本（纯读）。
+pub fn read_slot_ref(
+    content_text: &str,
+    kind: &str,
+    slot: &str,
+    section_beats: &[String],
+) -> Result<Option<String>, String> {
+    let d = Doc::parse(content_text);
+    match kind {
+        "video" | "image" => {
+            let (beat, idx) = visual_target(slot).ok_or_else(|| {
+                format!("slot `{slot}` 不是节拍 visual 槽位（应形如 S2.b1.visual[0]）")
+            })?;
+            let vi = d
+                .find(&["beats", beat, "visual"])
+                .ok_or_else(|| format!("content.yaml 里找不到 {beat} 的 visual"))?;
+            let j = *d
+                .items(vi)
+                .get(idx)
+                .ok_or_else(|| format!("{beat} 没有 visual[{idx}]"))?;
+            let m = parse_map(&d.item_value(j))
+                .ok_or_else(|| "槽位不是行内写法 {a: b}，请手动修改".to_string())?;
+            let has = |k: &str| m.iter().any(|(key, _)| unquote(key) == k);
+            if has("shot") && has("image") {
+                return Err("槽位同时写了 shot: 与 image:，只能写一个".to_string());
+            }
+            if let Some((_, v)) = m.iter().find(|(k, _)| unquote(k) == "gen") {
+                return Ok(Some(unquote(v)));
+            }
+            if has("shot") || has("image") {
+                return Ok(None);
+            }
+            Err("槽位须写 shot:、image: 或 gen: 之一".to_string())
+        }
+        "music" => {
+            let mut found: Option<String> = None;
+            let mut seen_none = false;
+            let mut any_music = false;
+            for beat in section_beats {
+                let Some(mi) = d.find(&["beats", beat.as_str(), "music"]) else {
+                    continue;
+                };
+                any_music = true;
+                let m = parse_map(&d.inline_value(mi).unwrap_or_default())
+                    .ok_or_else(|| format!("{beat} 的 music 不是行内写法 {{a: b}}，请手动修改"))?;
+                let gen = m
+                    .iter()
+                    .find(|(k, _)| unquote(k) == "gen")
+                    .map(|(_, v)| unquote(v));
+                match (&found, &gen) {
+                    (None, None) => seen_none = true,
+                    (None, Some(g)) => found = Some(g.clone()),
+                    (Some(_), None) => seen_none = true,
+                    (Some(f), Some(g)) if f == g => {}
+                    (Some(f), Some(g)) => {
+                        return Err(format!(
+                            "段落 {slot} 的 music 引用不一致：已有 {f} 与 {g} 两个 gen，请手动处理"
+                        ));
+                    }
+                }
+            }
+            if !any_music {
+                return Err(format!("段落 {slot} 里没有 music 槽位，引用无处读"));
+            }
+            if let Some(f) = &found {
+                if seen_none {
+                    return Err(format!(
+                        "段落 {slot} 的 music 引用不一致：部分节拍没写 gen、已有 {f}，请手动处理"
+                    ));
+                }
+            }
+            Ok(found)
+        }
+        _ => Err(format!("kind `{kind}` 没有 content.yaml 槽位可读引用")),
+    }
+}
+
 /// 把 `{gen: <gen-id>}` 引用写进 `content.yaml` 文本的对应槽位。
 ///
 /// `section_beats` 只在 music 时用：该段落的节拍 id 列表（structure 顺序）；
@@ -231,6 +319,42 @@ mod tests {
     music: {cue: M1, fit: bars}
     pause: {after: 0.6s, flex: 0.2s..1.0s}
 "#;
+
+    #[test]
+    fn read_slot_ref_visual_states() {
+        // D104：gen 在 → Some；只有 shot: → None；槽位缺失 → Err。
+        assert_eq!(
+            read_slot_ref(CONTENT, "video", "S2.b1.visual[1]", &[]).unwrap(),
+            None
+        );
+        let (with_gen, _) =
+            write_gen_ref(CONTENT, "video", "S2.b1.visual[1]", "gen:vid.S2.2", &[]).unwrap();
+        assert_eq!(
+            read_slot_ref(&with_gen, "video", "S2.b1.visual[1]", &[]).unwrap(),
+            Some("gen:vid.S2.2".to_string())
+        );
+        assert!(read_slot_ref(CONTENT, "video", "S2.b1.visual[5]", &[]).is_err());
+        assert!(read_slot_ref(CONTENT, "audio", "S2.b1.visual[1]", &[]).is_err());
+    }
+
+    #[test]
+    fn read_slot_ref_music_states() {
+        // D104：都没写 → None；都写了同一个 → Some；部分写了 → Err（不猜）。
+        let beats = ["S2.b1".to_string(), "S2.b2".to_string()];
+        assert_eq!(read_slot_ref(CONTENT, "music", "S2", &beats).unwrap(), None);
+        let (with_gen, _) = write_gen_ref(CONTENT, "music", "S2", "gen:mus.S2", &beats).unwrap();
+        assert_eq!(
+            read_slot_ref(&with_gen, "music", "S2", &beats).unwrap(),
+            Some("gen:mus.S2".to_string())
+        );
+        let partial = CONTENT.replace(
+            "  S2.b2:\n    voice: {narration: \"n:S2.2\", fit: rigid}\n    visual:\n      - {shot: \"shot:B.3\", role: b-roll, fit: fill}\n    music: {cue: M1, fit: bars}",
+            "  S2.b2:\n    voice: {narration: \"n:S2.2\", fit: rigid}\n    visual:\n      - {shot: \"shot:B.3\", role: b-roll, fit: fill}\n    music: {gen: \"gen:mus.S2\", fit: bars}",
+        );
+        assert!(read_slot_ref(&partial, "music", "S2", &beats).is_err());
+        // 段落里没有任何 music 槽位 → Err。
+        assert!(read_slot_ref(CONTENT, "music", "S1", &["S1.b1".to_string()]).is_err());
+    }
 
     #[test]
     fn visual_replaces_shot_in_place_and_keeps_rest() {

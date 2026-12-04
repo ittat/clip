@@ -18,7 +18,7 @@
 > - **待定①**：geo-base 接不接确定型生成插件（stage6-plan.md 决策表第 7 行，建议接）。
 > - **待定②**：样片题材沿不沿用 §15 混合解说片（stage6-plan.md 决策表第 6 行，题材待定）。
 >
-> 决策编号：D1–D101（每条写清原则依据）；未决：U5–U23（U1–U4、U13、U20、U22、U24 已定，见 §12）；验收：A1–A10（见 §10）。
+> 决策编号：D1–D105（每条写清原则依据）；未决：U5–U23（U1–U4、U13、U20、U22、U24 已定，见 §12）；验收：A1–A10（见 §10）。
 
 ## 1. 定位与推导链：为什么是“库优先”
 
@@ -439,7 +439,19 @@ generators.yaml 里的状态、由 execute 写，load 不写占位；`{gen:}` �
 - image 写引用：U24 已接线（D95），image 条目锁定成功后引用照常写进 visual 槽位（`write_gen_ref` 的 "image" 臂，与 "video" 同款行编辑）。
 - 槽位已不存在（Generate 之后槽位被删）：锁照常落（锁是对库条目的事实），引用跳过不写，reason 写明槽位不存在；不编造槽位。
 - 写盘：content.yaml 行编辑（core-collab 的 yedit Doc，行内注释与未改动的键原样保留；generators.yaml 是机器文件、整文件重写，两者口径不同是既有事实）；只在真写了引用时才写盘；写函数内自验——重读改后文本确认目标槽位确为该 gen id，否则报错不写盘；不重跑严格 load（工程里可能另有手写的未锁定引用，重跑会把别人的错算到本次头上）。
-- 幂等：已锁定条目再次 execute 时跳过（既有口径），不补写引用——引用被手删后需重新 Generate 或手写（残留，见 U4 残留）。
+- 幂等：已锁定条目再次 execute 时跳过；引用缺失时按 D104 补写（见下）。
+
+**D104——已锁定条目再次 execute 时缺引用补写（D88 残留收口，已定 2026-12-04）：**
+- 问题：已锁定条目再次 execute 时跳过、不补写引用——引用被手删后需重新 Generate 或手写（D88 既有残留，图片同款）。
+- 定案：execute 第二遍（写盘遍）对 decide 判为“已锁定”跳过的条目，读 content.yaml 槽位现状再定：
+  - 槽位无引用（只有 `shot:`/`image:`/`cue:`）→ 走 D88/D95 的 `write_gen_ref` 同款逻辑补写（`replaced` 照记：旧值是用户手写恢复的 id）；结果 outcome 记 `backfilled`（不是 `locked`，也不是 `skipped`），汇总行单列“补写引用 N 条”（JSON 同款 `backfilled` 计数）。
+  - 引用已在且指向本条目 → 仍跳过幂等（reason“已锁定，引用已在”）。
+  - 引用在但指向另一条目 → 跳过并报清“引用已指向 <other>，不覆盖”（原则⑤：槽位只有一个主人，覆盖会毁另一条锁）。
+  - 冻结段 → 跳过（D88 同款：冻结段归 L1 所有，不写）。
+  - content.yaml 读不到 → 跳过并报清；锁记录不在 `locks/generate.lock.json` 里 → 跳过并报清（不给指向不存在锁的引用补写，D85 的锁链口径）。
+- 判定口径：以条目 `lock_ref`（非空）+ 锁记录仍在为准，不靠 decide 的 reason 文本（reason 是给人看的文案，不是机器判据）。
+- 只读 helper：`gen_ref.rs` 新增 `read_slot_ref(content_text, kind, slot, section_beats) -> Result<Option<String>, String>`（纯读，不改文本）：video/image 读槽位行内映射的 `gen:`（有 → `Some(gen-id)`，只有 `shot:`/`image:` → `None`，槽位缺失/不是行内写法 → `Err`；混写 `shot:`+`gen:` 时以 gen 为准，引用在、调用方按“已在”处理）；music 读段落全部带 music 的节拍——都写了同一个 gen → `Some(gen-id)`，一个都没写 → `None`，部分写了或两个节拍写了不同的 gen（引用不一致）→ `Err`（不猜，调用方跳过报清）。music 需 `section_beats` 参数（引用按节拍存，不传节拍读不到）。
+- 原则⑤⑨：槽位只有一个主人，不覆盖；补写是把工程的记忆修回与锁一致的状态（锁是事实，引用是锁的落点），不是新意图。
 
 **D89——同槽位重复 Generate：新命中取代未锁定的旧条目（已定 2026-12-03）：**
 - Generate 时，同一 slot 已有未锁定（`lock_ref` 为 null）条目、且本次新条目是 library_hit：旧条目 `status` 改为 `superseded`，其占位卡从 placeholders 表删除；已锁定条目不动（它是历史，引用可能还在 content.yaml 里；执行新条目会覆盖引用，旧 gen id 记进 `replaced`）。
@@ -474,11 +486,20 @@ generators.yaml 里的状态、由 execute 写，load 不写占位；`{gen:}` �
 
 **D93——图片的召回与反向检查（U24 ④，已定 2026-12-03）：** 现状已够，不补：
 - 库查找：`lookup_images`（确定性文本匹配 + 硬过滤：authorized、risk unknown、景别明确冲突、缺描述），与 `recall()` 的 ShotView 路平行但不复用（U3 定案见 D94）。
-- 反向检查：D66/D67/D68 已实现（`compare_image_desc`，已校准阈值 300‰（U20，D97），execute 时跑；景别冲突拒绝，其余低于阈值降级警告）。
-- `clip find`：镜头专用，不返回图片（本 lane 不改；图片查找走 Generate 的 lib-image produce；如需统一查找另开 lane）。find 默认 clean/attribution 的口径在图片路同样适用——`lookup_images` 里 risk unknown 硬过滤（D32/D36 同款）。
-- 向量：图片向量尚未进 vectors.bin（Image 文档原话“将来由 embed 扩展填”）；`lookup_images` 是纯文本匹配，U24 不接向量召回（另开 lane）。
+- 反向检查：D66/D67/D68 已实现（`compare_image_desc`，已校准阈值 650‰（D103，U20 已结掉；D97 的 300‰ 是字符级 Levenshtein 分数的阈值，已作废），execute 时跑；景别冲突拒绝，其余低于阈值降级警告）。
+- `clip find`：已接图片候选（D105，见下），“镜头专用”口径作废。find 默认 clean/attribution 的口径在图片路同样适用——图片侧 risk unknown 默认过滤（D32/D36 同款）。
+- 向量：图片向量已进 vectors.bin（D102，见 §7.7）；`lookup_images` 仍是纯文本匹配（Generate 的 lib-image produce 用），向量召回走 `clip find`（D105）。
 
 **D94——U3 定案（图片库不复用 `recall()`，已定 2026-12-03）：** 静帧不进 `media/index.yaml` 的 shots 表（不造假镜头/假向量）；独立 `media/images.yaml`（描述四字段 + 尺寸 + 授权档）+ `media/vectors.bin` sidecar（键是图片 id，将来由 embed 填）+ provenance 表管风险。查找走独立的 `lookup_images`（确定性文本匹配），不走 `recall()` 的 ShotView/向量/时间/规则四路。原则⑤：图片库与镜头库是两个事实主人，各自有自己的索引与查找；原则③：描述一次入库永久复用（`lookup_images` 读 desc，不重新描述）。U3 结掉。
+
+**D105——`clip find` 返回图片候选（D93 残留收口，已定 2026-12-04）：**
+- 定案：`clip find` 除镜头外返回图片候选，与镜头候选同一列表。`lookup_images` 与 `recall()` 平行不复用是 D94 已定口径——find 侧图片召回是第三条独立路，不复用 `recall()`，也不动 `lookup_images`（Generate 的 lib-image produce 继续用它）。
+- 图片召回（两路，无时间/规则路——图片无时间线邻居）：向量路——整描述余弦 ≥ 0.55（`IMAGE_VECTOR_MIN`，= `TIER_HIGH_MIN`；校准见下）；实体路——查询归一化子串命中描述文本（`lookup_images` 同款 hay：主体/动作/环境/景别拼起来的归一化文本）。分数口径与镜头侧一致：有向量比对时 score 就是余弦（无论是否进了向量路），无向量比对时为 0.0；档位同款阈值（高 ≥0.55、中 ≥0.40）。
+- 合并排序：镜头与图片同一列表，按分数带交错合并——分数带（`floor(score / SCORE_BAND)`，与镜头侧 `score_band` 同款）高者在前；带相同则镜头在前（图片是补充材料）；各自内部顺序不变（镜头侧的原有排序一字不动）；截断 `n` 在合并后做（各自先截到 n 不影响合并后的 top n：落在各自第 n 位之后的元素进不了合并后的前 n 名）。
+- 风险口径与镜头侧一致：默认只返回 clean/attribution（D32/D36/D46 同款，unknown 默认不进；缺 provenance 行默认隐藏并 warning）；`authorized == Some(false)` 硬过滤（`--include-unknown` 永远不解除）；`--include-unknown` 语义与镜头侧一致。
+- 输出：JSON 候选加 `"kind": "shot" | "image"`；图片候选字段 image/desc/src/risk/source_platform/attribution，duration_s 为 null；人类文本以 `[图片]` 标记；查不到时文案改为“没有找到候选镜头或图片”。
+- 阈值校准（D105，2026-12-04，U20 同款语料）：整描述余弦——匹配 10 对 [0.836–0.936] 最低 0.836，跨事件 58 对最高 0.492、p50 0.418；≥0.55 时跨事件误召回 0/58、匹配召回 10/10；同事件不同镜头 0.688–0.884（同一事件，不是误判）。下限 0.55 取 `TIER_HIGH_MIN`（不另起一个数），落在间隙 (0.492, 0.836) 内。校准脚本与完整报告见 `~/workspace/clip-acceptance/u102-calibration/`（`u102-calibrate.py` + `CALIBRATION-REPORT.md`，与 D103 同一份报告）。
+- 原则①⑦：图片与镜头分数同是余弦、才可比（不可比的分数硬排一列是假排序）；图片是补充材料、带内镜头优先，是“镜头为主、图片为辅”的显式口径，不是默认。
 
 **D95——写侧衔接（U24 ⑤，已定 2026-12-03）：** execute 的 D88 写引用对 image 放开：`write_gen_ref` 加 "image" 臂，与 "video" 同款行编辑（旧键以槽位现有的为准：`shot:` 或 `image:` 原位换成 `gen:`，kind 只决定 gen 指向镜头还是图片）；冻结段 visual 整条跳过的口径对图片同样适用（decide() 的冻结检查本来就含 image）；`replaced` 记旧 shot id（与 video 同款）；rigid 槽位拒绝锁定（decide() 里查槽位 fit：image + rigid → Refused，理由写明“图片没有天然时长，fit: rigid 不适用，改 fit: fixed + len 或 fit: fill”——与冻结检查并列，锁定的最后一道门）。
 
@@ -500,7 +521,7 @@ generators.yaml 里的状态、由 execute 写，load 不写占位；`{gen:}` �
   D27 的出口检查读的就是这张表）。写盘走 core-store 的 `write_generate_lock`
   （仿 `write_tts_lock`）：`write_edited` 拒绝写 locks/，变更集绝不能写锁。
 - 反向检查接线（`generate_check.rs` 的纯函数）：image 按 D66/D67/D68 字段比对
-  （阈值用已校准 300‰（U20，D97），见 §8.3）；video 不新增检查（D70），只验条目仍在库里；
+  （阈值用已校准 650‰（D103），见 §8.3）；video 不新增检查（D70），只验条目仍在库里；
   music 节拍用 `check_music_beats`（所需小节数从 spec duration 下限推导），
   响度按 D63/D64 读入库存量分档（已校准常量 D96，见 §8.2）。
 - 检查不通过的分档：image `HardFilter`（景别明确冲突）与 music 节拍 `Rejected`
@@ -512,7 +533,8 @@ generators.yaml 里的状态、由 execute 写，load 不写占位；`{gen:}` �
   kind 的条目已不在库里时**拒绝锁定**，占位卡 state 改为 `stale_ref`、reason 写“库条目已删”
   （§5.2 漂移处理：占位卡 + 待决，编译不阻塞）；锁定时 provenance 缺行**拒绝锁定**
   （命中本应有 provenance 行，缺行是数据损坏，不编造快照）。
-- 确定性：全程不调网络、不读时钟、不写时间戳；锁记录里不含时间、路径以外的过程量。
+- 确定性：除 image 检查的 spec 向量外不调网络（D103：spec 字段向量在检查时一次批量
+  embed；无密钥/调用失败时向量记 None、检查降级警告，仍锁定）、不读时钟、不写时间戳；锁记录里不含时间、路径以外的过程量。
 - 退出码：全部条目处理完即退出 0（refused/skip 是记录在案的结果，不是错误，
   仿 find 的退出码 0 口径）；工程目录无效、generators.yaml 损坏等才按既有口径报错
   （format 2 / internal 3，仿 `resynth_cmd`/`find`）。没有 generators.yaml 的工程：
@@ -1147,10 +1169,29 @@ design.md §3.1 第 3 条写“只引用，不复制”，而 C-M1 已实现的 
   sources/provenance 进 index.yaml（读 existing、插 `sources[src]=hash` 与 provenance 行、调既有
   `write_index`；复用时旧 provenance 行原样保留，缺失才补，D44）。`risk=unknown` 的行照常入库
   （provenance 如实记），`lookup_images` 默认不返回 unknown（既有口径，不在本命令另设过滤）。
-- **向量明确不写**：`run_embed` 会把 vectors.bin 里非镜头键全清掉（只保留 `existing.shots` 里的 id），
-  现在写图片向量会被下一次 `clip embed` 静默删掉；且 `lookup_images` 是纯文本匹配（D93），向量写了也
-  无人读（原则②，死重不写）。图片向量进 vectors.bin 留到以后另开 lane（残留，见 U24）。
+- **向量（D102，见 §7.7）**：写完 images.yaml 后调 `embed_fresh_items` 给新鲜图片算向量
+  （整描述一条 + 三字段各一条；失败只记 warning，不中断整批，与视频钩子同款；无密钥时跳过）。
+  D98 初版“向量明确不写”的口径已作废（当时 `run_embed` 会清掉非镜头键，见 D102）。
   原则③：看是一次性成本——描述算一次永久缓存进 images.yaml，复用不再算。
+
+### 7.7 图片向量进 vectors.bin（D102）
+
+**D102——图片向量正式进 vectors.bin（D98 残留收口，已定 2026-12-04）：**
+- 问题：D98 定了向量明确不写，原因是 `run_embed` 会把 vectors.bin 里非镜头键全清掉，现在写会被下次
+  `clip embed` 静默删掉；且 `lookup_images` 纯文本匹配、向量无人读。
+- 定案：条目键放宽为条目 id——`shot:…`（镜头整描述）、`img:…`（图片整描述）、`img:…#subject|#action|#environment`
+  （图片单字段向量）。`VectorEntry.shot` 字段名保留（文件格式不变），文档注明存的是条目键。
+  模型/维度/哈希口径不变（Qwen3-Embedding-8B，4096 维，`desc_hash` 绑定文本；force 全重算）。
+- 清理口径：`run_embed` 与 `embed_fresh_shots` 的 retain 改为“键属于 index shots，或属于 images.yaml
+  图片（含 `#field` 派生键，其主人是图片行）”——图片删了派生键一并清掉（原则⑤：条目只有一个主人
+  index/images.yaml，sidecar 不能比它多出条目）。
+- 写入两路：`clip ingest-image` 写完 images.yaml 后调同一嵌入钩子（`embed_fresh_items` 泛化版）给新鲜
+  图片算向量（整描述一条 + 三字段各一条，见 `image_embed_items_for`；失败只 warning）；`clip embed`
+  回填时镜头与图片同跑一次（`plan_embed` 泛化为条目 (key, text) 列表 `plan_embed_items`），图片键不再被清掉。
+- 向量读方：`lookup_images` 仍是纯文本匹配（Generate 的 lib-image produce 用，不接向量）；向量召回
+  走 `clip find`（D105：整描述向量召回下限 0.55）与生图反向检查（D103：`img:<id>#field` 键供字段余弦）。
+  原则②③：向量是入库时一次性算好的缓存（原则③），检查与召回只读存量、零 token（原则②）；一个向量
+  两处读（find + 检查），不重复算。
 
 ## 8. 反向检查
 
@@ -1253,7 +1294,8 @@ design.md §3.1 第 3 条写“只引用，不复制”，而 C-M1 已实现的 
   新入库的条目已有响度字段，按 D96 分档。
 - **interim 阈值 500（已作废）**：生图比对的总分阈值曾用 interim 值 **500‰**（U20 未校准前的临时值，
   与 resynth 的 `ALIGN_MIN_PERMILLE = 500` 同量级）；2026-12-03 按真实图片库校准为 **300‰**（D97），
-  所用阈值写进锁记录的 check 里（`threshold_permille: 300`）。
+  2026-12-04 度量换成语义后重校准为 **650‰**（D103，D97 的 300‰ 作废）；
+  所用阈值写进锁记录的 check 里（`threshold_permille: 650`）。
 
 ### 8.3 生图：库图用入库描述比对，VLM 现场重写只留给生成槽位
 
@@ -1281,7 +1323,7 @@ spec 的主体对入库 `主体`、spec 的动作对入库 `动作`、spec 的�
 **D68（库图比对低于阈值：降级并注明理由，不硬过滤；景别明确冲突除外）**：总分低于阈值的库图不从候选里删除，
 只在排序里降级、理由写明哪一字段低了多少分（与 `c-m2-recall.md` D13/D14“已用降级、画质只 tiebreak”的
 同款做法）；但 `framing` 与入库 `景别` 明确冲突（超出相邻一档，C-M2 D29/D30 同款容差）时硬过滤。
-阈值已按真实图片库校准为 **300‰**（D97，未决 U20 已结掉），换描述模型重校准。原则⑧、①：描述是模型写的、
+阈值已按真实图片库校准为 **650‰**（D103，U20 已结掉；D97 的 300‰ 是字符级 Levenshtein 分数的阈值，已作废），换描述模型重校准。原则⑧、①：描述是模型写的、
 可能错，硬过滤会错杀正确答案；降级让人一眼看到为什么沉底；用户明确写出的景别是意图的一部分，冲突即不合法。
 
 **D100——一句话 spec 的 brief 展开缺口：不展开，只比已指定字段（已定 2026-12-03）：**
@@ -1298,8 +1340,29 @@ spec 的主体对入库 `主体`、spec 的动作对入库 `动作`、spec 的�
   （原则④⑦），不能靠模型临场判断；而一句话里没有的动作/环境，任何确定性程序都编不出来——展开等于
   编造用户没写的要求，再拿编出来的要求去降级，违背原则⑤（意图的主人是用户写出的 spec）和⑧
   （没写 ≠ 错写）。未指定与不匹配的区分保留：`spec_fields` 照常进锁记录 check，理由只提已指定的字段。
-- 残留：字符级 Levenshtein 看不懂同义词（U20 既有残留：live 实测“大火” vs “燃烧的车辆和浓烟”
-  主体 0‰——同义但无公共字符；须换语义度量另行定，阈值修不了）。
+- 残留：字符级 Levenshtein 看不懂同义词的度量局限已结（D103，见下：字段相似度改余弦，阈值重校准为 650‰）。
+
+**D103——字段相似度换成语义度量，阈值重校准为 650‰（U20 残留收口，已定 2026-12-04）：**
+- 问题：`compare_image_desc` 是字符级 Levenshtein，live 实测“大火” vs “燃烧的车辆和浓烟”主体 0‰，
+  同义词完全看不懂，阈值修不了（U20 既有残留；D97 的 300‰ 是按 Levenshtein 分数定的，换度量后不能沿用）。
+- 定案：字段相似度换成基于 embedding 的余弦相似度（复用 C-M2 的 Qwen3-Embedding-8B 向量与余弦口径，
+  `cosine_permille = round(cos × 1000)` clamp [0, 1000]）；总分仍是已指定字段相似度的最小值（D67/D100
+  不变）；函数保持纯函数，调用方传 spec 字段向量与入库字段向量（`FieldVecs`，按 subject/action/environment
+  顺序）；任一侧缺失 → 该字段 `None`（不参与总分，不编 0 分，与 D100 同款）；已指定字段无向量可比 →
+  Demote 警告“无语义向量可比”，仍锁定（D68 同款：降级不删除候选）。
+- 向量来源（原则③：入库时算好，检查零 token）：入库字段向量来自 vectors.bin 的 `img:<id>#field` 键
+  （D102，入库时算好）；spec 字段向量由 execute 时一次批量 embed（每条 image 条目至多一次调用）；
+  无密钥/调用失败 → spec 向量全 None → Demote。
+- 阈值 **650‰**（D97 的 300‰ 作废）：校准样本与 U20 同款语料（A7 样片 5 镜头 + C-M1 验收库 + U24 两张真帧，
+  匹配 10 对、跨事件不匹配 58 对），在 second 上调 Magpie embeddings（`openrouter/qwen/qwen3-embedding-8b`）
+  实测 160 条文本、4096 维。字段总分（3 字段余弦的最小值）：匹配 10 对 [0.77, 0.78, 0.78, 0.8, 0.848,
+  0.863, 0.898, 0.906, 0.928, 1.0] 最低 0.77；跨事件不匹配 58 对最高 0.545、p50 0.461、p90 0.512；
+  同事件不同镜头（同一场火不同机位）最高 0.928——是同一事件、不是误判。阈值扫描 0.55/0.60/0.65/0.70/0.75
+  均匹配通过 10/10、跨事件误通过 0/58；650 落在间隙 (0.545, 0.77) 正中。旧度量下 3 对匹配失败
+  （0、166、166）在新度量下全部通过（同义词对余弦 [0.88, 0.86, 0.88] → 860‰）。
+  校准脚本与完整报告见 `~/workspace/clip-acceptance/u102-calibration/`（`u102-calibrate.py` +
+  `CALIBRATION-REPORT.md`）。换描述模型重校准（D68/D97 同款口径保留）。
+- 原则①⑦：度量局限说清、不拿阈值冒充语义理解（D97 的教训）；阈值是确定的、可复现的数（校准分布在案）。
 
 **D97（生图比对阈值校准值，U20 已定 2026-12-03）**：阈值 **300‰**（interim 500‰ 作废）。
 样本：真实 VLM 描述 20+ 条（A7 样片 5 个镜头 + C-M1 验收库 15+ 个镜头 + U24 两张真帧）；
@@ -1310,11 +1373,11 @@ i≠j），其中跨事件 58 对**全部恰好为 0**，同事件 32 对分布 
 300 落在平台区（166, 400] 正中——该区间内匹配通过率与跨事件误通过率都不变，300 取整、居中。
 阈值只管降级线（D68：低于阈值降级注明理由，不删除候选；景别明确冲突另走硬过滤），写进锁记录 check
 （`threshold_permille: 300`）。
-残留（阈值修不了，记下不硬编）：① 3 对匹配失败（0、166、166）是字符级 Levenshtein 看不懂同义词
-（“着火的楼” vs “燃烧的建筑物”、“撞坏了停着不动” vs “车头损毁静止”）的度量局限，要修须换语义度量，
-另行定；② 一句话 spec（只写 subject）时 action/environment 空串比对得 0，总分恒 0、恒降级
-（U24 live 已见），与阈值无关——D67 注记要求调用方先把一句话 spec 展开成四字段 brief，但 execute
-现未展开，只记 `spec_fields` 区分“未指定”与“不匹配”，属设计缺口，另行定。
+**作废（2026-12-04，D103）**：300‰ 是字符级 Levenshtein 分数的阈值，度量换成余弦后不能沿用；
+本段只留档（校准方法与样本仍有效，数值已换成 D103 的 650‰）。原残留均已结：① 3 对匹配失败
+（0、166、166）是字符级 Levenshtein 看不懂同义词（“着火的楼” vs “燃烧的建筑物”、“撞坏了停着不动”
+vs “车头损毁静止”）的度量局限，已由 D103 的语义度量结掉；② 一句话 spec（只写 subject）时
+action/environment 空串比对得 0、总分恒 0 恒降级，已由 D100 结掉（不展开，只比已指定字段）。
 校准脚本与完整报告见 `~/workspace/clip-acceptance/u13-u20-calibration/`（`u20-calibrate.py` +
 `CALIBRATION-REPORT.md`）。原则⑦（阈值是确定的、可复现的数）、①（度量局限说清，不拿阈值冒充语义理解）。
 
@@ -1452,7 +1515,7 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
     再跑反向检查，输出检查记录。VLM live 调用**不进**本验收（C-M3 库优先阶段 D69 的现场重写未实现；
     检查用的是入库时已存的描述）。
   - 断言：检查记录含四字段逐项比对结果（景别等值与否、三字段各自的 `similarity_permille`、总分=最小值）、
-    阈值（已校准 300‰，D97）与结论（通过/降级/硬过滤）；低于阈值的图在候选里降级且理由写明低了哪一字段（D68）。
+    阈值（已校准 650‰，D103）与结论（通过/降级/硬过滤）；低于阈值的图在候选里降级且理由写明低了哪一字段（D68）。
   - 通过标准：检查记录字段齐全、数值可复现（同一输入两次跑同一结果）；降级行为与理由一致。
 - **A5：已锁定的素材换服务商不被覆盖**
   - 怎么测：夹具工程先锁一份 TTS（`locks/tts.lock.json` 有条目、音频在 `gen/`）与一份库查找锁定的素材
@@ -1507,7 +1570,18 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | `music_beat_shortage_rejected_from_slot` | 反向检查音乐分支：小节数不够的音乐拒绝进入该槽位候选，理由写明需/实有小节数（**已存在**，`generate_check.rs`） |
 | `music_loudness_correctable_warns` | 反向检查音乐分支：响度可纠正偏离时警告并给出建议 `level`，不拒绝；已校准常量（D96）+ 真实值断言（vibe-bgm -13.08 LUFS → 建议 level -3dB，yangguan -23.52 LUFS → 通过）（2026-12-03 U13 校准后更新，`generate_check.rs`） |
 | `music_loudness_uncorrectable_rejected` | 反向检查音乐分支：响度落入不可纠正区间时拒绝进入候选（已校准常量 D96；另含未测量记 NotMeasured、数字静音 -inf 记 NotMeasured 的断言；真实最高真峰 +0.34 dBTP 不拒绝的校准点）（2026-12-03 U13 校准后更新，`generate_check.rs`） |
-| `image_check_threshold_calibrated_300` | 反向检查生图分支：阈值 300‰（D97）——同义改写总分 500 通过、跨事件不匹配总分 0 降级、度量局限（同义改写动作 0‰）记为残留（2026-12-03 U20 校准新增，`generate_check.rs`） |
+| `image_check_threshold_calibrated_650_semantic` | 反向检查生图分支：阈值 650‰（D103，语义度量）——同义改写总分 930 通过、跨事件不匹配总分 450 降级、同义词对（旧 Levenshtein 0‰）总分 860 通过（2026-12-03 U20 校准新增为 `image_check_threshold_calibrated_300`，2026-12-04 D103 改名并翻转：度量换成余弦、阈值重校准为 650‰，`generate_check.rs`） |
+| `cosine_permille_maps_cosine_to_permille` | 反向检查生图分支：余弦 → permille 的映射（1.0→1000、0.65→650、0.0→0、负值 clamp 0、0.1234→123）（2026-12-04 D103 新增，`generate_check.rs`） |
+| `image_embed_items_for_builds_whole_and_field_keys` | D102：图片向量条目——整描述一条 + 每个非空字段一条（键 `img:<id>` 与 `img:<id>#field`）；空字段不建条目（2026-12-04 新增，`ingest/mod.rs`） |
+| `vector_key_alive_keeps_image_keys_and_drops_stale` | D102：清理判定——图片在则整描述键与 `#field` 派生键都活着；主人不在的镜头/图片/`#field` 键都清掉（2026-12-04 新增，`ingest/mod.rs`） |
+| `plan_embed_items_reuses_image_entries_by_hash` | D102：镜头与图片同跑一次回填，复用判定只看模型 + 哈希，与键种类无关（2026-12-04 新增，`ingest/mod.rs`） |
+| `read_slot_ref_visual_states` | D104：`read_slot_ref` visual 三态——gen 在 → `Some`、只有 `shot:` → `None`、槽位缺失 → `Err`（2026-12-04 新增，`core-collab/gen_ref.rs`） |
+| `read_slot_ref_music_states` | D104：`read_slot_ref` music 三态——都没写 → `None`、都写了同一个 → `Some`、部分写了 → `Err`（不猜）；段落里没有任何 music 槽位 → `Err`（2026-12-04 新增） |
+| `find_returns_image_via_entity_route_without_vectors` | D105：无查询向量时实体路召回图片（查询子串命中描述）；`kind` 为 image、tier 为 None、分数 0.0；向量表读整描述向量（`img:` 键）（2026-12-04 新增，`tools.rs`） |
+| `find_returns_image_via_vector_route_above_threshold` | D105：整描述余弦 0.9 ≥ 0.55，进向量路、高档；0.3 的不进；未授权的即使命中也不出现（2026-12-04 新增，`tools.rs`） |
+| `find_image_unknown_hidden_by_default_and_shown_with_flag` | D105/D46：缺 provenance 行的图片默认隐藏并 warning；`--include-unknown` 放行（2026-12-04 新增，`tools.rs`） |
+| `find_image_authorized_false_never_returned` | D105：`authorized == Some(false)` 硬过滤，`--include-unknown` 也不解除（2026-12-04 新增，`tools.rs`） |
+| `merge_find_candidates_interleaves_by_band_shot_first_on_tie` | D105：分数带高者在前；带相同则镜头在前；截断在合并后；n=0 → 空（2026-12-04 新增，`tools.rs`） |
 | `attach_loudness_measures_and_stores_lufs` | U13 入库：`attach_loudness` 对真实 wav 量出响度并写进草稿；数字静音测不出（-inf）时草稿保持 None、不拦入库；无 ffmpeg 时跳过（2026-12-03 U13 新增，`ingest/music.rs`） |
 | `music_loudness_round_trips` | U13 落盘：响度字段随 music 行落盘、读回（一位小数）；无响度字段的旧库行不写字段、逐字节不变（2026-12-03 U13 新增，`ingest/index.rs`） |
 | `chart_data_mismatch_rejected` | 反向检查图表分支：回执数据与 spec 任一值不等即拒绝入库并报错（**已存在**，`generate_check.rs`） |
@@ -1588,8 +1662,8 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | `generate_library_miss_end_to_end` | 三种 kind 查不到时 CLI 输出“库里没有”+ 已搜条数，退出码为“未找到”而非错误（A2 的 CLI 级） |
 | `generate_dry_run_library_zero_end_to_end` | dry-run 输出里三项库查找成本为零（A3 的 CLI 级） |
 | `generate_locked_asset_survives_provider_change_cli` | 换服务商配置后重跑，锁文件与产物哈希不变（A5 的 CLI 级） |
-| `execute_library_hit_end_to_end` | 执行命令：库命中 → execute → 锁落盘 → lock_ref 非 null → 占位卡已删；锁记录字段齐全（U22 字段表、check 含已校准阈值 300、音乐响度 Incomplete 不阻塞锁定）（2026-12-02 执行命令 lane 新增，2026-12-03 阈值 500→300，`execute_cli.rs`） |
-| `execute_one_sentence_spec_passes_when_subject_matches` | 执行命令：一句话 spec（只写 subject）主体匹配 → 通过、无警告、动作/环境为 null、spec_fields `["subject"]`（2026-12-02 执行命令 lane 新增；2026-12-03 打包 lane D100 改名并翻转：原 `execute_one_sentence_spec_demotes_but_locks` 的“恒降级”是 D67 展开缺口） |
+| `execute_library_hit_end_to_end` | 执行命令：库命中 → execute → 锁落盘 → lock_ref 非 null → 占位卡已删；锁记录字段齐全（U22 字段表、check 含已校准阈值 650、音乐响度 Incomplete 不阻塞锁定）（2026-12-02 执行命令 lane 新增，2026-12-03 阈值 500→300，2026-12-04 阈值 300→650（D103 语义度量）、无密钥时 image 检查降级警告仍锁定，`execute_cli.rs`） |
+| `execute_one_sentence_spec_passes_when_subject_matches` | 执行命令：一句话 spec（只写 subject）只比写了的字段、未指定字段为 null、spec_fields `["subject"]`；D103：测试环境无密钥，语义比对降级警告、仍锁定（verdict 为 warn、总分 0）；语义 Pass 路径由 `generate_check.rs` 固定向量单测与 second live 覆盖（2026-12-02 执行命令 lane 新增；2026-12-03 打包 lane D100 改名并翻转：原 `execute_one_sentence_spec_demotes_but_locks` 的“恒降级”是 D67 展开缺口；2026-12-04 D103 改断言） |
 | `execute_image_framing_conflict_refused` | 执行命令：景别冲突拒绝锁定（commit 后库描述漂移）；不写锁、占位卡 reason 更新、条目存 check、lock_ref 保持 null；再次执行同一结果、文件不再重复写（2026-12-02 执行命令 lane 新增） |
 | `execute_music_beat_shortage_refused` | 执行命令：节拍不够拒绝锁定（M1 first_bar 2s 的库：propose 按总长命中，execute 按小节数拒绝；first_bar=0 时该缺口走不到）；占位卡 reason 更新（2026-12-02 执行命令 lane 新增） |
 | `execute_library_miss_skipped_and_file_untouched` | 执行命令：miss 项跳过（lock_ref 保持 null、文件一字节不动、不建锁文件）；`--json` 输出同款 JSON（2026-12-02 执行命令 lane 新增） |
@@ -1615,7 +1689,13 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | `music_over_loud_refused` | U13/D96：-2.0 LUFS（比目标高 14 dB > 可补 12 dB）→ 拒绝锁定，不写锁、占位卡留着（2026-12-03 U13 新增） |
 | `music_near_silent_refused` | U13/D96：-65.0 LUFS（低于静音下限 -60 LUFS）→ 拒绝锁定（2026-12-03 U13 新增） |
 | `music_true_peak_refused` | U13/D96：真峰 +1.5 dBTP（高于上限 +1.0 dBTP）→ 拒绝锁定（2026-12-03 U13 新增） |
-| `image_total_333_passes_at_calibrated_threshold` | U20/D97：总分 333‰（在 300 与 interim 500 之间，commit 后改描述漂移出来）→ 校准后通过；check 含 `threshold_permille: 300`（2026-12-03 U20 新增） |
+| `image_total_333_passes_at_calibrated_threshold` | U20/D97→D103：阈值 650‰（D103 已校准）；测试环境无密钥，spec 向量算不出，spec 主体“工厂” vs 漂移后的入库主体“废弃的工厂区”降级警告、仍锁定，check 含 `threshold_permille: 650`；近似命中在 650 下通过由固定向量单测与 live 覆盖（2026-12-03 U20 新增；2026-12-04 D103 改断言） |
+| `execute_backfills_deleted_ref_for_locked_entry` | D104：已锁定条目再次 execute 时被手删的引用补写（outcome `backfilled`、汇总“补写引用 1 条”、`replaced` 记旧图片 id）；第三次 execute 引用已在、仍跳过、不再补写（2026-12-04 新增，`execute_cli.rs`） |
+| `execute_does_not_overwrite_ref_pointing_at_other_entry` | D104：引用已在、但指向另一条目时跳过不覆盖（原则⑤），content.yaml 里的另一条引用原样保留（2026-12-04 新增，`execute_cli.rs`） |
+| `embed_keeps_image_keys_and_prunes_stale` | D102：`clip embed` 不清图片键（整描述 + `#field` 派生键都保留），只清主人已不在的 stale 键（镜头与图片同款）；全部复用时不调网络、不要求密钥（2026-12-04 新增，`embed_cli.rs`） |
+| `ingest_image_without_key_writes_yaml_but_no_vectors` | D102：无密钥时 ingest-image 照常写 images.yaml、向量留空、不中断入库；`--no-vlm` 时描述为空、没有可 embed 的文本，故不建 vectors.bin（有描述文本但无密钥时的 warning 路径需 live VLM，second live 覆盖）（2026-12-04 新增，`embed_cli.rs`） |
+| `find_cli_returns_image_via_entity_route` | D105：无密钥时实体路召回图片；人类文本以 `[图片]` 标记；JSON 候选 `kind=image`、`duration_s` 为 null、带 `src`（2026-12-04 新增，`find_cli.rs`） |
+| `find_cli_image_unknown_filtered_by_default` | D105/D46：缺 provenance 行的图片默认不返回并 warning；`--include-unknown` 放行（2026-12-04 新增，`find_cli.rs`） |
 | `discard_unlocked_removes_placeholder` / `discard_locked_refused_and_files_untouched` / `discard_twice_is_idempotent` / `discard_missing_entry_exits_two` / `discard_last_placeholder_unblocks_export` | 打包 lane D101：丢弃未锁定删占位卡、已锁定拒绝退出 1 且文件不变、两次丢弃幂等、缺条目退出 2、丢弃最后一张占位卡后 D27 出口放行、导出成功（2026-12-03 新增，`discard_cli.rs`） |
 | `swap_on_gen_slot_rejected` / `swap_on_image_slot_rejected` / `swap_on_shot_slot_passes` | 打包 lane D99：gen 槽位 / 图片槽位 Swap 拒绝、shot 槽位对照通过（2026-12-03 新增，`swap_cli.rs`；`clip propose --json` 的拒绝走 stdout JSON） |
 | `ingest_image_writes_row_and_provenance` / `ingest_image_rejects_non_image` / `ingest_image_same_name_different_content_renames` | 打包 lane D98：写 images.yaml 行 + provenance 行、复用不重复建行、非图片退出 2、同名不同内容改名入库（2026-12-03 新增，`ingest_image_cli.rs`；`--no-vlm` 走确定性路径，VLM 真调用只在 live 验收跑） |
@@ -1657,7 +1737,7 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
   一条解析路径，冻结段 load 也要走它（原则⑦）；冻结文件本身已保证画面不改，不另设冻结专用分支。
   §5.2 原文“条目被删 → 占位卡 + 待决项，编译不阻塞”与本 lane 的“load 阶段拒绝”看似冲突，实为两条口径：
   前者是 execute 发现删除时写 `stale_ref` 占位卡的处置（见 §6.1），后者是编译入口遇到已删的锁定引用时
-  的诚实拒绝。写侧已结（2026-12-03，D88/D89）：引用由 execute 在锁定成功时写进 content.yaml（Generate 当场写行不通：未锁定引用 load 即拒绝，见 D88）；同槽位重复 Generate 时新命中取代未锁定旧条目（D89）；旧 shot/cue 记进条目 `replaced`。残留：已锁定条目再次 execute 时跳过、不补写引用——引用被手删后需重新 Generate 或手写。“取消 Generate / 丢弃条目”正式命令已接（2026-12-03，D101：`clip discard`，见 §4.4）。D27 的导出阻塞 hook 不在本 lane（见 D27 残留）。
+  的诚实拒绝。写侧已结（2026-12-03，D88/D89）：引用由 execute 在锁定成功时写进 content.yaml（Generate 当场写行不通：未锁定引用 load 即拒绝，见 D88）；同槽位重复 Generate 时新命中取代未锁定旧条目（D89）；旧 shot/cue 记进条目 `replaced`。残留已结（2026-12-04，D104，见 §4.4）：已锁定条目再次 execute 时，content.yaml 里对应槽位缺引用（被手删）时补写；引用已在则仍跳过幂等；引用指另一条目时跳过不覆盖；冻结段跳过。“取消 Generate / 丢弃条目”正式命令已接（2026-12-03，D101：`clip discard`，见 §4.4）。D27 的导出阻塞 hook 不在本 lane（见 D27 残留）。
 - **U24（图片条目怎么进 visual 槽位 / 图片进时间线，已定 2026-12-03，见 D90–D95）：** visual 槽位仍走
   `Visual`，`shot` 改为可空 + 另存 `image: Option<ImageId>`，三选一（`shot:` / `image:` / `{gen:}`）；`{gen:}`
   按锁记录 `entry_ref` 前缀分辨图片还是视频。图片时长：`fit: fill`/`bars` 走求解器新 kind `VisualKind::Still`
@@ -1665,8 +1745,8 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
   `fit: rigid` 拒绝；只有 fill 图片、无旁白、无视频、无 fixed 的节拍 load 时拒绝（时长无人定）。编译：assemble
   图片分支（src 取图片 src，src_in = 0，src_len = rec_len，跳过可剪点与 shortfall）；`Clip` 补 `image` 字段；
   OTIO 不改（通用 Clip 形状）；冻结比对另建 `image_of_clip`，警告码与视频同一对。反向检查与库查找现状已够（D66–D68、
-  `lookup_images`），U24 不补；`clip find` 镜头专用，不返回图片；图片向量尚未进 vectors.bin
-  （D98 已定：`run_embed` 会清掉非镜头键，留到以后另开 lane）。图片 VLM 入库命令已接
+  `lookup_images`），U24 不补；`clip find` 已返回图片候选（2026-12-04，D105，见 §4.4）；图片向量已进 vectors.bin
+  （2026-12-04，D102，见 §7.7）。图片 VLM 入库命令已接
   （2026-12-03，D98：`clip ingest-image`，见 §7.6）。
 - **U5（Lyria 3 Pro 的 SynthID 不可闻水印与成片“不带 AI 标识”口径的关系）**：调研文档只确认了
   “每条音轨带不可闻 SynthID 水印”；Veo 3.1 的可见水印已被调研明确标为“与用户成片不带 AI 标识的口径冲突，
@@ -1710,10 +1790,10 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
   约束的是层与层之间的引用（同节第 61 行“上层只引用语义单位，不写时间码”）；ingest 把文件复制进
   `media/` 是媒体入库的做法。两者是否冲突、§3.1 是否要修订，由 parent 定，不在本文硬编。
   D24（锁引用）的原则依据是⑤，不依赖 §3.1 的解读。
-- **U20（生图比对阈值，已定 2026-12-03，见 D97）**：阈值 **300‰**（interim 500‰ 作废）。
-  样本：真实 VLM 描述 20+ 条，匹配 10 对总分 [0, 166, 166, 400, 428, 500, 545, 555, 571, 1000]，
-  跨事件不匹配 58 对全部恰好 0；阈值 300 时匹配通过 7/10、跨事件误通过 0/58，落在平台区（166, 400] 正中。
-  换描述模型重校准。残留：字符级 Levenshtein 看不懂同义词（3 对匹配失败），须换语义度量才解；
+- **U20（生图比对阈值，已定 2026-12-03，见 D97；2026-12-04 度量换成语义，见 D103）**：阈值 **650‰**
+  （D97 的 300‰ 是字符级 Levenshtein 分数的阈值，已作废）。校准：字段总分（3 字段余弦的最小值）匹配 10 对
+  最低 0.77、跨事件不匹配 58 对最高 0.545，650 落在间隙 (0.545, 0.77) 正中，匹配通过 10/10、跨事件误通过 0/58。
+  换描述模型重校准。残留已结：字符级 Levenshtein 看不懂同义词（3 对匹配失败）已由 D103 的语义度量结掉；
   一句话 spec 恒降级是 brief 展开缺口（D67 注记），已定见 D100（2026-12-03：不展开，只比已指定字段）。
 - **U21（C-M1 音乐置信度 1.5 的重校准）**：C-M1 遗留（白噪声约 1.01–1.04、真实 BGM 1.58，余量不大），
   C-M3 不改它；更多真实曲目校准后另行定。
@@ -1752,7 +1832,7 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 4. **§3.2 工程目录加一行**（U4，2026-12-02）：`locks/generate.lock.json`——`clip execute`
    写的生成锁文件，`load()` 读它解析 `{gen:}` 引用（只读不写；写锁仍是 execute 的事）。
 
-## 附：决策编号一览（D1–D101）
+## 附：决策编号一览（D1–D105）
 
 | 编号 | 决策（一句话） | 原则依据 |
 |---|---|---|
@@ -1852,11 +1932,15 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | D94 | 图片库不复用 `recall()`：独立 images.yaml + vectors.bin sidecar + provenance 表 | ⑤、§4.4 |
 | D95 | execute 的 D88 写引用对 image 放开：`write_gen_ref` 加 "image" 臂 | ⑤、§4.4 |
 | D96 | 音乐响度校准值：目标 -16.0 LUFS、可补 12 dB、静音下限 -60.0 LUFS、削波上限 +1.0 dBTP | §8.2 |
-| D97 | 生图比对阈值 300‰（interim 500‰ 作废） | §8.3 |
-| D98 | `clip ingest-image`：图片正式入库命令，VLM 单图一次写四字段描述进 images.yaml；向量明确不写 | ②、③、⑤、§7.6 |
+| D97 | 生图比对阈值 300‰（interim 500‰ 作废；2026-12-04 已作废，见 D103） | §8.3 |
+| D98 | `clip ingest-image`：图片正式入库命令，VLM 单图一次写四字段描述进 images.yaml；向量明确不写（2026-12-04 已作废，见 D102） | ②、③、⑤、§7.6 |
 | D99 | `Op::Swap` 遇 gen / image 槽位拒绝，不正确处理；普通 shot 槽位放行 | ⑤、⑦、§4.4 |
 | D100 | 一句话 spec 不展开，只比已指定字段；未指定字段记 `None` 不参与总分 | ④、⑤、⑦、⑧、§8.3 |
 | D101 | `clip discard`：丢弃未锁定条目（status 改 discarded、删占位卡）；已锁定拒绝退出 1 | ⑤、⑨、§4.4 |
+| D102 | 图片向量进 vectors.bin：条目键放宽为条目 id（`shot:` / `img:` / `img:#field`）；`run_embed` 清理按图片行判定；ingest-image 与 embed 同跑回填 | ②、③、⑤、§7.7 |
+| D103 | 字段相似度换成余弦语义度量，阈值重校准为 650‰（D97 的 300‰ 作废）；无向量时 Demote 警告仍锁定 | ①、⑦、§8.3 |
+| D104 | 已锁定条目再次 execute 时缺引用补写；引用指另一条目时不覆盖；冻结段跳过 | ⑤、⑨、§4.4 |
+| D105 | `clip find` 返回图片候选：向量路（整描述余弦 ≥0.55）+ 实体路；分数带交错合并、带内镜头优先；risk 口径与镜头侧一致 | ①、⑦、§4.4 |
 
 
 
