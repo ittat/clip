@@ -41,6 +41,12 @@
 //!   （调 MiMo 真合成、写锁文件、去“估算”标签；不走变更集，和 CLI `clip resynth` 一样）
 //! - `GET /api/export`：下载通用 OTIO（`.otio`，附件 `export.otio`）
 //!   （直接写 `frozen/<段落>.json`，和 CLI `clip freeze` 一样，不走变更集）
+//! - `POST /api/render`：渲染成片 mp4（阶段 7 档 B，异步：202 + job id；同一工程
+//!   同时只跑一个，第二个 409 busy；D27 gate 阻塞 409）
+//! - `GET /api/render`：最新渲染任务；`GET /api/render/<id>`：查任务状态
+//!   （queued/running/done/failed + 进度 % + 错误信息）；`POST /api/render/<id>/cancel`：
+//!   取消渲染；`GET /api/render/<id>/file`：下载 `build/export.mp4`
+//!   （只认这一个固定文件）
 //!
 //! 时长一律用整数厘秒（`cs`），不出现浮点数。旁白时长取自 TTS 锁文件，
 //! 是估算值（未重合成），界面上标出来；`words_estimated` 表示词时间是估算
@@ -882,6 +888,419 @@ fn export_route(dir: &Path) -> (u16, Vec<u8>) {
     }
 }
 
+// ── 阶段 7 档 B：异步渲染任务（B-B3） ──
+//
+// 同一工程同时只跑一个渲染（第二个 POST 返 409 busy）。长活不在请求锁里跑：
+// `serve_conn` 的全局锁只串行化短请求，ffmpeg 跑在后台线程里，状态轮询才能进来。
+// 任务表只活在内存里；跨重启的交代见 `build/render-status.json`（只记最新一条）。
+
+/// 渲染任务状态（任务书枚举：queued/running/done/failed；取消记 failed + 错误信息）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenderJobStatus {
+    Queued,
+    Running,
+    Done,
+    Failed,
+}
+
+impl RenderJobStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            RenderJobStatus::Queued => "queued",
+            RenderJobStatus::Running => "running",
+            RenderJobStatus::Done => "done",
+            RenderJobStatus::Failed => "failed",
+        }
+    }
+}
+
+struct RenderJob {
+    id: String,
+    status: RenderJobStatus,
+    progress: u8,
+    error: Option<String>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct RenderState {
+    jobs: std::collections::BTreeMap<String, RenderJob>,
+    latest: Option<String>,
+    active: Option<String>,
+    counter: u64,
+}
+
+impl RenderState {
+    fn new() -> Self {
+        RenderState {
+            jobs: std::collections::BTreeMap::new(),
+            latest: None,
+            active: None,
+            counter: 0,
+        }
+    }
+}
+
+fn render_job_json(job: &RenderJob) -> Value {
+    json!({
+        "job_id": job.id,
+        "status": job.status.as_str(),
+        "progress": job.progress,
+        "error": job.error,
+    })
+}
+
+/// 渲染状态文件（`build/render-status.json`）：只记最新一条任务，供服务重启后
+/// 交代未完成任务的去向（任务书待定项已确认：重启后未完成的任务丢弃、不续跑，
+/// 状态记 failed——内存里的任务表重启即失，文件是唯一的交代）。
+fn render_status_path(dir: &Path) -> std::path::PathBuf {
+    dir.join("build").join("render-status.json")
+}
+
+fn write_render_status_file(dir: &Path, job: &RenderJob) {
+    if let Some(parent) = render_status_path(dir).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(
+        render_status_path(dir),
+        format!("{}\n", render_job_json(job)),
+    );
+}
+
+fn read_render_status_file(dir: &Path) -> Option<Value> {
+    std::fs::read_to_string(render_status_path(dir))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+}
+
+/// 服务启动时：上次未完成的任务（queued/running）记 failed，不续跑。
+fn mark_stale_render_failed(dir: &Path) {
+    let Some(v) = read_render_status_file(dir) else {
+        return;
+    };
+    let status = v["status"].as_str().unwrap_or("");
+    if status == "queued" || status == "running" {
+        let job = RenderJob {
+            id: v["job_id"].as_str().unwrap_or("").to_string(),
+            status: RenderJobStatus::Failed,
+            progress: v["progress"].as_u64().unwrap_or(0) as u8,
+            error: Some("服务重启，渲染未完成".to_string()),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        write_render_status_file(dir, &job);
+    }
+}
+
+/// done 的任务若成片文件已不在盘上，如实报 failed（文件是事实，任务记录不是）。
+fn render_job_view(dir: &Path, job: &RenderJob) -> Value {
+    if job.status == RenderJobStatus::Done && !crate::render::render_out_path(dir).is_file() {
+        let mut v = render_job_json(job);
+        v["status"] = json!("failed");
+        v["error"] = json!("成片文件已被删除，请重新渲染");
+        return v;
+    }
+    render_job_json(job)
+}
+
+/// `POST /api/render`：编译 + gate + 建 plan，起后台线程跑 ffmpeg，202 返回。
+fn render_start_route(dir: &Path, state: &Arc<Mutex<RenderState>>) -> (u16, String) {
+    let src = match read_src_r(dir) {
+        Ok(s) => s,
+        Err(r) => return (500, err_json(&r).to_string()),
+    };
+    let out = match compile(&src) {
+        Ok(o) => o,
+        Err(e) => {
+            return (500, err_json(&io_err(format!("编译失败：{e}"))).to_string());
+        }
+    };
+    // D27：出口检查与 /api/export 同口径（Web 侧无 --exclude-unresolved，阻塞即 409）。
+    let gate = crate::export_guard::gate(&src);
+    if !matches!(gate, crate::export_guard::ExportGate::Open) {
+        return (
+            409,
+            crate::export_guard::gate_json(&gate).unwrap().to_string(),
+        );
+    }
+    let timeline: Value = match out
+        .files
+        .get(TIMELINE)
+        .and_then(|b| serde_json::from_slice(b).ok())
+    {
+        Some(v) => v,
+        None => {
+            return (
+                500,
+                err_json(&io_err("编译没有产出时间线".to_string())).to_string(),
+            );
+        }
+    };
+    if !crate::render::ffmpeg_available() {
+        return (
+            500,
+            err_json(&io_err("本机找不到 ffmpeg，请先安装再试".to_string())).to_string(),
+        );
+    }
+    let locks = crate::render::read_locks(dir);
+    let plan = match crate::render::build_plan(dir, &timeline, &locks) {
+        Ok(p) => p,
+        Err(e) => {
+            return (500, err_json(&io_err(format!("渲染失败：{e}"))).to_string());
+        }
+    };
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(active) = &st.active {
+        if let Some(job) = st.jobs.get(active) {
+            if job.status == RenderJobStatus::Queued || job.status == RenderJobStatus::Running {
+                return (
+                    409,
+                    json!({"status": "busy", "message": "已有渲染在跑，稍后再试", "job_id": job.id})
+                        .to_string(),
+                );
+            }
+        }
+    }
+    st.counter += 1;
+    let id = format!("r{}-{}", std::process::id(), st.counter);
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let job = RenderJob {
+        id: id.clone(),
+        status: RenderJobStatus::Queued,
+        progress: 0,
+        error: None,
+        cancel: Arc::clone(&cancel),
+    };
+    write_render_status_file(dir, &job);
+    st.jobs.insert(id.clone(), job);
+    st.latest = Some(id.clone());
+    st.active = Some(id.clone());
+    drop(st);
+    let dir_buf = dir.to_path_buf();
+    let state_clone = Arc::clone(state);
+    let id_resp = id.clone();
+    std::thread::spawn(move || render_worker(dir_buf, id, state_clone, plan, cancel));
+    (
+        202,
+        json!({"status": "accepted", "job_id": id_resp}).to_string(),
+    )
+}
+
+/// 后台渲染线程：跑 ffmpeg → 成功 rename 成产物、任务记 done；失败/取消记 failed。
+/// 状态文件只在状态变迁时写（开始/结束），进度只写内存（轮询读内存，不读文件）。
+fn render_worker(
+    dir: std::path::PathBuf,
+    id: String,
+    state: Arc<Mutex<RenderState>>,
+    plan: crate::render::RenderPlan,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) {
+    {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(job) = st.jobs.get_mut(&id) {
+            job.status = RenderJobStatus::Running;
+            write_render_status_file(&dir, job);
+        }
+    }
+    let part = crate::render::render_part_path(&dir);
+    let out = crate::render::render_out_path(&dir);
+    let state_prog = Arc::clone(&state);
+    let id_prog = id.clone();
+    let mut last_pct: u8 = 0;
+    let res = crate::render::run_ffmpeg(&plan, &part, &cancel, &mut |pct| {
+        if pct != last_pct {
+            last_pct = pct;
+            let mut st = state_prog.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(job) = st.jobs.get_mut(&id_prog) {
+                job.progress = pct;
+            }
+        }
+    });
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(job) = st.jobs.get_mut(&id) {
+        match &res {
+            Ok(()) => match std::fs::rename(&part, &out) {
+                Ok(()) => {
+                    job.status = RenderJobStatus::Done;
+                    job.progress = 100;
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&part);
+                    job.status = RenderJobStatus::Failed;
+                    job.error = Some(format!("重命名渲染产物失败：{e}"));
+                }
+            },
+            Err(e) => {
+                job.status = RenderJobStatus::Failed;
+                job.error = Some(e.clone());
+            }
+        }
+        write_render_status_file(&dir, job);
+    }
+    if st.active.as_deref() == Some(id.as_str()) {
+        st.active = None;
+    }
+}
+
+/// `GET /api/render/<id>`。
+fn render_status_route(dir: &Path, state: &Arc<Mutex<RenderState>>, id: &str) -> (u16, String) {
+    if id == "disk" {
+        return render_disk_status(dir);
+    }
+    let st = state.lock().unwrap_or_else(|e| e.into_inner());
+    match st.jobs.get(id) {
+        Some(job) => (200, render_job_view(dir, job).to_string()),
+        None => (
+            404,
+            json!({"status": "not_found", "message": format!("没有渲染任务 {id}")}).to_string(),
+        ),
+    }
+}
+
+/// `GET /api/render`：最新任务；内存里没有时看状态文件；都没有、但盘上有成片时
+/// 报一条合成的 done 任务（id "disk"，文件即事实——CLI 渲的片也能在网页上播）。
+fn render_latest_route(dir: &Path, state: &Arc<Mutex<RenderState>>) -> (u16, String) {
+    {
+        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(latest) = &st.latest {
+            if let Some(job) = st.jobs.get(latest) {
+                return (200, render_job_view(dir, job).to_string());
+            }
+        }
+    }
+    if let Some(v) = read_render_status_file(dir) {
+        if v["status"].as_str() == Some("done") && !crate::render::render_out_path(dir).is_file() {
+            let mut v = v;
+            v["status"] = json!("failed");
+            v["error"] = json!("成片文件已被删除，请重新渲染");
+            return (200, v.to_string());
+        }
+        return (200, v.to_string());
+    }
+    render_disk_status(dir)
+}
+
+fn render_disk_status(dir: &Path) -> (u16, String) {
+    if crate::render::render_out_path(dir).is_file() {
+        (
+            200,
+            json!({"job_id": "disk", "status": "done", "progress": 100, "error": null}).to_string(),
+        )
+    } else {
+        (200, json!({"status": "none"}).to_string())
+    }
+}
+
+/// `GET /api/render/<id>/file`：下载成片（只认这一个固定文件，不接受路径参数）。
+fn render_file_route(dir: &Path, state: &Arc<Mutex<RenderState>>, id: &str) -> (u16, Vec<u8>) {
+    let done = if id == "disk" {
+        crate::render::render_out_path(dir).is_file()
+    } else {
+        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        match st.jobs.get(id) {
+            Some(job) => job.status == RenderJobStatus::Done,
+            None => {
+                // 内存里没有：看状态文件（上次服务的 done 任务）。
+                drop(st);
+                read_render_status_file(dir)
+                    .map(|v| {
+                        v["job_id"].as_str() == Some(id) && v["status"].as_str() == Some("done")
+                    })
+                    .unwrap_or(false)
+            }
+        }
+    };
+    if !done {
+        return (
+            404,
+            "{\"status\":\"not_found\",\"message\":\"成片尚未渲染完成\"}"
+                .as_bytes()
+                .to_vec(),
+        );
+    }
+    match std::fs::read(crate::render::render_out_path(dir)) {
+        Ok(bytes) => (200, bytes),
+        Err(_) => (
+            404,
+            "{\"status\":\"not_found\",\"message\":\"成片文件不存在\"}"
+                .as_bytes()
+                .to_vec(),
+        ),
+    }
+}
+
+/// `POST /api/render/<id>/cancel`：置取消标志（后台线程 100ms 内看到，杀 ffmpeg、
+/// 删暂存、任务记 failed + "已取消"）。已完成/已失败的任务不再取消，原样返回。
+fn render_cancel_route(state: &Arc<Mutex<RenderState>>, id: &str) -> (u16, String) {
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    match st.jobs.get_mut(id) {
+        Some(job) => {
+            if job.status == RenderJobStatus::Queued || job.status == RenderJobStatus::Running {
+                job.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            (200, render_job_json(job).to_string())
+        }
+        None => (
+            404,
+            json!({"status": "not_found", "message": format!("没有渲染任务 {id}")}).to_string(),
+        ),
+    }
+}
+
+/// `/api/render*` 的分发（不走通用 JSON handle：下载要返回二进制，起任务要 202）。
+fn serve_render(
+    stream: &mut TcpStream,
+    dir: &Path,
+    state: &Arc<Mutex<RenderState>>,
+    method: &str,
+    path: &str,
+) {
+    if method == "POST" && path == "/api/render" {
+        let (code, text) = render_start_route(dir, state);
+        respond(stream, code, JSON, text.as_bytes());
+        return;
+    }
+    if method == "GET" && path == "/api/render" {
+        let (code, text) = render_latest_route(dir, state);
+        respond(stream, code, JSON, text.as_bytes());
+        return;
+    }
+    if let Some(rest) = path.strip_prefix("/api/render/") {
+        if method == "GET" && rest.ends_with("/file") {
+            let id = &rest[..rest.len() - "/file".len()];
+            let (code, bytes) = render_file_route(dir, state, id);
+            if code != 200 {
+                respond(stream, code, JSON, &bytes);
+                return;
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Disposition: attachment; filename=\"export.mp4\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&bytes);
+            return;
+        }
+        if method == "POST" && rest.ends_with("/cancel") {
+            let id = &rest[..rest.len() - "/cancel".len()];
+            let (code, text) = render_cancel_route(state, id);
+            respond(stream, code, JSON, text.as_bytes());
+            return;
+        }
+        if method == "GET" {
+            let (code, text) = render_status_route(dir, state, rest);
+            respond(stream, code, JSON, text.as_bytes());
+            return;
+        }
+    }
+    respond(
+        stream,
+        404,
+        JSON,
+        json!({"status": "not_found", "message": format!("没有 {method} {path}")})
+            .to_string()
+            .as_bytes(),
+    );
+}
+
 fn handle(dir: &Path, method: &str, path: &str, body: &[u8]) -> (u16, String, &'static str) {
     match (method, path) {
         ("GET", "/") => (200, PAGE.to_string(), "text/html; charset=utf-8"),
@@ -1035,6 +1454,7 @@ const JSON: &str = "application/json; charset=utf-8";
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        202 => "Accepted",
         206 => "Partial Content",
         400 => "Bad Request",
         404 => "Not Found",
@@ -1071,7 +1491,12 @@ fn respond_extra(
     let _ = stream.write_all(body);
 }
 
-fn serve_conn(mut stream: TcpStream, dir: &Path, lock: &Mutex<()>) {
+fn serve_conn(
+    mut stream: TcpStream,
+    dir: &Path,
+    lock: &Mutex<()>,
+    render_state: &Arc<Mutex<RenderState>>,
+) {
     let mut reader = match stream.try_clone() {
         Ok(s) => BufReader::new(s),
         Err(_) => return,
@@ -1146,6 +1571,12 @@ fn serve_conn(mut stream: TcpStream, dir: &Path, lock: &Mutex<()>) {
         let _ = stream.write_all(&bytes);
         return;
     }
+    // /api/render* 是渲染任务接口（B-B3）：POST 起任务、GET 查状态/下载成片、
+    // POST /cancel 取消；不走通用的 JSON handle（下载要返回二进制，起任务要 202）。
+    if path == "/api/render" || path.starts_with("/api/render/") {
+        serve_render(&mut stream, dir, render_state, &method, &path);
+        return;
+    }
     let (code, text, ctype) = handle(dir, &method, &path, &body);
     respond(&mut stream, code, ctype, text.as_bytes());
 }
@@ -1163,13 +1594,17 @@ pub fn run(dir: &Path, port: u16) -> ExitCode {
         "脚本视图：http://127.0.0.1:{port}/  （工程：{}，按 Ctrl+C 停止）",
         dir.display()
     );
+    // 上次服务没跑完的渲染记 failed，不续跑（B-B3，状态记 build/render-status.json）。
+    mark_stale_render_failed(dir);
     let lock = Arc::new(Mutex::new(()));
+    let render_state = Arc::new(Mutex::new(RenderState::new()));
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
                 let d = dir.to_path_buf();
                 let l = Arc::clone(&lock);
-                std::thread::spawn(move || serve_conn(s, &d, &l));
+                let r = Arc::clone(&render_state);
+                std::thread::spawn(move || serve_conn(s, &d, &l, &r));
             }
             Err(e) => eprintln!("连接失败：{e}"),
         }
@@ -2274,6 +2709,219 @@ mod tests {
         assert_eq!(code, 400, "{body}");
         let v: Value = serde_json::from_str(&body).unwrap();
         assert!(v["message"].as_str().unwrap().contains("不存在"), "{body}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ── 阶段 7 档 B：异步渲染（B-B3） ──
+
+    /// 用 ffmpeg 现场生成测试媒体（min_explainer 时间线要用的源文件）：
+    /// a.mp4 24 秒（V1 第二段源窗口 20..24s）、b.mp4 16 秒（V2 第二段 12..16s）、
+    /// 旁白 wav 按源窗口长、m1.wav 8 秒。ffmpeg 不可用时返回 false（调用方改断言缺失路径）；
+    /// ffmpeg 在但生成失败时直接 panic（那是真失败，不静默跳过）。
+    fn gen_render_media(dir: &Path) -> bool {
+        if !crate::render::ffmpeg_available() {
+            return false;
+        }
+        // 夹具里没有 gen/ 目录，ffmpeg 不会自己建父目录。
+        std::fs::create_dir_all(dir.join("gen")).unwrap();
+        let gen = |args: &[&str]| {
+            let out = std::process::Command::new("ffmpeg")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "生成测试媒体失败：ffmpeg {args:?} -> {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let video = |out: &str, dur: &str| {
+            gen(&[
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc=duration={dur}:size=320x240:rate=25"),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                dir.join(out).to_str().unwrap(),
+            ])
+        };
+        let audio = |out: &str, dur: &str| {
+            gen(&[
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency=440:duration={dur}"),
+                "-c:a",
+                "pcm_s16le",
+                dir.join(out).to_str().unwrap(),
+            ])
+        };
+        video("media/a.mp4", "24");
+        video("media/b.mp4", "16");
+        audio("gen/n_S1.1.wav", "2.4");
+        audio("gen/n_S2.1.wav", "3.6");
+        audio("gen/n_S2.2.wav", "3.2");
+        audio("media/m1.wav", "8");
+        true
+    }
+
+    /// 轮询任务直到终态（done/failed），返回最后一次状态 JSON；超时返回 None。
+    #[allow(clippy::disallowed_methods)] // 轮询只管测试等后台线程多久，不影响编译结果的确定性
+    fn poll_render_done(
+        dir: &Path,
+        state: &Arc<Mutex<RenderState>>,
+        id: &str,
+        secs: u64,
+    ) -> Option<Value> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        loop {
+            let (code, body) = render_status_route(dir, state, id);
+            assert_eq!(code, 200, "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            if v["status"] == "done" || v["status"] == "failed" {
+                return Some(v);
+            }
+            if std::time::Instant::now() > deadline {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+
+    fn fresh_render_state() -> Arc<Mutex<RenderState>> {
+        Arc::new(Mutex::new(RenderState::new()))
+    }
+
+    #[test]
+    fn render_start_runs_to_done_and_file_downloads() {
+        let dir = copy_fixture("render-done");
+        let state = fresh_render_state();
+        if !gen_render_media(&dir) {
+            // 本机无 ffmpeg：起任务应明确报缺 ffmpeg，不编造成功。
+            let (code, body) = render_start_route(&dir, &state);
+            assert_eq!(code, 500, "{body}");
+            assert!(body.contains("ffmpeg"), "{body}");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let (code, body) = render_start_route(&dir, &state);
+        assert_eq!(code, 202, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let id = v["job_id"].as_str().unwrap().to_string();
+        let done = poll_render_done(&dir, &state, &id, 180).expect("渲染 180 秒内未完成");
+        assert_eq!(done["status"], "done", "{done}");
+        assert_eq!(done["progress"], 100, "{done}");
+        // 产物在盘上，是真 mp4（ftyp 魔数），状态文件也记 done。
+        let out = dir.join("build/export.mp4");
+        assert!(out.is_file(), "{}", out.display());
+        let bytes = fs::read(&out).unwrap();
+        assert!(bytes.len() > 1000, "{}", bytes.len());
+        assert_eq!(&bytes[4..8], b"ftyp", "不是 mp4");
+        let status_file: Value = serde_json::from_str(
+            &fs::read_to_string(dir.join("build/render-status.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status_file["status"], "done");
+        assert_eq!(status_file["job_id"], id);
+        // 下载路由返回同一文件。
+        let (code, file_bytes) = render_file_route(&dir, &state, &id);
+        assert_eq!(code, 200);
+        assert_eq!(file_bytes, bytes);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_second_start_is_busy_and_cancel_clears() {
+        let dir = copy_fixture("render-busy");
+        let state = fresh_render_state();
+        if !gen_render_media(&dir) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let (code, body) = render_start_route(&dir, &state);
+        assert_eq!(code, 202, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let id = v["job_id"].as_str().unwrap().to_string();
+        // 第二个请求 409 busy。
+        let (code, body) = render_start_route(&dir, &state);
+        assert_eq!(code, 409, "{body}");
+        assert!(body.contains("busy"), "{body}");
+        // 取消：任务进 failed + "已取消"，不留产物与暂存。
+        let (code, body) = render_cancel_route(&state, &id);
+        assert_eq!(code, 200, "{body}");
+        let done = poll_render_done(&dir, &state, &id, 60).expect("取消后 60 秒内未终态");
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(done["error"].as_str().unwrap().contains("已取消"), "{done}");
+        assert!(!dir.join("build/export.mp4").exists());
+        assert!(!dir.join("build/.export.mp4.part").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_gate_blocked_is_409() {
+        let dir = copy_fixture("render-gate");
+        let state = fresh_render_state();
+        // 一张 library_miss 占位卡：gate 阻塞（generating 只算等待，不是阻塞）。
+        fs::write(
+            dir.join("generators.yaml"),
+            "format: 1\ngenerators: []\nplaceholders:\n  - id: gen:vid.S2.2\n    kind: video\n    state: library_miss\n    spec_summary: test\n    package: lib-video\n    progress: [0, 1]\n    est_cost: {amount: 0, currency: USD, formula: x, confidence: exact}\n    reason: ''\n    created_by: human\n    fallback: x\n",
+        )
+        .unwrap();
+        let (code, body) = render_start_route(&dir, &state);
+        assert_eq!(code, 409, "{body}");
+        assert!(body.contains("export_blocked"), "{body}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_latest_reports_disk_done() {
+        let dir = copy_fixture("render-disk");
+        let state = fresh_render_state();
+        // 盘上有成片、无任务记录（CLI 渲的片）：最新任务报合成的 done。
+        fs::create_dir_all(dir.join("build")).unwrap();
+        fs::write(dir.join("build/export.mp4"), b"fake-mp4").unwrap();
+        let (code, body) = render_latest_route(&dir, &state);
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "done", "{body}");
+        assert_eq!(v["job_id"], "disk", "{body}");
+        let (code, bytes) = render_file_route(&dir, &state, "disk");
+        assert_eq!(code, 200);
+        assert_eq!(bytes, b"fake-mp4");
+        // 成片被删后如实报 none，不再假装 done。
+        fs::remove_file(dir.join("build/export.mp4")).unwrap();
+        let (code, body) = render_latest_route(&dir, &state);
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "none", "{body}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_stale_job_marked_failed_on_restart() {
+        let dir = copy_fixture("render-stale");
+        fs::create_dir_all(dir.join("build")).unwrap();
+        fs::write(
+            dir.join("build/render-status.json"),
+            "{\"job_id\":\"r1-1\",\"status\":\"running\",\"progress\":42,\"error\":null}\n",
+        )
+        .unwrap();
+        mark_stale_render_failed(&dir);
+        let v: Value = serde_json::from_str(
+            &fs::read_to_string(dir.join("build/render-status.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v["status"], "failed");
+        assert!(v["error"].as_str().unwrap().contains("服务重启"), "{v}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 
 use clap::{Parser, Subcommand};
 use core_compile::{compile, CompileError, Status};
@@ -33,6 +34,7 @@ mod mcp;
 mod provenance;
 mod recall;
 mod relink;
+mod render;
 mod resynth;
 mod tools;
 mod web;
@@ -190,7 +192,7 @@ enum Cmd {
     /// 导出通用 OTIO（阶段 2 M4）：按编译结果生成 .otio，可被 OTIO 工具读回
     Export {
         dir: PathBuf,
-        /// 输出路径，默认 <工程>/build/export.otio
+        /// 输出路径，默认 <工程>/build/export.otio（--mp4 时默认 <工程>/build/export.mp4）
         #[arg(long)]
         out: Option<PathBuf>,
         #[arg(long)]
@@ -199,6 +201,10 @@ enum Cmd {
         /// flag 只是人对“还有未完成的工作”的显式确认，不剔除、不留空）
         #[arg(long)]
         exclude_unresolved: bool,
+        /// 渲染成片 mp4（阶段 7 档 B）：一次 ffmpeg 调用拼整片，写
+        /// <工程>/build/export.mp4，与 OTIO 二选一（不两个都写）
+        #[arg(long)]
+        mp4: bool,
     },
     /// 真实重合成 TTS（阶段 3 M3）：调 MiMo 合成旁白、写锁文件、去“估算”标签。
     /// 不带句子 ID 则合成全部旁白（缓存命中的复用，不重复调 API）
@@ -591,7 +597,8 @@ fn real_main() -> ExitCode {
             out,
             json,
             exclude_unresolved,
-        } => export_cmd(&dir, out.as_deref(), json, exclude_unresolved),
+            mp4,
+        } => export_cmd(&dir, out.as_deref(), json, exclude_unresolved, mp4),
         Cmd::Resynth {
             dir,
             sentence,
@@ -988,7 +995,132 @@ fn lock_check(dir: &Path) -> ExitCode {
     }
 }
 
-fn export_cmd(dir: &Path, out: Option<&Path>, json: bool, exclude_unresolved: bool) -> ExitCode {
+/// D116：署名清单与导出产物同一次编译结果、同目录（`--out` 改路径时跟走）。
+/// provenance 从工程索引读（load_for_execute 与 compile 同源）。
+/// 返回（清单路径，attribution 条数，来源不明条数）。
+fn write_attribution(
+    src: &SourceSet,
+    timeline: &serde_json::Value,
+    path: &Path,
+) -> Result<(PathBuf, usize, usize), String> {
+    let p = match load_for_execute(src) {
+        Ok(p) => p,
+        Err(e) => return Err(format!("工程无效：{e}")),
+    };
+    let (attribution_text, attribution_count, unknown_count) =
+        attribution::build_attribution(&attribution::used_srcs(timeline), &p.media.provenance);
+    let attribution_path = path.with_file_name("attribution.txt");
+    if let Some(parent) = attribution_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+    std::fs::write(&attribution_path, &attribution_text)
+        .map_err(|e| format!("写入 {} 失败：{e}", attribution_path.display()))?;
+    Ok((attribution_path, attribution_count, unknown_count))
+}
+
+/// 阶段 7 档 B：`clip export --mp4`——按同一份编译结果渲染成片。
+/// 退出码：gate 阻塞 1（与 OTIO 同口径）；渲染输入问题（缺 ffmpeg、缺源文件、
+/// 变速超 ±8%）2；ffmpeg 运行时失败 3。
+fn export_mp4_cmd(
+    dir: &Path,
+    out: Option<&Path>,
+    src: &SourceSet,
+    timeline: &serde_json::Value,
+    json: bool,
+) -> ExitCode {
+    if !render::ffmpeg_available() {
+        eprintln!("渲染失败：本机找不到 ffmpeg，请先安装再试");
+        return ExitCode::from(EXIT_FORMAT);
+    }
+    let path = match out {
+        Some(p) => p.to_path_buf(),
+        None => render::render_out_path(dir),
+    };
+    let part = render::part_path_for(&path);
+    // --out 改路径时，默认产物路径下的旧暂存也一起清掉：Ctrl-C 残留的
+    // build/.export.mp4.part 不该因为一次改路径渲染就变成僵尸文件。
+    let default_part = render::render_part_path(dir);
+    if default_part != part {
+        let _ = std::fs::remove_file(&default_part);
+    }
+    let locks = render::read_locks(dir);
+    let plan = match render::build_plan(dir, timeline, &locks) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("渲染失败：{e}");
+            return ExitCode::from(EXIT_FORMAT);
+        }
+    };
+    for w in &plan.warnings {
+        eprintln!("提醒：{w}");
+    }
+    let duration_cs = plan.duration_cs;
+    let cancel = AtomicBool::new(false);
+    let mut last_pct: u8 = 0;
+    let res = render::run_ffmpeg(&plan, &part, &cancel, &mut |pct| {
+        if pct != last_pct {
+            last_pct = pct;
+            eprint!("\r渲染 {pct}%");
+        }
+    });
+    eprintln!();
+    match res {
+        Ok(()) => {}
+        Err(e) => {
+            eprintln!("渲染失败：{e}");
+            return ExitCode::from(EXIT_INTERNAL);
+        }
+    }
+    if let Err(e) = std::fs::rename(&part, &path) {
+        eprintln!("重命名渲染产物失败：{e}");
+        return ExitCode::from(EXIT_INTERNAL);
+    }
+    let (attribution_path, attribution_count, unknown_count) =
+        match write_attribution(src, timeline, &path) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(EXIT_INTERNAL);
+            }
+        };
+    let clips: usize = timeline
+        .get("tracks")
+        .and_then(|t| t.as_object())
+        .map(|t| {
+            t.values()
+                .filter_map(|v| v.as_array())
+                .map(|a| a.len())
+                .sum()
+        })
+        .unwrap_or(0);
+    if json {
+        println!(
+            "{}",
+            json!({"status": "ok", "file": path.display().to_string(), "clips": clips, "duration_cs": duration_cs, "attribution": attribution_path.display().to_string(), "attribution_count": attribution_count, "unknown_count": unknown_count})
+        );
+    } else {
+        println!(
+            "写入 {}（{} 个片段，{}.{:02} 秒）",
+            path.display(),
+            clips,
+            duration_cs / 100,
+            duration_cs % 100
+        );
+        println!(
+            "署名清单 {}（attribution {attribution_count} 条，来源不明 {unknown_count} 条）",
+            attribution_path.display()
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn export_cmd(
+    dir: &Path,
+    out: Option<&Path>,
+    json: bool,
+    exclude_unresolved: bool,
+    mp4: bool,
+) -> ExitCode {
     let src = match SourceSet::read_dir(dir) {
         Ok(s) => s,
         Err(e) => {
@@ -1033,6 +1165,9 @@ fn export_cmd(dir: &Path, out: Option<&Path>, json: bool, exclude_unresolved: bo
                     return ExitCode::from(EXIT_INTERNAL);
                 }
             };
+            if mp4 {
+                return export_mp4_cmd(dir, out, &src, &timeline, json);
+            }
             let bytes = match core_compile::otio::export_bytes(&timeline, &name) {
                 Ok(b) => b,
                 Err(e) => {
@@ -1044,21 +1179,6 @@ fn export_cmd(dir: &Path, out: Option<&Path>, json: bool, exclude_unresolved: bo
                 Some(p) => p.to_path_buf(),
                 None => dir.join(core_compile::otio::EXPORT),
             };
-            // D116：署名清单与 .otio 同一次编译结果、同目录（--out 改路径时跟走）。
-            // provenance 从工程索引读（load_for_execute 与 compile 同源）。
-            let p = match load_for_execute(&src) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("工程无效：{e}");
-                    return ExitCode::from(EXIT_FORMAT);
-                }
-            };
-            let (attribution_text, attribution_count, unknown_count) =
-                attribution::build_attribution(
-                    &attribution::used_srcs(&timeline),
-                    &p.media.provenance,
-                );
-            let attribution_path = path.with_file_name("attribution.txt");
             if let Some(parent) = path.parent() {
                 if let Err(e) = std::fs::create_dir_all(parent) {
                     eprintln!("创建目录失败：{e}");
@@ -1069,10 +1189,15 @@ fn export_cmd(dir: &Path, out: Option<&Path>, json: bool, exclude_unresolved: bo
                 eprintln!("写入 {} 失败：{e}", path.display());
                 return ExitCode::from(EXIT_INTERNAL);
             }
-            if let Err(e) = std::fs::write(&attribution_path, &attribution_text) {
-                eprintln!("写入 {} 失败：{e}", attribution_path.display());
-                return ExitCode::from(EXIT_INTERNAL);
-            }
+            // D116：署名清单与 .otio 同一次编译结果、同目录（--out 改路径时跟走）。
+            let (attribution_path, attribution_count, unknown_count) =
+                match write_attribution(&src, &timeline, &path) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::from(EXIT_INTERNAL);
+                    }
+                };
             let clips: usize = timeline
                 .get("tracks")
                 .and_then(|t| t.as_object())
