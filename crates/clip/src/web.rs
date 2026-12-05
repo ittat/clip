@@ -12,6 +12,10 @@
 //!   `/gen/<文件>`，否则为 `null`，供 A1 音频预览判断“未合成”）
 //! - `GET /gen/<文件>`：直出 `<工程>/gen/` 里的 wav（旁白重合成产物），
 //!   供浏览器播 A1；只认纯文件名 + `.wav` 后缀，`..`、斜杠、不存在的文件一律 404
+//! - `GET /media/<path>`：直出 `<工程>/media/` 或 `<工程>/gen/` 里的原文件
+//!   （视频/图片/音频），供浏览器播档 A 视频预览（阶段 7 B-A1）；支持单段
+//!   Range（206 + Content-Range），越界 416；`..`、其他顶层目录、未知扩展名、
+//!   不存在的文件一律 404
 //! - `POST /api/retext`：`{"id": "n:S2.2", "text": "新句子"}` 改旁白文本
 //! - `POST /api/remove`：`{"id": "n:S2.2"}` 删句子（删掉用它的节拍；含 must 词的不能删）
 //! - `POST /api/set-pause`：`{"beat": "S2.b1", "value_cs": 60}` 改节拍后的停顿
@@ -703,6 +707,132 @@ fn gen_route(dir: &Path, path: &str) -> (u16, Vec<u8>, &'static str) {
     }
 }
 
+/// 媒体扩展名 → Content-Type；不在表里的不播（404，不冒充类型）。
+fn media_content_type(name: &str) -> Option<&'static str> {
+    match name.rsplit('.').next()?.to_ascii_lowercase().as_str() {
+        "mp4" => Some("video/mp4"),
+        "mov" => Some("video/quicktime"),
+        "webm" => Some("video/webm"),
+        "mkv" => Some("video/x-matroska"),
+        "wav" => Some("audio/wav"),
+        "mp3" => Some("audio/mpeg"),
+        "ogg" => Some("audio/ogg"),
+        "m4a" => Some("audio/mp4"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+/// 解析单段 `Range: bytes=a-b`（RFC 7233）。
+/// 返回 `Ok(None)` = 无 Range 或 Range 写坏了/多段 → 整包 200（写坏的头不杀播放，
+/// 原则⑦：可预测——怪头只当没 Range）；`Ok(Some((首, 尾)))` = 闭区间；
+/// `Err(())` = 区间确实越界（首 ≥ 总长、后缀 0）→ 416。
+fn parse_range(header: Option<&str>, total: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some(h) = header else {
+        return Ok(None);
+    };
+    let Some(spec) = h.trim().strip_prefix("bytes=") else {
+        return Ok(None);
+    };
+    if spec.contains(',') || spec.is_empty() {
+        return Ok(None);
+    }
+    let (first, last) = match spec.split_once('-') {
+        Some((f, l)) => (f.trim(), l.trim()),
+        None => return Ok(None),
+    };
+    if first.is_empty() {
+        // 后缀段：bytes=-N 取最后 N 字节；N=0 或写坏了 → 越界
+        let n: u64 = last.parse().map_err(|_| ())?;
+        if n == 0 || total == 0 {
+            return Err(());
+        }
+        let start = total.saturating_sub(n);
+        return Ok(Some((start, total - 1)));
+    }
+    let start: u64 = first.parse().map_err(|_| ())?;
+    if start >= total {
+        return Err(());
+    }
+    let end = if last.is_empty() {
+        total - 1
+    } else {
+        let e: u64 = last.parse().map_err(|_| ())?;
+        if e < start {
+            return Err(());
+        }
+        e.min(total - 1)
+    };
+    Ok(Some((start, end)))
+}
+
+/// `GET /media/<path>`：直出 `<工程>/media/` 或 `<工程>/gen/` 里的原文件
+/// （视频/图片/音频），供浏览器播档 A 视频预览（阶段 7 B-A1）。
+/// 只认工程内这两个顶层目录；`..`、`.`、空段、反斜杠、其他顶层目录、
+/// 未知扩展名、不存在的文件一律 404（不编造）。
+/// 路径不做 URL 解码：`%2e%2e` 之类只当普通文件名字符，命中不了真实文件就 404，
+/// 绕不过 `..` 检查。
+/// 支持单段 Range：合法时 206 + `Content-Range`；无 Range 时 200 整包；
+/// 区间越界时 416 + `Content-Range: bytes */<total>`。
+/// 返回 `(状态码, 字节, Content-Type, Content-Range 头或 None)`。
+fn media_route(
+    dir: &Path,
+    path: &str,
+    range: Option<&str>,
+) -> (u16, Vec<u8>, &'static str, Option<String>) {
+    let not_found = || {
+        (
+            404,
+            "{\"status\":\"not_found\",\"message\":\"没有这个媒体文件\"}"
+                .as_bytes()
+                .to_vec(),
+            JSON,
+            None,
+        )
+    };
+    let Some(rel) = path.strip_prefix("/media/") else {
+        return not_found();
+    };
+    if rel.is_empty() || rel.contains('\\') {
+        return not_found();
+    }
+    let mut parts = rel.split('/');
+    let first = parts.next().unwrap_or("");
+    if first != "media" && first != "gen" {
+        return not_found();
+    }
+    if rel
+        .split('/')
+        .any(|c| c.is_empty() || c == ".." || c == ".")
+    {
+        return not_found();
+    }
+    let Some(ctype) = media_content_type(rel) else {
+        return not_found();
+    };
+    let bytes = match std::fs::read(dir.join(rel)) {
+        Ok(b) => b,
+        Err(_) => return not_found(),
+    };
+    let total = bytes.len() as u64;
+    match parse_range(range, total) {
+        Ok(None) => (200, bytes, ctype, None),
+        Ok(Some((start, end))) => {
+            let body = bytes[start as usize..=end as usize].to_vec();
+            (
+                206,
+                body,
+                ctype,
+                Some(format!("bytes {start}-{end}/{total}")),
+            )
+        }
+        Err(()) => (416, Vec::new(), ctype, Some(format!("bytes */{total}"))),
+    }
+}
+
 /// `GET /api/export`：按当前编译结果生成 `.otio` 字节流（附件下载用）。
 fn export_route(dir: &Path) -> (u16, Vec<u8>) {
     let src = match read_src_r(dir) {
@@ -902,19 +1032,41 @@ fn handle(dir: &Path, method: &str, path: &str, body: &[u8]) -> (u16, String, &'
 
 const JSON: &str = "application/json; charset=utf-8";
 
-fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) {
-    let reason = match status {
+fn reason(status: u16) -> &'static str {
+    match status {
         200 => "OK",
+        206 => "Partial Content",
         400 => "Bad Request",
         404 => "Not Found",
         409 => "Conflict",
         413 => "Content Too Large",
+        416 => "Range Not Satisfiable",
         _ => "Internal Server Error",
-    };
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    }
+}
+
+fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) {
+    respond_extra(stream, status, content_type, body, None);
+}
+
+/// 带可选 `Content-Range` 的响应（`GET /media/` 的 206/416 用；其余路由走 `respond`）。
+/// 固定发 `Accept-Ranges: bytes`，告诉浏览器这个出口能 seek。
+fn respond_extra(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    content_range: Option<&str>,
+) {
+    let mut head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n",
+        reason(status),
         body.len()
     );
+    if let Some(cr) = content_range {
+        head.push_str(&format!("Content-Range: {cr}\r\n"));
+    }
+    head.push_str("Connection: close\r\n\r\n");
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
 }
@@ -935,6 +1087,7 @@ fn serve_conn(mut stream: TcpStream, dir: &Path, lock: &Mutex<()>) {
     let method = method.to_string();
     let path = raw_path.split('?').next().unwrap_or("/").to_string();
     let mut len = 0usize;
+    let mut range: Option<String> = None;
     let mut lines = 0;
     loop {
         let mut h = String::new();
@@ -952,6 +1105,9 @@ fn serve_conn(mut stream: TcpStream, dir: &Path, lock: &Mutex<()>) {
         if let Some(v) = t.to_ascii_lowercase().strip_prefix("content-length:") {
             len = v.trim().parse().unwrap_or(0);
         }
+        if let Some(v) = t.to_ascii_lowercase().strip_prefix("range:") {
+            range = Some(v.trim().to_string());
+        }
     }
     if len > MAX_BODY {
         respond(&mut stream, 413, JSON, b"{\"status\":\"too_large\"}");
@@ -966,6 +1122,12 @@ fn serve_conn(mut stream: TcpStream, dir: &Path, lock: &Mutex<()>) {
     if method == "GET" && path.starts_with("/gen/") {
         let (code, bytes, ctype) = gen_route(dir, &path);
         respond(&mut stream, code, ctype, &bytes);
+        return;
+    }
+    // /media/<path> 是媒体原文件直出（视频/图片/音频，带 Range），不走 JSON handle。
+    if method == "GET" && path.starts_with("/media/") {
+        let (code, bytes, ctype, content_range) = media_route(dir, &path, range.as_deref());
+        respond_extra(&mut stream, code, ctype, &bytes, content_range.as_deref());
         return;
     }
     // /api/export 是文件下载（带 Content-Disposition），不走通用的 JSON handle。
@@ -1336,6 +1498,107 @@ mod tests {
         }
         let (code, _, _) = gen_route(&dir, "/gen/n_S9.9.wav");
         assert_eq!(code, 404);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_route_serves_full_file_and_range() {
+        // B-A1：整包 200 + 单段 Range 206（闭区间/开区间/后缀段）
+        let dir = copy_fixture("media-full");
+        fs::create_dir_all(dir.join("media/user_upload")).unwrap();
+        let data: Vec<u8> = (0..100u8).collect();
+        fs::write(dir.join("media/user_upload/t.mp4"), &data).unwrap();
+        let (code, bytes, ctype, cr) = media_route(&dir, "/media/media/user_upload/t.mp4", None);
+        assert_eq!(code, 200);
+        assert_eq!(ctype, "video/mp4");
+        assert_eq!(cr, None);
+        assert_eq!(bytes, data);
+        let (code, bytes, _, cr) =
+            media_route(&dir, "/media/media/user_upload/t.mp4", Some("bytes=10-19"));
+        assert_eq!(code, 206);
+        assert_eq!(bytes, data[10..20]);
+        assert_eq!(cr.as_deref(), Some("bytes 10-19/100"));
+        let (code, bytes, _, cr) =
+            media_route(&dir, "/media/media/user_upload/t.mp4", Some("bytes=90-"));
+        assert_eq!(code, 206);
+        assert_eq!(bytes, data[90..100]);
+        assert_eq!(cr.as_deref(), Some("bytes 90-99/100"));
+        let (code, bytes, _, cr) =
+            media_route(&dir, "/media/media/user_upload/t.mp4", Some("bytes=-10"));
+        assert_eq!(code, 206);
+        assert_eq!(bytes, data[90..100]);
+        assert_eq!(cr.as_deref(), Some("bytes 90-99/100"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_route_range_unsatisfiable_is_416() {
+        // B-A1：首 ≥ 总长、后缀 0 → 416 + bytes */total
+        let dir = copy_fixture("media-416");
+        fs::create_dir_all(dir.join("media/user_upload")).unwrap();
+        fs::write(dir.join("media/user_upload/t.mp4"), vec![0u8; 100]).unwrap();
+        for bad in ["bytes=100-200", "bytes=150-", "bytes=-0"] {
+            let (code, bytes, _, cr) =
+                media_route(&dir, "/media/media/user_upload/t.mp4", Some(bad));
+            assert_eq!(code, 416, "{bad}");
+            assert!(bytes.is_empty());
+            assert_eq!(cr.as_deref(), Some("bytes */100"), "{bad}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_route_malformed_range_is_ignored() {
+        // B-A1：写坏的 Range（非数字、多段、未知单位）只当没 Range，不杀播放
+        let dir = copy_fixture("media-badrange");
+        fs::create_dir_all(dir.join("media/user_upload")).unwrap();
+        let data: Vec<u8> = (0..100u8).collect();
+        fs::write(dir.join("media/user_upload/t.mp4"), &data).unwrap();
+        for bad in [
+            "bytes=abc",
+            "bytes=0-9,20-29",
+            "items=0-9",
+            "bytes=",
+            "bytes=10",
+        ] {
+            let (code, bytes, _, cr) =
+                media_route(&dir, "/media/media/user_upload/t.mp4", Some(bad));
+            assert_eq!(code, 200, "{bad}");
+            assert_eq!(bytes, data, "{bad}");
+            assert_eq!(cr, None, "{bad}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_route_rejects_traversal_other_dirs_unknown_ext_missing() {
+        // B-A1：`..`、其他顶层目录、未知扩展名、不存在的文件、空路径一律 404
+        let dir = copy_fixture("media-404");
+        fs::create_dir_all(dir.join("media/user_upload")).unwrap();
+        fs::write(dir.join("media/user_upload/t.mp4"), b"DATA").unwrap();
+        fs::write(dir.join("media/user_upload/t.xyz"), b"DATA").unwrap();
+        for bad in [
+            "/media/../intent.yaml",
+            "/media/media/../../intent.yaml",
+            "/media/media/user_upload/../../intent.yaml",
+            "/media/intent.yaml",
+            "/media/gen/../intent.yaml",
+            "/media/media/user_upload/t.xyz",
+            "/media/media/user_upload/missing.mp4",
+            "/media/",
+            "/media",
+            "/media/media/user_upload/t.mp4/",
+        ] {
+            let (code, _, _, _) = media_route(&dir, bad, None);
+            assert_eq!(code, 404, "{bad}");
+        }
+        // gen/ 目录同样可读（任务书口径），扩展名表里有 wav
+        fs::create_dir_all(dir.join("gen")).unwrap();
+        fs::write(dir.join("gen/n_S1.1.wav"), b"RIFF").unwrap();
+        let (code, bytes, ctype, _) = media_route(&dir, "/media/gen/n_S1.1.wav", None);
+        assert_eq!(code, 200);
+        assert_eq!(ctype, "audio/wav");
+        assert_eq!(bytes, b"RIFF");
         let _ = fs::remove_dir_all(&dir);
     }
 

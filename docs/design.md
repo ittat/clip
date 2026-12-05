@@ -818,7 +818,7 @@ next: [1] commit cs:043  [2] propose remove n:S2.3 (-4.1s)  [3] candidates S2.b2
 | 平台 | **桌面端优先** ✅ |
 | 核心库 | **Rust** ✅（可编译成 WASM） |
 | 外壳 | Tauri（Web 前端 + 嵌入式原生预览） |
-| 预览 / 导出 | MVP 用 FFmpeg 滤镜图 → 之后换成自研 wgpu 合成器，预览和导出共用 |
+| 预览 / 导出 | 档 A 已实现（阶段 7）：浏览器播原片——`GET /media/` Range 出口 + 墙钟同步，视频默认静音；FFmpeg 滤镜图合成预览（MVP）与自研 wgpu 合成器仍是下一步，预览和导出共用 |
 | 解码 / 编码 | FFmpeg |
 | 互通 | OpenTimelineIO（FCPXML/EDL） |
 | 存储 | YAML + 内容寻址存储 |
