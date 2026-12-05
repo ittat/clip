@@ -73,9 +73,9 @@ type YamlMapping = serde_yaml_ng::Mapping;
 /// `locks/generate.lock.json` 的形状：与 TTS 锁同族（`{entries, format}` +
 /// pretty JSON + 末尾换行；未动条目重写后逐字节不变）。
 #[derive(Serialize, Deserialize)]
-struct GenerateLockFile {
-    entries: BTreeMap<String, LockRecord>,
-    format: u32,
+pub(crate) struct GenerateLockFile {
+    pub(crate) entries: BTreeMap<String, LockRecord>,
+    pub(crate) format: u32,
 }
 
 impl Default for GenerateLockFile {
@@ -811,7 +811,9 @@ fn print_empty_note(json_out: bool, note: &str) {
     }
 }
 
-fn read_generate_lock(dir: &Path) -> Result<GenerateLockFile, String> {
+/// 读锁文件（渲染复用同一份解析——锁文件格式只有一个主人，原则⑤；
+/// 缺文件时为空表，调用方按无锁处理）。
+pub(crate) fn read_generate_lock(dir: &Path) -> Result<GenerateLockFile, String> {
     match fs::read_to_string(dir.join(GENERATE_LOCK_FILE)) {
         Ok(text) => serde_json::from_str(&text).map_err(|e| format!("锁文件解析失败：{e}")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(GenerateLockFile::default()),

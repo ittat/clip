@@ -103,6 +103,13 @@
   .preview-box { position: relative; width: 100%; max-height: 480px; aspect-ratio: 16 / 9; background: #000; border-radius: 8px; overflow: hidden; }
   .preview-box video, .preview-box img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: none; }
   .preview-box video.on, .preview-box img.on { display: block; }
+  /* 成片渲染（阶段 7 档 B）：原片/成片切换 + 合成预览 + 进度 + 取消 + 下载 */
+  .render-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; font-size: 13px; }
+  .render-bar button { padding: 4px 10px; border: 1px solid #d1d5db; border-radius: 6px; background: #fff; cursor: pointer; }
+  .render-bar button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .render-bar button.on { background: #2563eb; border-color: #2563eb; color: #fff; }
+  .render-bar progress { width: 120px; height: 10px; }
+  .render-bar .render-label { color: #6b7280; }
   #previewBlack { position: absolute; inset: 0; display: none; background: #000; color: #9ca3af; align-items: center; justify-content: center; flex-direction: column; gap: 8px; padding: 12px; }
   #previewBlack.on { display: flex; }
   #previewBlack .ph-card { background: #111827; border-color: #4b5563; color: #d1d5db; max-width: 100%; }
@@ -213,7 +220,16 @@
   <div id="sections"></div>
   <div class="tl-card" id="preview">
     <h2>预览</h2>
-    <div class="tl-hint">按时间线播原片：视频默认静音只播画面，旁白和音乐另外同步播；点标尺放播放头、点 ▶ 从播放头播，空格暂停；没播的时候这里显示播放头那一帧。</div>
+    <div class="tl-hint">按时间线播原片：视频默认静音只播画面，旁白和音乐另外同步播；点标尺放播放头、点 ▶ 从播放头播，空格暂停；没播的时候这里显示播放头那一帧。想看成片点「合成预览」渲一个 mp4，渲完自动切到成片。</div>
+    <div class="render-bar" id="renderBar">
+      <button id="modeSourceBtn" class="on" title="按时间线播原片（档 A）：视频默认静音只播画面，旁白和音乐另外同步播">原片</button>
+      <button id="modeFilmBtn" disabled title="播合成好的成片 mp4：旁白与音乐已混好，有声">成片</button>
+      <button id="renderBtn" title="FFmpeg 合成整片 mp4（720×1280、25fps），写 build/export.mp4；耗时按片长，CPU 编码">合成预览</button>
+      <button id="renderCancelBtn" hidden title="取消本次渲染，删暂存">取消</button>
+      <progress id="renderProgress" max="100" value="0" hidden></progress>
+      <span id="renderLabel" class="render-label">还没合成过成片</span>
+      <a id="renderDownload" class="dl" href="#" download="export.mp4" hidden>下载成片</a>
+    </div>
     <div class="preview-box" id="previewBox">
       <video id="previewVideo" muted playsinline preload="auto"></video>
       <img id="previewStill" alt="">
@@ -267,6 +283,7 @@
   时间线（阶段 4 M2）：拖停顿时停顿终点吸附到段落起点、节拍起点、小节线（吸附值仍受 flex 夹制，超了不吸附，吸附时弹簧描金边、总长栏写吸附目标）；拖画面片段左右边修整入点/出点，只改媒体窗口、不动节拍跨度，落成 {cut: in}/{cut: out} 补丁（同槽位同边再修就改原补丁的锚点，不新建；修整 V1 片段的入点会在该槽位留出空隙，属实）；选中节拍按 Delete 波纹删除，下游前移预演、按 Enter 确认、Esc 取消，总长变化写状态栏；冻结段修整/删除被拒。
   时间线（阶段 4 M3）：点标尺放播放头（红线 + 时间码），点 ▶ 或按空格从播放头播旁白音频（A1 的 gen/*.wav，浏览器播），播放头按墙钟跟随音频走，播完停在片尾；没真音频的句子在 A1 片段与脚本视图里都标“未合成”，播到那段静音、不跳过位置；音频文件损坏/不存在时状态栏明确报错。求解器可能把某句旁白变速 ±8%，那句里音频与播放头会差一点，属实。
   预览（阶段 7 档 A）：预览区按时间线播原片——视频槽位播 media 里的原视频（默认静音只播画面），图片槽位静帧显示，没画面的时间段黑场（未生成的占位段贴 D117 占位卡）；音乐另走第二路音频，与旁白同按墙钟同步。播放头按墙钟走，视频只作定位与纠偏（漂移超 150ms 重定位）；视频解不出来那段只显示黑场、时间照走。没播的时候预览区显示播放头那一帧。
+  成片渲染（阶段 7 档 B）：点「合成预览」用 FFmpeg 把时间线拼成一个 mp4（720×1280、25fps，旁白加音乐混好），写 build/export.mp4；「成片」切过去直接播它（有声），「原片」切回按段播原片；渲染时有进度条、可取消；同一工程同时只渲一个。
   小屏幕（≤640px）只留脚本视图和预览（设计 §10）：大纲、时间线、素材库、补丁都隐藏，预览区在脚本视图上方，时间线操作请用桌面浏览器。
 </footer>
 <script>
@@ -294,12 +311,21 @@ let mediaCache = null; // 上一次 /api/media 的返回（重渲染按钮状态
 let candToken = 0; // 候选请求的令牌：选中的节拍变了，旧的返回直接丢弃
 let searchTimer = null;
 
+// 成片渲染（B-B4）：'source' 按段播原片（档 A），'film' 直接播合成好的 mp4。
+// filmUrl 是成片文件地址（/api/render/<id>/file）；renderJob 是最新渲染任务。
+let renderMode = 'source';
+let renderJob = null;
+let renderTimer = null;
+let filmUrl = null;
+let filmPlaying = false;
+
 async function load() {
   const r = await fetch('/api/project');
   const p = await r.json();
   current = p;
   render(p);
   runSearch(); // 进页面就列出全部镜头
+  refreshRenderState(); // 成片按钮状态（有无 build/export.mp4）
 }
 
 function sectionOfBeat(id) {
@@ -1458,6 +1484,7 @@ function preloadNext(cs, segs) {
 // 没播的时候预览区也显示播放头那一帧（点标尺就能看画面，不用先按播放）
 function showPreviewAt(cs) {
   if (!current) return;
+  if (renderMode === 'film') return; // 成片模式下预览区归成片视频管
   const v = $('#previewVideo');
   if (!v) return;
   const seg = visualAt(visualSegments(current), cs);
@@ -1532,6 +1559,185 @@ function musicTick(cs) {
   }
 }
 
+// ── 成片渲染（B-B4）：原片/成片切换 + 合成预览 + 进度 + 取消 ──
+// 成片与原片共用同一个 <video>：原片模式静音、按段换 src；成片模式有声、
+// 整片直通。两套播放状态机互斥，切模式时先停掉另一套。
+
+function syncRenderModeBtns() {
+  const s = $('#modeSourceBtn'), f = $('#modeFilmBtn');
+  if (s) s.classList.toggle('on', renderMode === 'source');
+  if (f) f.classList.toggle('on', renderMode === 'film');
+}
+
+function switchRenderMode(mode) {
+  if (mode === renderMode) return;
+  const v = $('#previewVideo');
+  if (mode === 'film') {
+    if (!filmUrl) return;
+    if (playState) pausePlayback();
+    renderMode = 'film';
+    filmPlaying = false;
+    if (v) {
+      v.muted = false; // 成片自带混好的旁白+音乐，有声播
+      showVideoEl();
+      if (!v.currentSrc || v.currentSrc.indexOf(filmUrl) === -1) v.src = filmUrl;
+      v.currentTime = Math.max(0, (playheadCs || 0) / 100);
+      v.pause();
+    }
+    vidState.key = null;
+  } else {
+    if (v) { v.pause(); v.muted = true; }
+    renderMode = 'source';
+    filmPlaying = false;
+    vidState.key = null;
+    showPreviewAt(playheadCs == null ? 0 : playheadCs);
+  }
+  syncRenderModeBtns();
+  updatePlayhead();
+  const b = $('#playBtn');
+  if (b) b.textContent = '▶ 播放';
+}
+
+function toggleFilmPlay() {
+  const v = $('#previewVideo');
+  if (!v || !filmUrl) return;
+  if (!v.paused && !v.ended) {
+    v.pause();
+    filmPlaying = false;
+  } else {
+    if (v.ended || playheadCs == null || playheadCs >= (current ? current.total_cs : 0)) {
+      v.currentTime = 0; // 播完后按 ▶ 从头播
+    } else {
+      v.currentTime = Math.max(0, playheadCs / 100);
+    }
+    const pr = v.play();
+    if (pr && pr.catch) pr.catch(() => {});
+    filmPlaying = true;
+  }
+  const b = $('#playBtn');
+  if (b) b.textContent = filmPlaying ? '⏸ 暂停' : '▶ 播放';
+}
+
+function startRenderPoll() {
+  if (renderTimer) return;
+  renderTimer = setInterval(() => { pollRenderOnce(); }, 1000);
+}
+
+function stopRenderPoll() {
+  if (renderTimer) { clearInterval(renderTimer); renderTimer = null; }
+}
+
+async function refreshRenderState() {
+  let job = null;
+  try {
+    const r = await fetch('/api/render');
+    job = await r.json();
+  } catch (e) { return; }
+  renderJob = job;
+  const label = $('#renderLabel'), prog = $('#renderProgress'),
+    cancelBtn = $('#renderCancelBtn'), dl = $('#renderDownload'),
+    filmBtn = $('#modeFilmBtn'), renderBtn = $('#renderBtn');
+  if (!job || job.status === 'none') {
+    if (filmBtn) filmBtn.disabled = true;
+    if (dl) dl.hidden = true;
+    if (prog) prog.hidden = true;
+    if (cancelBtn) cancelBtn.hidden = true;
+    if (renderBtn) renderBtn.disabled = false;
+    if (label) label.textContent = '还没合成过成片';
+    filmUrl = null;
+    stopRenderPoll();
+    return;
+  }
+  if (job.status === 'done') {
+    filmUrl = '/api/render/' + job.job_id + '/file';
+    if (filmBtn) filmBtn.disabled = false;
+    if (dl) { dl.hidden = false; dl.href = filmUrl; }
+    if (prog) prog.hidden = true;
+    if (cancelBtn) cancelBtn.hidden = true;
+    if (renderBtn) renderBtn.disabled = false;
+    if (label) label.textContent = '成片已就绪';
+    stopRenderPoll();
+    return;
+  }
+  if (job.status === 'failed') {
+    if (filmBtn) filmBtn.disabled = !filmUrl;
+    if (prog) prog.hidden = true;
+    if (cancelBtn) cancelBtn.hidden = true;
+    if (renderBtn) renderBtn.disabled = false;
+    if (label) label.textContent = '渲染失败：' + (job.error || '未知错误');
+    stopRenderPoll();
+    return;
+  }
+  // queued / running：显示进度、轮询。
+  if (prog) { prog.hidden = false; prog.value = job.progress || 0; }
+  if (cancelBtn) cancelBtn.hidden = false;
+  if (renderBtn) renderBtn.disabled = true;
+  if (label) label.textContent = '渲染中 ' + (job.progress || 0) + '%';
+  startRenderPoll();
+}
+
+async function pollRenderOnce() {
+  if (!renderJob || !renderJob.job_id) { stopRenderPoll(); return; }
+  let job = null;
+  try {
+    const r = await fetch('/api/render/' + renderJob.job_id);
+    if (!r.ok) { stopRenderPoll(); return; }
+    job = await r.json();
+  } catch (e) { return; }
+  renderJob = job;
+  if (job.status === 'done') {
+    await refreshRenderState();
+    switchRenderMode('film'); // 本次点的渲染完成了，自动切到成片
+  } else if (job.status === 'failed') {
+    await refreshRenderState();
+  } else {
+    const prog = $('#renderProgress'), label = $('#renderLabel');
+    if (prog) prog.value = job.progress || 0;
+    if (label) label.textContent = '渲染中 ' + (job.progress || 0) + '%';
+  }
+}
+
+async function startRender() {
+  const renderBtn = $('#renderBtn');
+  if (renderBtn) renderBtn.disabled = true;
+  let r;
+  try {
+    r = await fetch('/api/render', { method: 'POST' });
+  } catch (e) {
+    const label = $('#renderLabel');
+    if (label) label.textContent = '渲染请求发不出去：' + e;
+    if (renderBtn) renderBtn.disabled = false;
+    return;
+  }
+  const job = await r.json();
+  if (r.status === 202) {
+    renderJob = { job_id: job.job_id, status: 'queued', progress: 0 };
+    startRenderPoll();
+    const label = $('#renderLabel');
+    if (label) label.textContent = '渲染中 0%';
+    const prog = $('#renderProgress');
+    if (prog) { prog.hidden = false; prog.value = 0; }
+    const cancelBtn = $('#renderCancelBtn');
+    if (cancelBtn) cancelBtn.hidden = false;
+    return;
+  }
+  if (renderBtn) renderBtn.disabled = false;
+  const label = $('#renderLabel');
+  if (label) {
+    if (r.status === 409 && job.status === 'busy') label.textContent = '已有渲染在跑，稍后再试';
+    else if (r.status === 409) label.textContent = '渲染被占位卡拦住了：' + (job.message || '');
+    else label.textContent = '渲染失败：' + (job.message || r.status);
+  }
+}
+
+async function cancelRender() {
+  if (!renderJob || !renderJob.job_id) return;
+  try {
+    await fetch('/api/render/' + renderJob.job_id + '/cancel', { method: 'POST' });
+  } catch (e) { /* 下一轮轮询会看到终态 */ }
+  pollRenderOnce();
+}
+
 // <video> 解码失败：该段记失败、只显示黑场，时间照走、不停播（任务书决策 7）。
 // 报错的若是旧加载（已换段），直接忽略。
 (function () {
@@ -1547,9 +1753,42 @@ function musicTick(cs) {
   });
 })();
 
+// 成片模式（B-B4）：播放头跟成片视频走；播完停在片尾。
+(function () {
+  const pv = $('#previewVideo');
+  if (!pv) return;
+  pv.addEventListener('timeupdate', () => {
+    if (renderMode !== 'film' || !current) return;
+    playheadCs = Math.min(current.total_cs, Math.round(pv.currentTime * 100));
+    updatePlayhead();
+  });
+  pv.addEventListener('ended', () => {
+    if (renderMode !== 'film') return;
+    filmPlaying = false;
+    if (current) playheadCs = current.total_cs;
+    const b = $('#playBtn');
+    if (b) b.textContent = '▶ 播放';
+    updatePlayhead();
+    const st = $('#status');
+    if (st) st.textContent = '播完了 · 总长 ' + fmt(current.total_cs);
+  });
+  pv.addEventListener('error', () => {
+    if (renderMode !== 'film' || !filmUrl || !pv.currentSrc || pv.currentSrc.indexOf(filmUrl) === -1) return;
+    const st = $('#status');
+    if (st) st.innerHTML = '<span class="err">成片播不出来：文件可能损坏或浏览器解不了，重新合成试试</span>';
+  });
+})();
+
 function setPlayhead(cs) {
   if (!current) return;
   playheadCs = Math.max(0, Math.min(current.total_cs, Math.round(cs)));
+  if (renderMode === 'film') {
+    // 成片模式：标尺只给成片视频定位，不走档 A 的段切换。
+    const v = $('#previewVideo');
+    if (v && filmUrl) v.currentTime = Math.max(0, playheadCs / 100);
+    updatePlayhead();
+    return;
+  }
   if (playState) { // 播着的时候点标尺：从新位置续播
     playState.t0 = Date.now();
     playState.cs0 = playheadCs;
@@ -1566,7 +1805,7 @@ function updatePlayhead() {
   const label = $('#playheadLabel');
   const text = playheadCs == null
     ? '播放头 —（点标尺放置）'
-    : '播放头 ' + tcLabel(playheadCs / 100) + (playState ? ' · 播放中' : '');
+    : '播放头 ' + tcLabel(playheadCs / 100) + ((playState || filmPlaying) ? ' · 播放中' : '');
   if (label) label.textContent = text;
   let el = document.querySelector('.tl-playhead');
   // 首次放播放头时时间线里还没有红线元素，重画一次把它画出来
@@ -1650,6 +1889,7 @@ function pausePlayback() {
 }
 
 function togglePlay() {
+  if (renderMode === 'film') { toggleFilmPlay(); return; }
   if (playState) pausePlayback();
   else startPlayback();
 }
@@ -2192,6 +2432,10 @@ $('#zoomOut').addEventListener('click', zoomOut);
 $('#zoomFit').addEventListener('click', zoomFitAll);
 $('#zoomSel').addEventListener('click', zoomFitSelection);
 $('#playBtn').addEventListener('click', togglePlay);
+$('#modeSourceBtn').addEventListener('click', () => switchRenderMode('source'));
+$('#modeFilmBtn').addEventListener('click', () => switchRenderMode('film'));
+$('#renderBtn').addEventListener('click', startRender);
+$('#renderCancelBtn').addEventListener('click', cancelRender);
 $('#layoutToggle').addEventListener('click', () => setLayout(layoutMode === 'timeline' ? 'script' : 'timeline'));
 document.addEventListener('keydown', (e) => {
   const t = e.target;
