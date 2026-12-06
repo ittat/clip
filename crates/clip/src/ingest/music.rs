@@ -11,7 +11,8 @@
 //!
 //! 与 `resynth.rs` 的 `WhisperAsr` 同款做法：助手脚本用 `include_str!`
 //! 编译进二进制，运行时写临时文件再调；python 路径由环境变量
-//! `MUSIC_PYTHON` 指定，缺省与 `WHISPER_PYTHON` 同一个 venv
+//! `MUSIC_PYTHON` 指定，未设时回落 `WHISPER_PYTHON`（同一个 venv），
+//! 都未设时用缺省路径
 //!（`~/workspace/ai-video-editor/data/venv-whisper/bin/python`）；
 //! 超时 300 秒，超时杀进程；结果走 out.json 文件，不走管道。
 //!
@@ -58,16 +59,24 @@ const CONFIDENCE_MIN: f64 = 1.5;
 /// 拍号：C-M1 只认 4/4（检测拍号超出范围，列为未决）。
 const METER: u32 = 4;
 
-/// python 路径：先读环境变量 `MUSIC_PYTHON`，缺省与 `WHISPER_PYTHON`
-/// 同一个 venv。
-fn resolve_python() -> String {
-    std::env::var("MUSIC_PYTHON")
-        .ok()
+/// python 路径回落链（纯函数，方便单测；不在测试里改环境变量，
+/// 并行测试共享 env 会竞态）：`MUSIC_PYTHON` → `WHISPER_PYTHON` →
+/// 缺省 venv 路径。空串当未设。两个变量本就指向同一个 venv，
+/// 只设一个时不该去找不存在的缺省路径（2026-12-06 冰雹样片实测卡点）。
+fn resolve_python_from(music: Option<String>, whisper: Option<String>, home: &str) -> String {
+    music
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            let home = std::env::var("HOME").unwrap_or_default();
-            format!("{home}/workspace/ai-video-editor/data/venv-whisper/bin/python")
-        })
+        .or_else(|| whisper.filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| format!("{home}/workspace/ai-video-editor/data/venv-whisper/bin/python"))
+}
+
+/// python 路径：读环境变量走 `resolve_python_from` 回落链。
+fn resolve_python() -> String {
+    resolve_python_from(
+        std::env::var("MUSIC_PYTHON").ok(),
+        std::env::var("WHISPER_PYTHON").ok(),
+        &std::env::var("HOME").unwrap_or_default(),
+    )
 }
 
 /// BPM 取整到最近的能整除 `60 * 705600000`（一分钟的 flicks 数）的整数，
@@ -191,7 +200,7 @@ pub fn analyze(path: &Path, work: &Path, bpm_override: Option<u32>) -> Result<Mu
     let python = resolve_python();
     if !Path::new(&python).exists() {
         return Err(format!(
-            "找不到音乐分析的 python：{python}（设 MUSIC_PYTHON 指定）"
+            "找不到音乐分析的 python：{python}（设 MUSIC_PYTHON 或 WHISPER_PYTHON 指定）"
         ));
     }
     fs::create_dir_all(work).map_err(|e| format!("创建工作目录 {} 失败：{e}", work.display()))?;
@@ -292,6 +301,34 @@ fn run_helper(python: &str, script: &Path, audio: &Path, out: &Path) -> Result<(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn resolve_python_fallback_chain() {
+        // 只设 MUSIC_PYTHON：用它。
+        assert_eq!(
+            resolve_python_from(
+                Some("/m/python".into()),
+                Some("/w/python".into()),
+                "/home/x"
+            ),
+            "/m/python"
+        );
+        // 只设 WHISPER_PYTHON：回落到它，不去找缺省路径。
+        assert_eq!(
+            resolve_python_from(None, Some("/w/python".into()), "/home/x"),
+            "/w/python"
+        );
+        // 都不设：缺省 venv 路径。
+        assert_eq!(
+            resolve_python_from(None, None, "/home/x"),
+            "/home/x/workspace/ai-video-editor/data/venv-whisper/bin/python"
+        );
+        // 空串当未设，继续回落。
+        assert_eq!(
+            resolve_python_from(Some(String::new()), Some("/w/python".into()), "/home/x"),
+            "/w/python"
+        );
+    }
 
     #[test]
     fn snap_bpm_takes_nearest_divisor_ties_go_lower() {
@@ -477,7 +514,7 @@ mod tests {
     fn skip_if_no_python() -> bool {
         let python = resolve_python();
         if !Path::new(&python).exists() {
-            eprintln!("跳过端到端测试：找不到 {python}（设 MUSIC_PYTHON 指定）");
+            eprintln!("跳过端到端测试：找不到 {python}（设 MUSIC_PYTHON 或 WHISPER_PYTHON 指定）");
             true
         } else {
             false

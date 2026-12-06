@@ -11,8 +11,8 @@
 //! - `index`：`media/index.yaml` 生成与重跑合并。
 //! - 本文件（`mod`）：编排 `run_ingest` + 共享类型 + 确定性 helpers。
 //!
-//! 原则（设计 §1）：③ 看是一次性成本——重跑同一份素材直接复用旧结果，
-//! 不重复调模型；④ 能确定的事交给程序——ID、归一化、合并规则全是确定函数；
+//! 原则（设计 §1）：③ 看是一次性成本——重跑同一份素材直接复用旧结果
+//!（前提是真看过：分析失败无产出不算，D118），不重复调模型；④ 能确定的事交给程序——ID、归一化、合并规则全是确定函数；
 //! ⑤ 每条事实只有一个主人——描述只进 index，锚点只按素材坐标。
 
 use std::collections::BTreeMap;
@@ -581,8 +581,19 @@ pub fn run_ingest(
         };
         let media_path = media_dir.join(&dest_name);
 
-        // 7. 合并判定（原则 ③）：哈希一致就复用旧条目，跳过 2–5 步。
-        if !opts.force && existing.sources.get(&src_rel).is_some_and(|h| h == &hash) {
+        // 7. 合并判定（原则 ③ + D118）：哈希一致且该 src 在旧索引里真有
+        // 产出条目（镜头或音乐）才复用旧条目，跳过 2–5 步。原则③「看是
+        // 一次性成本」的前提是真看过：上次分析失败降级（音乐 python 找不到、
+        // 置信度被拒等）时 sources 哈希与 provenance 照样写了盘，但没有任何
+        // 产出条目——那不算看过。只认哈希会把失败记成已处理，补好环境重跑
+        // 也被静默跳过、音乐永远入不了库（2026-12-06 冰雹样片实测假成功）。
+        // 两者皆无就不复用、重新分析，已中毒的旧索引也能自愈。镜头在而
+        // desc 空（VLM 失败留空）仍算有产出、照旧复用，那是已接受的降级，
+        // 不在本判定内（回填走 --force / clip embed）。
+        let hash_known = existing.sources.get(&src_rel).is_some_and(|h| h == &hash);
+        let has_output = existing.shots.values().any(|s| s.src == src_rel)
+            || existing.music.values().any(|m| m.src == src_rel);
+        if !opts.force && hash_known && has_output {
             let old_shots: Vec<IndexShot> = existing
                 .shots
                 .values()
@@ -608,6 +619,24 @@ pub fn run_ingest(
             });
             continue;
         }
+
+        // 自愈重分析（哈希已知但无产出，D118）时旧 provenance 行原样保留
+        //（D44），不被上传缺省行覆盖；有 sidecar 时以 sidecar 为准。
+        let fresh_provenance = if hash_known && sidecar_prov.is_none() {
+            existing
+                .provenance
+                .get(&src_rel)
+                .cloned()
+                .unwrap_or_else(|| provenance.clone())
+        } else {
+            provenance.clone()
+        };
+        // 内容寻址去重命中时文件没复制到新路径，分析要读已入库的那份。
+        let media_path = if reuse_src.is_some() {
+            dir.join(&src_rel)
+        } else {
+            media_path
+        };
 
         // 3. probe 判类型：probe 失败（读不出媒体信息）就是输入错误，直接失败，
         // 不静默走音乐分支再 warning 跳过（原则 ⑦：输入错误要明确失败）。
@@ -695,7 +724,7 @@ pub fn run_ingest(
                 shots,
                 music: None,
                 marks,
-                provenance: Some(provenance),
+                provenance: Some(fresh_provenance),
             });
         } else {
             // 非视频：走音乐分支；分析出错时只记 warning、跳过该文件音乐条目，
@@ -720,7 +749,7 @@ pub fn run_ingest(
                 shots: Vec::new(),
                 music,
                 marks: Vec::new(),
-                provenance: Some(provenance),
+                provenance: Some(fresh_provenance),
             });
         }
     }
