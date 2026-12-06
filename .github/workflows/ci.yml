@@ -23,8 +23,17 @@ jobs:
           elif [ "$RUNNER_OS" = "macOS" ]; then
             brew install ffmpeg
           elif [ "$RUNNER_OS" = "Windows" ]; then
-            choco install ffmpeg -y
+            # choco 下载失败（源站 503）时退出码仍可能是 0，装完必须当场验；
+            # 503 是瞬时的，重试几次
+            for i in 1 2 3; do
+              choco install ffmpeg -y && ffmpeg -version >/dev/null 2>&1 && break
+              echo "choco 装 ffmpeg 第 $i 次没成，重试"
+              sleep 10
+            done
           fi
+          # 装没装上当场验，别等测试报 program not found
+          ffmpeg -version >/dev/null
+          ffprobe -version >/dev/null
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
