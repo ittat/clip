@@ -472,8 +472,10 @@ pub fn build_plan(
             audio_outs.concat(),
             audio_outs.len()
         ));
+        // loudnorm 输出 96kHz，强制重采样回 48kHz（每段音频已是 48kHz，
+        // 成片采样率固定一档，不随滤镜内部实现漂移——原则⑦）。
         filters.push(format!(
-            "[amix]loudnorm=I={:.1}:TP={}:LRA=11[anorm]",
+            "[amix]loudnorm=I={:.1}:TP={}:LRA=11,aresample=48000[anorm]",
             LOUDNESS_TARGET_LUFS, RENDER_LOUDNESS_TP_DB
         ));
         filters.push(format!(
@@ -503,6 +505,59 @@ pub fn ffmpeg_available() -> bool {
         .unwrap_or(false)
 }
 
+/// pid 文件路径：与 `.part` 同目录，`.part` 后缀换成 `.pid`
+/// （`.export.mp4.part` → `.export.mp4.pid`）。
+fn pid_path_for(out_part: &Path) -> PathBuf {
+    let name = out_part
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = name.strip_suffix(RENDER_PART_SUFFIX).unwrap_or(&name);
+    out_part.with_file_name(format!("{stem}.pid"))
+}
+
+/// 清理上次渲染可能留下的孤儿 ffmpeg（父进程被 kill -9 时子进程成孤儿，
+/// 继续写 `.part`）。工作区禁 `unsafe`，用不了 prctl/pre_exec 让子进程随
+/// 父进程死，只能靠 pid 文件在下次渲染开头回收：spawn 后写 pid 文件
+/// （子进程 pid + `.part` 文件名两行），这里读出来确认后杀掉。
+///
+/// 确认手段：仅 Linux 读 `/proc/<pid>/cmdline`，含记录的 `.part` 文件名
+/// 才杀——pid 会被系统复用，不确认可能误杀无关进程。非 Linux、读不到、
+/// 对不上，一律不杀、删 pid 文件放行：孤儿写完 `.part` 自行退出，下次
+/// 渲染清 `.part`，危害有界（多烧一会儿 CPU），不值得为它阻塞渲染。
+/// 本函数永不报错。
+fn cleanup_stale_ffmpeg(out_part: &Path) {
+    let pid_path = pid_path_for(out_part);
+    let Ok(content) = std::fs::read_to_string(&pid_path) else {
+        return;
+    };
+    let mut lines = content.lines();
+    let pid = lines.next().and_then(|s| s.trim().parse::<u32>().ok());
+    let part_name = lines.next().map(|s| s.trim().to_string());
+    if let (Some(pid), Some(part_name)) = (pid, part_name) {
+        kill_if_orphan(pid, &part_name);
+    }
+    let _ = std::fs::remove_file(&pid_path);
+}
+
+/// 确认 `pid` 还是那个写 `part_name` 的 ffmpeg 才杀（见
+/// [`cleanup_stale_ffmpeg`] 的 pid 复用说明）；确认不了就不杀。
+#[cfg(target_os = "linux")]
+fn kill_if_orphan(pid: u32, part_name: &str) {
+    // cmdline 是 NUL 分隔的参数表；读不到（进程已退出/无权限）即放行。
+    let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return;
+    };
+    if String::from_utf8_lossy(&cmdline).contains(part_name) {
+        let _ = Command::new("kill").arg(pid.to_string()).status();
+    }
+}
+
+/// 非 Linux 无 `/proc` 可确认，一律放行（孤儿危害有界，见
+/// [`cleanup_stale_ffmpeg`]）。
+#[cfg(not(target_os = "linux"))]
+fn kill_if_orphan(_pid: u32, _part_name: &str) {}
+
 /// 运行一次渲染：`plan` 是 [`build_plan`] 的输出，`out_part` 是暂存产物路径
 /// （调用方在成功后 rename 成 `export.mp4`，失败时删除）。
 ///
@@ -515,13 +570,18 @@ pub fn ffmpeg_available() -> bool {
 /// CLI 自己收不到信号做清理（工作区禁 `unsafe`，接不了信号 handler，也不为
 /// 这事新加依赖）；所以产物先写 `.part` 暂存、成功才 rename——半成品永不落到
 /// `export.mp4` 上；下次渲染开始时先清旧 `.part`。Web 端取消走 `cancel` 标志，
-/// 服务进程活着，能正常杀子进程、删暂存。
+/// 服务进程活着，能正常杀子进程、删暂存。服务被 kill -9 时 ffmpeg 成孤儿，
+/// 靠 pid 文件在下次渲染开头回收（见 [`cleanup_stale_ffmpeg`]）。
 pub fn run_ffmpeg(
     plan: &RenderPlan,
     out_part: &Path,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(u8),
 ) -> Result<(), String> {
+    // 先回收上次可能留下的孤儿 ffmpeg，再清旧 .part（顺序不能反：
+    // 孤儿还在写时先确认身份杀掉，.part 才归本次渲染）。
+    cleanup_stale_ffmpeg(out_part);
+    let pid_path = pid_path_for(out_part);
     let _ = std::fs::remove_file(out_part);
     if let Some(parent) = out_part.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建渲染目录失败：{e}"))?;
@@ -576,6 +636,14 @@ pub fn run_ffmpeg(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("启动 ffmpeg 失败：{e}"))?;
+    // 写 pid 文件（pid + .part 文件名）：父进程被 kill -9 时，下次渲染靠它
+    // 回收孤儿 ffmpeg（见 cleanup_stale_ffmpeg）。写失败不阻塞渲染——
+    // 最坏退回旧行为（孤儿写完 .part 自行退出）。
+    let part_name = out_part
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let _ = std::fs::write(&pid_path, format!("{}\n{part_name}\n", child.id()));
     // stderr 另起线程排空并留最后 20 行（不排空会堵住管道、ffmpeg 卡死；
     // 失败时把末尾日志带回给调用方，不只报退出码）。
     let stderr_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -619,6 +687,7 @@ pub fn run_ffmpeg(
             let _ = stderr_thread.join();
             let _ = progress_thread.join();
             let _ = std::fs::remove_file(out_part);
+            let _ = std::fs::remove_file(&pid_path);
             return Err("已取消".to_string());
         }
         match child.try_wait() {
@@ -626,6 +695,7 @@ pub fn run_ffmpeg(
                 let _ = stderr_thread.join();
                 let _ = progress_thread.join();
                 if status.success() {
+                    let _ = std::fs::remove_file(&pid_path);
                     on_progress(100);
                     return Ok(());
                 }
@@ -634,6 +704,7 @@ pub fn run_ffmpeg(
                     .unwrap_or_else(|e| e.into_inner())
                     .join("\n");
                 let _ = std::fs::remove_file(out_part);
+                let _ = std::fs::remove_file(&pid_path);
                 return Err(if tail.is_empty() {
                     format!("ffmpeg 失败（退出码 {status}）")
                 } else {
@@ -656,6 +727,7 @@ pub fn run_ffmpeg(
                 let _ = stderr_thread.join();
                 let _ = progress_thread.join();
                 let _ = std::fs::remove_file(out_part);
+                let _ = std::fs::remove_file(&pid_path);
                 return Err(format!("等 ffmpeg 退出失败：{e}"));
             }
         }
@@ -940,5 +1012,60 @@ mod tests {
         assert_eq!(fmt_tempo(1000000), "1.000000");
         assert_eq!(fmt_tempo(1075862), "1.075862");
         assert_eq!(flicks_to_cs(10555776000), 1496);
+    }
+
+    #[test]
+    fn plan_loudnorm_resamples_to_48k() {
+        let dir = fixture_dir("plan-aresample");
+        for rel in [
+            "gen/n_S1.1.wav",
+            "gen/n_S2.1.wav",
+            "gen/n_S2.2.wav",
+            "media/m1.wav",
+            "media/a.mp4",
+            "media/b.mp4",
+        ] {
+            touch(&dir, rel);
+        }
+        let plan = build_plan(&dir, &min_explainer_timeline(), &locks_with_music()).unwrap();
+        // loudnorm 输出 96kHz，终混链必须紧跟 aresample=48000 强制回 48kHz。
+        assert!(
+            plan.filter_complex
+                .contains("loudnorm=I=-16.0:TP=0:LRA=11,aresample=48000[anorm]"),
+            "{}",
+            plan.filter_complex
+        );
+    }
+
+    #[test]
+    fn cleanup_stale_ffmpeg_dead_pid() {
+        let dir = fixture_dir("pid-dead");
+        let out_part = dir.join(".export.mp4.part");
+        let pid_path = pid_path_for(&out_part);
+        assert_eq!(
+            pid_path.file_name().unwrap().to_string_lossy(),
+            ".export.mp4.pid"
+        );
+        // pid 不存在：清理不报错、pid 文件被删。
+        std::fs::write(&pid_path, "99999999\n.export.mp4.part\n").unwrap();
+        cleanup_stale_ffmpeg(&out_part);
+        assert!(!pid_path.exists());
+    }
+
+    #[test]
+    fn cleanup_stale_ffmpeg_alive_pid_not_killed() {
+        let dir = fixture_dir("pid-alive");
+        let out_part = dir.join(".export.mp4.part");
+        let pid_path = pid_path_for(&out_part);
+        // 指向活进程（测试进程自己）但 cmdline 不含 .part 名：
+        // 模拟 pid 被复用，绝不能杀；pid 文件照删。
+        std::fs::write(
+            &pid_path,
+            format!("{}\n.export.mp4.part\n", std::process::id()),
+        )
+        .unwrap();
+        cleanup_stale_ffmpeg(&out_part);
+        assert!(!pid_path.exists());
+        // 能走到这里说明没被杀（杀了测试进程就没了）。
     }
 }
