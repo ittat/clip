@@ -27,7 +27,7 @@
 
 #![allow(clippy::float_arithmetic)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -1007,6 +1007,70 @@ pub fn dry_run(dir: &Path, target: Option<&str>) -> Result<Value, String> {
     }))
 }
 
+/// 只换了声音包、文本没动的旁白句：锁里的音频是旧声音录的，须重合成。
+/// 判定与 `dry_run` 同款指纹比对，不另发明（原则⑤：指纹的比对归 resynth 管，
+/// 编译层看不到声音包、也不应去解析 voices.yaml）：
+/// 锁里有真实 hash（不是 `stub-unverified`），词表与当前文本一致（文本改过
+/// 的由报告的「估算」标，不在这里重复标），但按当前声音包算出的期望指纹与
+/// 锁 hash 不一致 → 声音变了。
+/// 锁里没条目、hash 是 stub、声音包未定义 / 不是 mimo / 没有预设音色 /
+/// rate 不是 1.0 时一律不标：前两种是没有可播音频、不是“旧声音”；后几种
+/// 是别的失败，由 dry_run / 重合成入口报，不在这里编造。
+/// 读不到工程、锁文件或 voices.yaml 时返回空集（页面不因此 500；最坏就是
+/// 不标，与今天的行为一致）。
+pub fn voice_changed_narrations(dir: &Path) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Ok(src) = SourceSet::read_dir(dir) else {
+        return out;
+    };
+    let Ok(p) = load(&src) else {
+        return out;
+    };
+    let Ok(packs) = parse_voices(src.get("voices.yaml")) else {
+        return out;
+    };
+    let Ok(lock) = read_lock(dir) else {
+        return out;
+    };
+    for (id, narr) in &p.narration {
+        let Some(entry) = lock.entries.get(id.as_str()) else {
+            continue;
+        };
+        if entry.hash == "stub-unverified" {
+            continue;
+        }
+        let Some(pack) = packs.get(&narr.voice) else {
+            continue;
+        };
+        if pack.provider != "mimo" {
+            continue;
+        }
+        let Some(preset) = &pack.voice else {
+            continue;
+        };
+        let rate = pack.rate.unwrap_or(1.0);
+        if !rate.is_finite() || rate.to_bits() != 1.0f64.to_bits() {
+            continue;
+        }
+        let spoken = spoken_text(&narr.text);
+        let words = split_words(&spoken);
+        if entry
+            .words
+            .iter()
+            .map(|w| w.txt.as_str())
+            .collect::<String>()
+            != words.join("")
+        {
+            continue;
+        }
+        let fp = fingerprint(MIMO_TTS_MODEL, preset, rate.to_bits(), &spoken);
+        if fp != entry.hash {
+            out.insert(id.as_str().to_string());
+        }
+    }
+    out
+}
+
 /// 旁白用到的节拍所属的段落（一个旁白理论上可被多个节拍用，都查）。
 fn sections_of_narration(
     p: &core_model::Project,
@@ -1485,6 +1549,49 @@ mod tests {
             .iter()
             .filter(|x| x["id"] != "n:S2.2")
             .all(|x| x["status"] == "needed"));
+    }
+
+    #[test]
+    fn voice_changed_only_when_real_hash_and_voice_differs() {
+        // 守卫分支：stub hash、未定义声音包、stub provider 一律不标，不编造。
+        // 夹具锁全是 stub：只换声音包也不标。
+        let dir = copy_fixture("voice-changed-stub");
+        fs::write(
+            dir.join("voices.yaml"),
+            "narrator: {provider: mimo, voice: 小吴, rate: 1.0}\n",
+        )
+        .unwrap();
+        assert!(voice_changed_narrations(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+
+        // 声音包未定义：不标。
+        let dir = copy_fixture("voice-changed-nopack");
+        fs::write(
+            dir.join("narration.yaml"),
+            "\"n:S1.1\": {text: \"城市的夜晚，从不真正入睡。\", voice: ghost}\n\"n:S2.1\": {text: \"其实，这个计划从一开始就{注定|zhu4ding4}失败了。[停0.3]\", voice: narrator}\n\"n:S2.2\": {text: \"数据显示，三年里没有一项指标达标。\", voice: narrator}\n",
+        )
+        .unwrap();
+        assert!(voice_changed_narrations(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+
+        // provider 是 stub：不标（别的失败由 dry_run / 重合成入口报）。
+        let dir = copy_fixture("voice-changed-stubpack");
+        let spoken = spoken_text("城市的夜晚，从不真正入睡。");
+        let mut v = read_lock_json(&dir);
+        v["entries"]["n:S1.1"]["hash"] = json!(fingerprint(
+            MIMO_TTS_MODEL,
+            "茉莉",
+            1.0f64.to_bits(),
+            &spoken
+        ));
+        fs::write(
+            dir.join("locks/tts.lock.json"),
+            serde_json::to_string_pretty(&v).unwrap(),
+        )
+        .unwrap();
+        fs::write(dir.join("voices.yaml"), "narrator: {provider: stub}\n").unwrap();
+        assert!(voice_changed_narrations(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
