@@ -161,6 +161,9 @@ fn project_json(dir: &Path) -> Result<Value, Reject> {
         .filter(|x| x["estimated"].as_bool().unwrap_or(false))
         .filter_map(|x| x["narration"].as_str())
         .collect();
+    // 只换了声音包、文本没动的旁白：报告标不出（编译层看不到声音包），
+    // 用锁指纹与当前声音包比对（resynth 管指纹，见 voice_changed_narrations）。
+    let voice_changed = crate::resynth::voice_changed_narrations(dir);
     let mut sections = Vec::new();
     for sid in &p.sequence {
         let sec = &p.sections[sid];
@@ -180,6 +183,8 @@ fn project_json(dir: &Path) -> Result<Value, Reject> {
                     "dur_cs": cs(rb["voice"]["len"].as_i64().unwrap_or(0)),
                     "natural_cs": cs(rb["voice"]["natural"].as_i64().unwrap_or(0)),
                     "estimated": estimated.contains(v.narration.as_str()),
+                    // 只换了声音包、文本没动：锁里的音频是旧声音录的，须重合成
+                    "voice_changed": voice_changed.contains(v.narration.as_str()),
                     // 有没有可播的真音频：有则给 /gen/ 链接，无则 null（界面标“未合成”）
                     "audio_url": audio_urls.get(v.narration.as_str()),
                     // 词时间是否估算：直接读锁文件条目，不走报告
@@ -2634,6 +2639,110 @@ mod tests {
         let n = &v["sections"][0]["beats"][0]["narration"];
         assert_eq!(n["words_estimated"], false);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_json_marks_voice_only_change() {
+        // 复现：文本不动、只换声音包 → 锁里的音频是旧声音，/api/project 须标出。
+        let dir = copy_fixture("voice-change");
+        // 先让 n:S1.1 的锁 hash 成为“用茉莉合成过”的真实指纹。
+        let spoken = core_model::spoken_text("城市的夜晚，从不真正入睡。");
+        write_real_hash(&dir, "n:S1.1", "茉莉", &spoken);
+        // 只换声音包：茉莉 → 小吴，文本一字不动。
+        fs::write(
+            dir.join("voices.yaml"),
+            "narrator: {provider: mimo, voice: 小吴, rate: 1.0}\n",
+        )
+        .unwrap();
+        let (code, body, _) = handle(&dir, "GET", "/api/project", b"");
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let n = &v["sections"][0]["beats"][0]["narration"];
+        assert_eq!(n["id"], "n:S1.1");
+        assert_eq!(n["estimated"], false, "文本没改过，不标「估算」: {v}");
+        assert_eq!(n["voice_changed"], true, "只换了声音包，须标出: {v}");
+        // 其余句子没动，不标。
+        let n21 = &v["sections"][1]["beats"][0]["narration"];
+        assert_eq!(n21["voice_changed"], false, "{v}");
+        let n22 = &v["sections"][1]["beats"][1]["narration"];
+        assert_eq!(n22["voice_changed"], false, "{v}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_json_no_mark_when_voice_unchanged() {
+        // 文本不变、声音包不变 → 两标签都不标。
+        let dir = copy_fixture("voice-same");
+        let spoken = core_model::spoken_text("城市的夜晚，从不真正入睡。");
+        write_real_hash(&dir, "n:S1.1", "茉莉", &spoken);
+        let (code, body, _) = handle(&dir, "GET", "/api/project", b"");
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let n = &v["sections"][0]["beats"][0]["narration"];
+        assert_eq!(n["estimated"], false);
+        assert_eq!(n["voice_changed"], false, "{v}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_json_text_change_still_estimated_not_voice_changed() {
+        // 文本改过 → 仍标「估算」，不标换声（文本改过的归报告管，不重复标）。
+        let dir = copy_fixture("voice-text");
+        let spoken = core_model::spoken_text("城市的夜晚，从不真正入睡。");
+        write_real_hash(&dir, "n:S1.1", "茉莉", &spoken);
+        fs::write(
+            dir.join("narration.yaml"),
+            "\"n:S1.1\": {text: \"城市的夜晚，从不真正入睡，灯火通明。\", voice: narrator}\n\"n:S2.1\": {text: \"其实，这个计划从一开始就{注定|zhu4ding4}失败了。[停0.3]\", voice: narrator}\n\"n:S2.2\": {text: \"数据显示，三年里没有一项指标达标。\", voice: narrator}\n",
+        )
+        .unwrap();
+        let (code, body, _) = handle(&dir, "GET", "/api/project", b"");
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let n = &v["sections"][0]["beats"][0]["narration"];
+        assert_eq!(n["estimated"], true, "{v}");
+        assert_eq!(n["voice_changed"], false, "{v}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_json_speed_entry_unaffected() {
+        // 变速条目（报告里 speed_ppm，不带 estimated）不受影响：S2 预算压到 6s
+        // 逼出 1080000 变速，dur 短于 natural，两个标签都不标。
+        let dir = copy_fixture("voice-speed");
+        let text = fs::read_to_string(dir.join("structure.yaml")).unwrap();
+        fs::write(
+            dir.join("structure.yaml"),
+            text.replace("budget: 8s", "budget: 6s"),
+        )
+        .unwrap();
+        let (code, body, _) = handle(&dir, "GET", "/api/project", b"");
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        for (i, want) in [(0, "n:S2.1"), (1, "n:S2.2")] {
+            let n = &v["sections"][1]["beats"][i]["narration"];
+            assert_eq!(n["id"], want);
+            assert!(
+                n["dur_cs"].as_i64().unwrap() < n["natural_cs"].as_i64().unwrap(),
+                "变速在生效：{v}"
+            );
+            assert_eq!(n["estimated"], false, "{v}");
+            assert_eq!(n["voice_changed"], false, "{v}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 给一句旁白写真实指纹进锁（按给定预设音色算）：模拟“这句已经用这个声音合成过”。
+    fn write_real_hash(dir: &Path, id: &str, preset: &str, spoken: &str) {
+        let fp = crate::resynth::fingerprint(
+            crate::resynth::MIMO_TTS_MODEL,
+            preset,
+            1.0f64.to_bits(),
+            spoken,
+        );
+        let path = dir.join("locks/tts.lock.json");
+        let mut v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        v["entries"][id]["hash"] = json!(fp);
+        fs::write(path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
     }
 
     #[test]

@@ -270,8 +270,8 @@
   <div id="status"></div>
 </main>
 <footer>
-  标「估算」的旁白是文本改过、时长按旧语速估算的，待真实重合成；没标的是锁文件里的实测时长。
-  每句旁白旁有「重新合成」按钮（冻结段禁用）：调 MiMo 真合成，写锁文件，去「估算」标签；词时间由本地 faster-whisper 对齐出真实值，对不齐时回落到等比估算，标「词时间估算」。
+  标「估算」的旁白是文本改过、时长按旧语速估算的，待真实重合成；标「待重合成」的是文本没改、声音包换了，锁里的音频是旧声音录的，也须重合成；没标的是锁文件里的实测时长。
+  每句旁白旁有「重新合成」按钮（冻结段禁用）：调 MiMo 真合成，写锁文件，去「估算」/「待重合成」标签；词时间由本地 faster-whisper 对齐出真实值，对不齐时回落到等比估算，标「词时间估算」。
   每次改动都记成一条变更集（作者是人），删含 must 词的句子会被拒绝，改 must 句时 must 词必须保留。
   时间线里能拖的是停顿和画面片段的边：节拍时长由旁白和画面决定；段落预算在脚本视图里拖滑杆改（往小拖立刻压缩，往大拖只留空间）。
   冻结直接写 frozen/ 文件（和 CLI 相同），不走变更集；预算、补丁锚点的改动走变更集；重合成写锁文件和音频，也不走变更集。
@@ -530,6 +530,7 @@ function render(p) {
         meta.className = 'meta';
         let m = '<span>' + esc(b.id) + '</span><span>' + esc(n.id) + '</span>'
           + '<span>旁白 ' + fmt(n.dur_cs) + '</span>' + (n.estimated ? '<span class="tag est">估算</span>' : '')
+          + (n.voice_changed ? '<span class="tag est">待重合成</span>' : '')
           + (n.words_estimated ? '<span class="tag est">词时间估算</span>' : '')
           + (n.audio_url ? '' : '<span class="tag est">未合成</span>')
           + '<span>停顿 ' + fmt(b.pause_cs) + '</span>';
@@ -538,7 +539,7 @@ function render(p) {
         const rs = document.createElement('button');
         rs.textContent = '重新合成';
         if (s.frozen) { rs.disabled = true; rs.title = '段落已冻结，先解冻再重合成'; }
-        else rs.title = '调 MiMo 真合成这句，写锁文件，去“估算”标签';
+        else rs.title = '调 MiMo 真合成这句，写锁文件，去“估算”/“待重合成”标签';
         rs.addEventListener('click', () => resynthSentence(n));
         meta.appendChild(rs);
         const del = document.createElement('button');
