@@ -482,6 +482,28 @@ fn make_click_track(path: &Path, freq: u32) {
     );
 }
 
+/// python3 的绝对路径。不能传裸名字 `python3` 给 MUSIC_PYTHON：
+/// `analyze` 用 `Path::exists` 查路径，裸名字查不到，音乐分析会
+/// 静默失败（此前传裸名字，click 音乐其实从未真入库）。
+fn python3_path() -> String {
+    let names: &[&str] = if cfg!(windows) {
+        &["python3.exe", "python.exe"]
+    } else {
+        &["python3", "python"]
+    };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in names {
+                let p = dir.join(name);
+                if p.exists() {
+                    return p.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    "python3".to_string()
+}
+
 #[test]
 fn sample_flow_no_handwritten_index() {
     let dir = fresh_dir("sample-flow");
@@ -519,7 +541,7 @@ fn sample_flow_no_handwritten_index() {
             desc_file.to_str().unwrap(),
             "--json",
         ],
-        &[("MUSIC_PYTHON", "python3")],
+        &[("MUSIC_PYTHON", &python3_path())],
     );
     assert!(
         out.status.success(),

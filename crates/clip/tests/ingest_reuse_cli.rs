@@ -80,6 +80,19 @@ fn python3_path() -> String {
     "python3".to_string()
 }
 
+/// 音乐分析要 numpy（scripts/music_beats.py）。CI 的 python3 没装
+/// numpy 时整测跳过（同 segments ASR 测试、music 端到端测试的既有口径），
+/// 不能让环境缺件伪装成产品失败。
+fn numpy_available() -> bool {
+    std::process::Command::new(python3_path())
+        .args(["-c", "import numpy"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 fn run_ingest(dir: &Path, file: &Path, music_python: &str) -> serde_json::Value {
     let bin = env!("CARGO_BIN_EXE_clip");
     let out = std::process::Command::new(bin)
@@ -112,6 +125,10 @@ fn failed_music_analysis_is_retried_not_reused() {
     // D118：第一次分析失败（python 不存在）只 warning、music 无条目，
     // 但 sources 哈希已写盘；补好环境重跑同一命令必须重新分析，
     // 不能凭哈希复用跳过（假成功，音乐永远入不了库）。
+    if !numpy_available() {
+        eprintln!("跳过：python3 无 numpy，音乐分析跑不了");
+        return;
+    }
     let dir = fresh_dir("ingest-reuse-heal");
     let stage = tmp_dir("ingest-reuse-heal").join("stage");
     std::fs::create_dir_all(&stage).unwrap();
@@ -147,6 +164,10 @@ fn failed_music_analysis_is_retried_not_reused() {
 #[test]
 fn music_with_entry_is_reused_without_reanalysis() {
     // D118 反面：真有音乐条目时照旧复用——python 再坏掉也不重跑分析。
+    if !numpy_available() {
+        eprintln!("跳过：python3 无 numpy，音乐分析跑不了");
+        return;
+    }
     let dir = fresh_dir("ingest-reuse-hit");
     let stage = tmp_dir("ingest-reuse-hit").join("stage");
     std::fs::create_dir_all(&stage).unwrap();
