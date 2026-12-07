@@ -784,6 +784,7 @@ brief S4.b2 {景别: 近, 主体: 手, 动作: 拧紧螺丝} · mark shot:B.12@+
 add_rule {scope: …, do: …, examples: […]}     # 风险固定为中，批准前不生效
 add_section {"id": "S6", "role": "visual"}     # 新建段落（阶段 5 T3-03 粗剪；after 缺省追加末尾）
 add_beat {"id": "S6.b1", "section": "S6", "narration": "n:S5.1", "shot": "shot:B.6"}  # 新建节拍（同上；role 缺省 a-roll、fit 缺省 fill、停顿缺省 0.4s/0.2s..0.8s）
+merge-shots shot:A.1 shot:A.2  # 库操作，仅 CLI（D125）：人工合并相邻同源镜头段，不进补丁动词
 ```
 共 13 个动词：remove / swap / retext / move / set / generate / answer / brief / mark / add_rule / anchor（改锚点表达）/ add_section / add_beat（新建段落/节拍）。
 乐观并发（必须带 `base`，版本过期就拒绝并返回 diff）· 提交幂等。

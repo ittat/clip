@@ -3065,6 +3065,9 @@ mod tests {
     #[test]
     fn gen_refs_compile_same_as_direct_shot_and_cue() {
         // `{gen:}` 与直接写 shot/cue 编译出同一份时间线与报告（同一条下游路径）。
+        // 例外（D127）：gen 夹具的 gen:vid.S2.3 平时无人引用，是货真价实的
+        // 孤儿锁条目，gen 路径会多一条 gen_orphan_lock 警告；报告除 warnings
+        // 外仍须逐字节相同。
         let base = SourceSet::read_dir(&min_explainer_path()).unwrap();
         let direct = compile(&base).unwrap();
         let out = compile(&gen_src()).unwrap();
@@ -3073,8 +3076,17 @@ mod tests {
             out.files[TIMELINE], direct.files[TIMELINE],
             "时间线须逐字节相同"
         );
-        assert_eq!(out.files[REPORT], direct.files[REPORT], "报告须逐字节相同");
-        assert!(warning_codes(&out).is_empty(), "无漂移时不应有警告");
+        assert_eq!(
+            warning_codes(&out),
+            vec!["gen_orphan_lock".to_string()],
+            "只应多一条孤儿锁警告：{:?}",
+            warnings_of(&out)
+        );
+        let mut out_report: Value = serde_json::from_slice(&out.files[REPORT]).unwrap();
+        let mut direct_report: Value = serde_json::from_slice(&direct.files[REPORT]).unwrap();
+        out_report["warnings"] = json!([]);
+        direct_report["warnings"] = json!([]);
+        assert_eq!(out_report, direct_report, "报告除 warnings 外须相同");
     }
 
     // ---- U24：图片进时间线 ----
@@ -3227,15 +3239,18 @@ mod tests {
             codes,
             vec![
                 "gen_entry_drifted".to_string(),
-                "gen_entry_drifted".to_string()
+                "gen_entry_drifted".to_string(),
+                "gen_orphan_lock".to_string()
             ],
-            "两条漂移的 video 各记一条 warning，music 不漂移不记：{codes:?}"
+            "两条漂移的 video 各记一条 warning，music 不漂移不记；gen:vid.S2.3 平时无人引用，另记一条孤儿锁警告（D127）：{codes:?}"
         );
         let warnings = warnings_of(&out);
         let msgs: Vec<&str> = warnings
             .iter()
+            .filter(|w| w["code"].as_str() == Some("gen_entry_drifted"))
             .map(|w| w["message"].as_str().unwrap())
             .collect();
+        assert_eq!(msgs.len(), 2);
         assert!(msgs.iter().all(|m| m.contains("继续用锁定的旧版引用")));
     }
 
@@ -3285,9 +3300,15 @@ mod tests {
         assert!(text.contains("media/b.mp4"), "快照存的是已解析的片段 src");
         std::fs::create_dir_all(dir.join("frozen")).unwrap();
         std::fs::write(dir.join(&name), &text).unwrap();
-        // 冻结后重编：冻结段原样输出，无警告（状态与冻结前一致即可，不另断言）。
+        // 冻结后重编：冻结段原样输出；gen:vid.S2.3 平时无人引用，记一条
+        // 孤儿锁警告（D127），不影响冻结段本身。
         let out = compile(&SourceSet::read_dir(&dir).unwrap()).unwrap();
-        assert!(warning_codes(&out).is_empty(), "{:?}", warnings_of(&out));
+        assert_eq!(
+            warning_codes(&out),
+            vec!["gen_orphan_lock".to_string()],
+            "{:?}",
+            warnings_of(&out)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

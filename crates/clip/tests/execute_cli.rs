@@ -181,7 +181,10 @@ fn execute_library_hit_end_to_end() {
     assert!(out.contains("gen:img.S2.1 locked"), "{out}");
     assert!(out.contains("gen:vid.S2.2 locked"), "{out}");
     assert!(out.contains("gen:mus.S2 locked"), "{out}");
-    assert!(out.contains("锁定 3 条，跳过 0 条，拒绝 0 条"), "{out}");
+    assert!(
+        out.contains("锁定 3 条（引用已写入 3 条，引用未写入 0 条），跳过 0 条，拒绝 0 条"),
+        "{out}"
+    );
     // 锁落盘：{entries, format} + 末尾换行；三条记录齐全。
     let lock_text = std::fs::read_to_string(dir.join("locks/generate.lock.json")).unwrap();
     assert!(lock_text.ends_with('\n'), "锁文件须以换行结尾");
@@ -344,7 +347,10 @@ fn execute_image_framing_conflict_refused() {
     let out = execute_ok(&dir, &[]);
     assert!(out.contains("gen:img.S2.1 refused"), "{out}");
     assert!(out.contains("景别冲突"), "{out}");
-    assert!(out.contains("锁定 0 条，跳过 0 条，拒绝 1 条"), "{out}");
+    assert!(
+        out.contains("锁定 0 条（引用已写入 0 条，引用未写入 0 条），跳过 0 条，拒绝 1 条"),
+        "{out}"
+    );
     // 不写锁、不删占位卡；占位卡 reason 更新、state 保持 generating。
     assert!(!dir.join("locks/generate.lock.json").exists());
     let gens = generators(&dir);
@@ -403,7 +409,10 @@ fn execute_music_first_bar_counts_toward_duration() {
     let out = execute_ok(&dir, &[]);
     assert!(out.contains("gen:mus.S2 locked"), "{out}");
     assert!(out.contains("16 小节 ≥ 需 16 小节"), "{out}");
-    assert!(out.contains("锁定 1 条，跳过 0 条，拒绝 0 条"), "{out}");
+    assert!(
+        out.contains("锁定 1 条（引用已写入 1 条，引用未写入 0 条），跳过 0 条，拒绝 0 条"),
+        "{out}"
+    );
     // 锁落盘：lock_ref 写成指针、占位卡已删。
     let lock = lock_file(&dir);
     let mus = &lock["entries"]["gen:mus.S2"];
@@ -793,4 +802,124 @@ fn validate_gen_ref_before_execute_points_to_execute() {
     );
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(tmp_dir("d121-order")).ok();
+}
+
+/// D127 搭档：一条 video（槽位在，引用写进去）+ 一条 music（段落节拍原本就
+/// 没有 music 键，引用无处写）——同一份 content.yaml、同一批 propose/commit。
+fn setup_d127(tag: &str) -> PathBuf {
+    let dir = fresh_dir(tag);
+    write_test_library(&dir);
+    // D121 同款前置：删掉 content.yaml 里全部 music 槽位（两处）。
+    let content = std::fs::read_to_string(dir.join("content.yaml")).unwrap();
+    let content = content.replace("    music: {cue: M1, fit: bars}\n", "");
+    assert!(!content.contains("music:"), "{content}");
+    std::fs::write(dir.join("content.yaml"), &content).unwrap();
+    let p = propose(
+        &dir,
+        tag,
+        &[
+            gen_op(
+                "video",
+                serde_json::json!({"subject": "海浪"}),
+                "S2.b2.visual[0]",
+            ),
+            gen_op(
+                "music",
+                serde_json::json!({"mood": "轻快", "duration": "30-120"}),
+                "S2",
+            ),
+        ],
+    );
+    let id = p["id"].as_str().unwrap().to_string();
+    commit(&dir, &id);
+    dir
+}
+
+fn result_by_id<'a>(v: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    v["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id)
+        .unwrap_or_else(|| panic!("results 里找不到 {id}：{v}"))
+}
+
+#[test]
+fn execute_summary_splits_locked_by_ref_written() {
+    // D127(a)：汇总把“锁定”按引用是否写进去拆开，文本与 --json 同款；
+    // 引用未写入的条目 id 在汇总行里点名，不藏进“锁定 N 条”里。
+    let dir = setup_d127("d127-summary");
+    let out = execute_ok(&dir, &[]);
+    assert!(out.contains("gen:vid.S2.2 locked"), "{out}");
+    assert!(out.contains("gen:mus.S2 locked"), "{out}");
+    assert!(out.contains("引用已写入 S2.b2.visual[0]"), "{out}");
+    assert!(out.contains("引用未写入"), "{out}");
+    assert!(
+        out.contains("锁定 2 条（引用已写入 1 条，引用未写入 1 条），跳过 0 条，拒绝 0 条"),
+        "{out}"
+    );
+    assert!(out.contains("引用未写入 1 条：gen:mus.S2"), "{out}");
+
+    // --json：同一批条目在另一份新工程里跑（已锁定再跑会跳过，不再是 locked）。
+    let dir2 = setup_d127("d127-summary-json");
+    let out = execute_ok(&dir2, &["--json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["locked"], 2);
+    assert_eq!(v["locked_ref_written"], 1);
+    assert_eq!(v["locked_ref_missing"], 1);
+    assert_eq!(
+        v["locked_ref_missing_ids"],
+        serde_json::json!(["gen:mus.S2"])
+    );
+    assert_eq!(result_by_id(&v, "gen:vid.S2.2")["ref_written"], true);
+    assert_eq!(result_by_id(&v, "gen:mus.S2")["ref_written"], false);
+    assert_eq!(v["skipped"], 0);
+    assert_eq!(v["refused"], 0);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(tmp_dir("d127-summary")).ok();
+    std::fs::remove_dir_all(&dir2).ok();
+    std::fs::remove_dir_all(tmp_dir("d127-summary-json")).ok();
+}
+
+#[test]
+fn validate_warns_orphan_lock_after_execute() {
+    // D127(c)：music 锁已建、但 content.yaml 里没有任何槽位引用它——
+    // validate 通过（退出 0、不阻塞），但报孤儿警告（文本与 --json 同款）。
+    let dir = setup_d127("d127-orphan");
+    let out = execute_ok(&dir, &[]);
+    assert!(out.contains("gen:mus.S2 locked"), "{out}");
+    let vout = run_clip(&dir, &["validate", dir.to_str().unwrap()]);
+    assert!(
+        vout.status.success(),
+        "孤儿条目只告警、不阻塞 validate：stdout={} stderr={}",
+        String::from_utf8_lossy(&vout.stdout),
+        String::from_utf8_lossy(&vout.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&vout.stdout).into_owned();
+    assert!(stdout.contains("工程有效"), "{stdout}");
+    assert!(stdout.contains("警告"), "{stdout}");
+    assert!(stdout.contains("gen:mus.S2"), "{stdout}");
+    assert!(stdout.contains("孤儿条目"), "{stdout}");
+    assert!(stdout.contains("clip execute"), "{stdout}");
+    // visual 条目被引用了，不应出现在孤儿警告里。
+    assert!(!stdout.contains("gen:vid.S2.2"), "{stdout}");
+    let vout = run_clip(&dir, &["validate", dir.to_str().unwrap(), "--json"]);
+    assert!(vout.status.success());
+    let v: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&vout.stdout)).unwrap();
+    assert_eq!(v["status"], "ok");
+    let warnings = v["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{v}");
+    assert_eq!(warnings[0]["code"], "gen_orphan_lock");
+    assert_eq!(warnings[0]["file"], "locks/generate.lock.json");
+    assert!(
+        warnings[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("gen:mus.S2"),
+        "{v}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(tmp_dir("d127-orphan")).ok();
 }
