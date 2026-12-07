@@ -681,3 +681,116 @@ fn execute_does_not_overwrite_ref_pointing_at_other_entry() {
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(tmp_dir("backfill-other")).ok();
 }
+
+#[test]
+fn execute_music_without_music_slot_locks_but_reports_next_step() {
+    // D121：段落节拍原本就没有 music 键时，music 条目照常锁定（锁是真的），
+    // 但引用无处写、content.yaml 一字不动；输出必须报清下一步，而不是
+    // 让“锁定 1 条”看起来像配乐已进片。按指引补上 music 槽位再跑一次，
+    // D104 补写把引用写进去，闭环。
+    let dir = fresh_dir("d121-no-slot");
+    write_test_library(&dir);
+    let content = std::fs::read_to_string(dir.join("content.yaml")).unwrap();
+    let content = content.replace("    music: {cue: M1, fit: bars}\n", "");
+    assert!(!content.contains("music:"), "{content}");
+    std::fs::write(dir.join("content.yaml"), &content).unwrap();
+    let p = propose(
+        &dir,
+        "d121-no-slot",
+        &[gen_op(
+            "music",
+            serde_json::json!({"mood": "轻快", "duration": "30-120"}),
+            "S2",
+        )],
+    );
+    let id = p["id"].as_str().unwrap().to_string();
+    commit(&dir, &id);
+    let out = execute_ok(&dir, &[]);
+    assert!(out.contains("gen:mus.S2 locked"), "{out}");
+    assert!(out.contains("引用未写入"), "{out}");
+    assert!(out.contains("没有 music 槽位"), "{out}");
+    assert!(out.contains("music: {cue: 配乐 id, fit: bars}"), "{out}");
+    assert!(out.contains("再跑 clip execute 补写引用"), "{out}");
+    // 锁落了，引用没写：content.yaml 与锁的状态一致（无 gen:mus）。
+    let after = std::fs::read_to_string(dir.join("content.yaml")).unwrap();
+    assert_eq!(after, content, "引用无处写时 content.yaml 应一字不动");
+    assert!(!after.contains("gen:mus"), "{after}");
+    assert_eq!(
+        lock_file(&dir)["entries"]["gen:mus.S2"]["entry_ref"],
+        "M1",
+        "锁本身是真的"
+    );
+    // 第二次 execute：D104 读不到槽位，跳过不补写，但同样报清下一步。
+    let out2 = execute_ok(&dir, &[]);
+    assert!(out2.contains("gen:mus.S2 skipped"), "{out2}");
+    assert!(out2.contains("没有 music 槽位"), "{out2}");
+    assert!(out2.contains("再跑 clip execute 补写引用"), "{out2}");
+    // 按指引走：在 S2.b1 补上 music 槽位（cue 写锁定的配乐 M1），再跑一次。
+    let content = after.replacen(
+        "  S2.b1:\n    voice: {narration: \"n:S2.1\", fit: rigid}\n",
+        "  S2.b1:\n    voice: {narration: \"n:S2.1\", fit: rigid}\n    music: {cue: M1, fit: bars}\n",
+        1,
+    );
+    assert!(content.contains("music: {cue: M1, fit: bars}"), "{content}");
+    std::fs::write(dir.join("content.yaml"), &content).unwrap();
+    let out3 = execute_ok(&dir, &[]);
+    assert!(out3.contains("gen:mus.S2 backfilled"), "{out3}");
+    assert!(out3.contains("补写引用 1 条"), "{out3}");
+    let after = std::fs::read_to_string(dir.join("content.yaml")).unwrap();
+    assert!(
+        after.contains("music: {gen: \"gen:mus.S2\", fit: bars}"),
+        "{after}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(tmp_dir("d121-no-slot")).ok();
+}
+
+#[test]
+fn validate_gen_ref_before_execute_points_to_execute() {
+    // D121 顺序陷阱的另一半：content.yaml 里先写了 `{gen:}` 引用、
+    // 还没跑 execute 时，validate 不报含糊的格式错误，而是点名
+    // “还没锁定”并指去跑 clip execute；跑完 execute 后 validate 通过。
+    let dir = fresh_dir("d121-order");
+    write_test_library(&dir);
+    let p = propose(
+        &dir,
+        "d121-order",
+        &[gen_op(
+            "music",
+            serde_json::json!({"mood": "轻快", "duration": "30-120"}),
+            "S2",
+        )],
+    );
+    let id = p["id"].as_str().unwrap().to_string();
+    commit(&dir, &id);
+    // 手写引用进 S2.b1（模拟 execute 之前就改了 content.yaml）。
+    let content = std::fs::read_to_string(dir.join("content.yaml")).unwrap();
+    let content = content.replacen(
+        "music: {cue: M1, fit: bars}",
+        "music: {gen: \"gen:mus.S2\", fit: bars}",
+        1,
+    );
+    std::fs::write(dir.join("content.yaml"), &content).unwrap();
+    let out = run_clip(&dir, &["validate", dir.to_str().unwrap()]);
+    assert!(
+        !out.status.success(),
+        "引用未锁定，validate 应失败：{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(stderr.contains("gen:mus.S2"), "{stderr}");
+    assert!(stderr.contains("还没锁定"), "{stderr}");
+    assert!(stderr.contains("clip execute"), "{stderr}");
+    // 跑 execute：锁定 + 引用已在（同 id 重写），再 validate 就通过。
+    let out = execute_ok(&dir, &[]);
+    assert!(out.contains("gen:mus.S2 locked"), "{out}");
+    let out = run_clip(&dir, &["validate", dir.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "锁定后 validate 应通过：stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(tmp_dir("d121-order")).ok();
+}

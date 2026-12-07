@@ -750,10 +750,18 @@ fn compile_error(e: CompileError) -> ExitCode {
 }
 
 /// `clip init` 写入的文件：一个段落、一个只有停顿的节拍，能直接编译通过。
+/// 文件之外的骨架目录见 INIT_DIRS（§3.2 的 history/、frozen/、gen/、
+/// media/user_upload/）；build/ 是编译产物，不进骨架；locks/solver.lock.json
+/// 与 locks/generate.lock.json 各有主人（`clip lock accept` / `clip execute`），
+/// init 不伪造，只由 tts.lock.json 带出 locks/ 目录（原则⑤）。
 pub const INIT_FILES: &[(&str, &str)] = &[
     (
         "project.yaml",
         "format: 1\nfps: 25            # 整数，或 \"30000/1001\"\nsample_rate: 48000\nsolver: \"0.0.1\"\n",
+    ),
+    (
+        "AGENTS.md",
+        "# AGENTS.md\n\n给 AI 的说明书：本片的目标、风格、尚未结构化的偏好。能结构化的偏好写进 rules.yaml。\n",
     ),
     (
         "intent.yaml",
@@ -769,12 +777,21 @@ pub const INIT_FILES: &[(&str, &str)] = &[
     ),
     ("narration.yaml", "{}\n"),
     ("voices.yaml", "{}\n"),
+    ("generators.yaml", "format: 1\ngenerators: []\nplaceholders:\n"),
     ("overrides.yaml", "{}\n"),
     ("rules.yaml", "{}\n"),
     ("queue.yaml", "items: {}\n"),
     ("media/index.yaml", "shots: {}\nevents: {}\nmusic: {}\nmarks: {}\n"),
+    ("media/images.yaml", "images: {}\n"),
     ("locks/tts.lock.json", "{\n  \"entries\": {},\n  \"format\": 1\n}\n"),
 ];
+
+/// `clip init` 只建目录、不写文件的骨架目录（设计 §3.2）：
+/// frozen/（`clip freeze` 写 frozen/<段落>.json）、gen/（resynth 写
+/// gen/<句子>.wav）、history/（变更集记录）、media/user_upload/（ingest
+/// 的用户上传缺省子目录，D57 按来源分子目录）。各命令写这些目录时也
+/// 都自己 create_dir_all（见 D119 的命令自查），init 只是让骨架一眼齐全。
+pub const INIT_DIRS: &[&str] = &["frozen", "gen", "history", "media/user_upload"];
 
 fn init_cmd(dir: &Path) -> ExitCode {
     if dir.join("project.yaml").exists() {
@@ -794,6 +811,12 @@ fn init_cmd(dir: &Path) -> ExitCode {
         }
         if let Err(e) = std::fs::write(&path, text) {
             eprintln!("写入 {} 失败：{e}", path.display());
+            return ExitCode::from(EXIT_INTERNAL);
+        }
+    }
+    for dir_name in INIT_DIRS {
+        if let Err(e) = std::fs::create_dir_all(dir.join(dir_name)) {
+            eprintln!("创建目录失败：{e}");
             return ExitCode::from(EXIT_INTERNAL);
         }
     }
@@ -997,12 +1020,14 @@ fn lock_check(dir: &Path) -> ExitCode {
 
 /// D116：署名清单与导出产物同一次编译结果、同目录（`--out` 改路径时跟走）。
 /// provenance 从工程索引读（load_for_execute 与 compile 同源）。
-/// 返回（清单路径，attribution 条数，来源不明条数）。
+/// D123：清单是两次导出（OTIO / --mp4）共用的产物，不归某一导出模式所有；
+/// 内容不变时不重写（不碰 mtime），返回的 `changed` 告诉调用方写没写。
+/// 返回（清单路径，attribution 条数，来源不明条数，内容是否变化）。
 fn write_attribution(
     src: &SourceSet,
     timeline: &serde_json::Value,
     path: &Path,
-) -> Result<(PathBuf, usize, usize), String> {
+) -> Result<(PathBuf, usize, usize, bool), String> {
     let p = match load_for_execute(src) {
         Ok(p) => p,
         Err(e) => return Err(format!("工程无效：{e}")),
@@ -1013,12 +1038,39 @@ fn write_attribution(
     if let Some(parent) = attribution_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
     }
-    std::fs::write(&attribution_path, &attribution_text)
-        .map_err(|e| format!("写入 {} 失败：{e}", attribution_path.display()))?;
-    Ok((attribution_path, attribution_count, unknown_count))
+    let changed = write_if_changed(&attribution_path, &attribution_text)?;
+    Ok((attribution_path, attribution_count, unknown_count, changed))
+}
+
+/// D123：内容不变不重写——两次导出共用同一份署名清单，反复写同一内容
+/// 只会刷 mtime、让人分不清哪次导出更新了它。返回 Ok(true) 表示写了，
+/// Ok(false) 表示内容相同、没动文件。
+fn write_if_changed(path: &Path, text: &str) -> Result<bool, String> {
+    if std::fs::read_to_string(path)
+        .map(|old| old == text)
+        .unwrap_or(false)
+    {
+        return Ok(false);
+    }
+    std::fs::write(path, text).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
+    Ok(true)
+}
+
+/// D123：两种导出模式各拥有自己的产物文件，互不碰对方的：
+/// `clip export` 只写 `export.otio`，`clip export --mp4` 只写 `export.mp4`；
+/// 共享的只有编译缓存（build/timeline.json 等，两边都刷新）与署名清单
+/// （内容变化才写）。另一产物若已存在，本次未更新——报一行提示，免得
+/// 用户在 build/ 里看到两个文件分不清哪个是新的；不删除对方产物
+/// （可能是用户留给 NLE 往返用的，静默删是丢数据，原则⑧）。
+fn note_stale_sibling(sibling: &Path) {
+    if sibling.exists() {
+        eprintln!("提示：{} 为之前导出的产物，本次未更新", sibling.display());
+    }
 }
 
 /// 阶段 7 档 B：`clip export --mp4`——按同一份编译结果渲染成片。
+/// D123：只写 `export.mp4`，不碰 `export.otio`（各导出模式拥有自己的
+/// 产物文件；共享的编译缓存两边都刷新，署名清单内容变化才写）。
 /// 退出码：gate 阻塞 1（与 OTIO 同口径）；渲染输入问题（缺 ffmpeg、缺源文件、
 /// 变速超 ±8%）2；ffmpeg 运行时失败 3。
 fn export_mp4_cmd(
@@ -1075,7 +1127,7 @@ fn export_mp4_cmd(
         eprintln!("重命名渲染产物失败：{e}");
         return ExitCode::from(EXIT_INTERNAL);
     }
-    let (attribution_path, attribution_count, unknown_count) =
+    let (attribution_path, attribution_count, unknown_count, attribution_changed) =
         match write_attribution(src, timeline, &path) {
             Ok(v) => v,
             Err(e) => {
@@ -1083,6 +1135,9 @@ fn export_mp4_cmd(
                 return ExitCode::from(EXIT_INTERNAL);
             }
         };
+    // D123：本次只写了 mp4，OTIO 产物若已存在是上次的，本次未更新。
+    // 文件名与 core_compile::otio::EXPORT（build/export.otio）一致。
+    note_stale_sibling(&path.with_file_name("export.otio"));
     let clips: usize = timeline
         .get("tracks")
         .and_then(|t| t.as_object())
@@ -1106,10 +1161,17 @@ fn export_mp4_cmd(
             duration_cs / 100,
             duration_cs % 100
         );
-        println!(
-            "署名清单 {}（attribution {attribution_count} 条，来源不明 {unknown_count} 条）",
-            attribution_path.display()
-        );
+        if attribution_changed {
+            println!(
+                "署名清单 {}（attribution {attribution_count} 条，来源不明 {unknown_count} 条）",
+                attribution_path.display()
+            );
+        } else {
+            println!(
+                "署名清单 {} 未变（attribution {attribution_count} 条，来源不明 {unknown_count} 条）",
+                attribution_path.display()
+            );
+        }
     }
     ExitCode::SUCCESS
 }
@@ -1190,7 +1252,8 @@ fn export_cmd(
                 return ExitCode::from(EXIT_INTERNAL);
             }
             // D116：署名清单与 .otio 同一次编译结果、同目录（--out 改路径时跟走）。
-            let (attribution_path, attribution_count, unknown_count) =
+            // D123：本次只写了 OTIO，mp4 产物若已存在是上次 --mp4 的，本次未更新。
+            let (attribution_path, attribution_count, unknown_count, attribution_changed) =
                 match write_attribution(&src, &timeline, &path) {
                     Ok(v) => v,
                     Err(e) => {
@@ -1198,6 +1261,7 @@ fn export_cmd(
                         return ExitCode::from(EXIT_INTERNAL);
                     }
                 };
+            note_stale_sibling(&path.with_file_name(render::RENDER_FILE_NAME));
             let clips: usize = timeline
                 .get("tracks")
                 .and_then(|t| t.as_object())
@@ -1215,10 +1279,17 @@ fn export_cmd(
                 );
             } else {
                 println!("写入 {}（{} 个片段）", path.display(), clips);
-                println!(
-                    "署名清单 {}（attribution {attribution_count} 条，来源不明 {unknown_count} 条）",
-                    attribution_path.display()
-                );
+                if attribution_changed {
+                    println!(
+                        "署名清单 {}（attribution {attribution_count} 条，来源不明 {unknown_count} 条）",
+                        attribution_path.display()
+                    );
+                } else {
+                    println!(
+                        "署名清单 {} 未变（attribution {attribution_count} 条，来源不明 {unknown_count} 条）",
+                        attribution_path.display()
+                    );
+                }
             }
             ExitCode::SUCCESS
         }
@@ -1659,5 +1730,23 @@ mod tests {
         }
         let out = compile(&src).expect("骨架必须能编译");
         assert_eq!(out.status, Status::Ok);
+    }
+
+    #[test]
+    fn attribution_write_skipped_when_unchanged() {
+        // D123：内容不变不重写（两次导出共用同一份清单），内容变了才写。
+        let dir = std::env::temp_dir().join(format!("clip-export-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("attribution.txt");
+        assert!(write_if_changed(&path, "清单 v1").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "清单 v1");
+        assert!(
+            !write_if_changed(&path, "清单 v1").unwrap(),
+            "内容相同不重写"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "清单 v1");
+        assert!(write_if_changed(&path, "清单 v2").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "清单 v2");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

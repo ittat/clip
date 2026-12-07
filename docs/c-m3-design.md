@@ -18,7 +18,7 @@
 > - **待定①**：geo-base 接不接确定型生成插件（stage6-plan.md 决策表第 7 行，建议接）。
 > - **待定②**：样片题材沿不沿用 §15 混合解说片（stage6-plan.md 决策表第 6 行，题材待定）。
 >
-> 决策编号：D1–D118（每条写清原则依据）；未决：U23（U1–U16、U18、U19、U20–U22、U24 已定，U5、U17 已定 2026-12-06，见 §12）；验收：A1–A10（见 §10）。
+> 决策编号：D1–D124（每条写清原则依据）；未决：U23（U1–U16、U18、U19、U20–U22、U24 已定，U5、U17 已定 2026-12-06，见 §12）；验收：A1–A10（见 §10）。
 
 ## 1. 定位与推导链：为什么是“库优先”
 
@@ -1248,6 +1248,22 @@ BPM 174 是搜索范围边缘值、与纯白噪声检测值相同；古琴 1.164
 `WHISPER_PYTHON` → 缺省 venv 路径（两变量本就指向同一个 venv，只设一个时不该去
 找不存在的缺省路径——本次假成功的起因正是只设了 `WHISPER_PYTHON`）。
 
+### 7.4.3 冰雹样片卡点收口（D119–D124，2026-12-07）
+
+**D119——新旁白句不再手写 TTS 锁 stub；`clip init` 骨架与设计 §3.2 对齐：**
+- stub 自动生成：`clip init` 只给空 `locks/tts.lock.json`，之后新加的旁白句在 `load()` 里直接报“没有可用的 TTS 锁记录”，必须翻参考工程手写 stub JSON。改成 `resynth` 的 `run()` 在 `load()` 之前预检：读 narration.yaml，给缺锁记录的句子在内存里补一条估算 stub，拿补过的锁去 load，load 与目标校验都过了才落盘（load 不过一个字不写）。只写锁文件，不动旁白源文件。原则④⑤⑧⑦：估算、词时间分配、stub 形状由程序按固定规则算（0.24s/字，设计 §6.6 中文约每秒 4–5 字，0.24s/字 ≈ 4.17 字/秒；夹具 S2.1 实测 15 字 3.6s；常量 `STUB_FLICKS_PER_CHAR = 169_344_000`，整数 flicks 不经过浮点）；stub 只有一个主人（`ensure_stub_entries`，`init` 不生成——init 时 narration.yaml 是空映射，根本没有句子）；手写 stub 是纯体力加易错（词序号、单调时间、句长一致），交给程序；同一文本永远得到同一条 stub。stub 内容：hash `stub-unverified`、`audio: gen/<id>.wav`（文件不存在，占位而已）、词时间复用 `estimate_words`、`words_estimated: true`、无反向检查结果。`OutcomeStatus` 新增 `Stub`（JSON `"stub"`，不是失败，`clip resynth` 退出码 0，compile 随即通过）；早就有的 stub 仍走原路径（替身包报 failed，钉子测试守着）；能真合成（mimo 包 + 预设音色 + rate 1.0）时不生成 stub，走正常合成。`dry_run` 不补 stub（它承诺不写任何文件）。已有一条锁记录、文本改过的句子不在这里重算 stub（compile 本来就按旧语速重估）。`read_lock` 容忍锁文件整个缺失（= 空 entries）。残留：全是标记/标点的空文本句子预检不补 stub（估算不出正句长），若它是唯一缺锁的句子 load 仍挡住，另案处理；mimo 包配好但缺密钥时仍报缺密钥错误（原有行为），此时 stub 已落盘、compile 不再被卡，但真合成仍需密钥——刻意保留的边界。
+- init 骨架补齐：`INIT_FILES` 新增 `AGENTS.md`（§3.2 的 AI 说明书，最小模板）、`generators.yaml`（`format: 1 / generators: [] / placeholders:`，与现有测试同款空形状）、`media/images.yaml`（`images: {}`）；新增 `INIT_DIRS` 只建目录不写文件：`frozen/`、`gen/`、`history/`、`media/user_upload/`。不补的：`build/`（编译产物）；`locks/solver.lock.json`（主人是 `clip lock accept`）、`locks/generate.lock.json`（主人是 `clip execute`），init 不伪造别人的锁（原则⑤；§3.2 读写边界“只能由对应命令写入”）。命令缺目录自查：ingest / ingest-image / collect / resynth / freeze / lock accept / history / export 已自带 `create_dir_all`；只补了一处——`ingest/index.rs` 的 `write_images` 原来直接写文件，现与 `write_index` 同款先建 `media/`。
+
+**D120——反向检查输出附 whisper 转写文本（`asr_text`）：** 只给 asr_permille 分数时，低于 0.9 无法判断是 TTS 读错还是 whisper 听错。改成转写文本原样存进锁条目与 `Outcome`（`to_json()` 加 `"asr_text"` 字段，`clip resynth --json` 与 web `POST /api/resynth` 两处自动带出）；文本行 `detail` 只在 `asr_permille < 900` 时附 ` · whisper 听到：「<原文>」`（新合成与缓存命中同一口径），通过时不占注意力。原则⑧⑤②：低于 0.9 时人必须一眼判断，让人重跑 whisper、翻音频、猜错听位置是在烧人的注意力；转写文本与分数是同一次转录的产物，同住锁条目，不另建记录；文本只在需要判断时才推到人眼前。锁里存全文的理由：缓存命中也要能报出文本，否则复查低分还得重跑 whisper；一句话的长度，锁不膨胀；旧条目无此字段读作 None、写回逐字节不变。转写文本原样存、不加工——专名错听本身就是判断读错还是听错的证据。转录失败时无文本（asr_text 为 None，JSON 里为 null）。`core-store` 的 `raw::Tts` 同步加 `asr_text: Option<String>`（只读），否则新锁因 `deny_unknown_fields` 加载失败。
+
+**D121——`{gen:}` 引用顺序陷阱：execute 不替 L2 新建 music 键，报错给明确指引：** 复现（先测后修）：段落节拍原本就没有 music 键、music 条目 execute 时，输出“已锁定 M1（引用未写入：段落 S2 里没有 music 槽位，引用无处写）”，汇总“锁定 1 条”，content.yaml 一字不动，随后 validate 通过——片里根本没有配乐，静默缺失。第二次 execute（D104 补写路径）同样读不到槽位、跳过不补写。修法二选一，选 B（不自动补写 music 键；文案改准、指引给清），不选 A（execute 自动给节拍补 `music: {gen: …, fit: bars}`）：原则⑤⑦①——content.yaml 是 L2 的源文件，节拍有没有配乐、用哪种 fit 是 L2 的决策，execute 按 D88 一贯口径只做“原位换”，从不新建键；execute 的行为须可预判，一旦它有时新建键，用户无法从输出预判 content.yaml 会被改成什么样（加在哪一拍？fit 取什么？）；配乐落在哪一拍是决策，execute 不做决策，只执行。改动：`core-collab` 的 `gen_ref.rs` 两处无槽位错误追加下一步（`write_music_ref` 的“引用无处写”与 `read_slot_ref` music 臂的“引用无处读”，均加“先在 content.yaml 里给该段落的节拍加上 music 槽位（music: {cue: 配乐 id, fit: bars}），再跑 clip execute 补写引用”）。一处改，首次锁定分支与 D104 补写分支同时受益。顺序陷阱的另一半已验证为既有行为、无需改：content.yaml 里先写了 `{gen:}` 引用、还没跑 execute 时，validate 报“gen 引用还没锁定（lock_ref 为空）”，fix 为“跑 clip execute 锁定后再编译”。未决：execute 汇总“锁定 N 条”是否区分“引用未写入”的条目（未改计数口径）；visual 无槽位错误未同步加指引；锁已建但无任何槽位引用的“孤儿条目”validate 不告警（加警告要动 load，另案定）。
+
+**D122——镜头切分阈值保持 0.4，不改检测器（九素材 × 四阈值实测）：** 2026-12-06 冰雹样片上报“同一门廊 13.15s 切成两镜”，实测证明 13.15 是真切点，不是切错：12.5s 固定广角（两把摇椅）→ 13.5s 手持门框特写，ABC 角标由 `abc` 变 `abc NEWS Nov. 22, 2026`，VLM 两镜主体不同；second 上 ffmpeg 6.1.1 原样命令也只出 `pts_time:13.1465`，非版本差异；成片时间线佐证：V1 相邻用了同一文件的 0~5.52s 与 13.15~18.45s——“同一门廊出现两次”是 solver 相邻选用了真切点两侧的段，不是 ingest 切错。九素材 × 四阈值（0.3/0.4/0.5/0.6）镜头数：arkansas 4/2/2/1、columbus 8/8/5/4、dymer 14/13/11/10、waves 7/3/2/1，其余五素材全阈值均为 1。0.5 修不好上报点（arkansas 13.15 分数 0.533 仍过阈），却丢已验真切点 waves 16.02（0.408，海浪→日落山景）、columbus 7.84（0.402，车头→车底碎片）；0.6 才修好 arkansas，但 columbus 8→4、dymer 13→10；0.3 多出已验假切点（arkansas 19.29 摇镜、cruise 18.01 右摇）。真切点分数 0.30~1.0，假切点 0.30~0.41，区间重叠；0.40~0.41 一档内同时有已验真切点与已验假切点（columbus 5.0=0.407 是假切点），任何单阈值都分不开。2fps/160px 灰度跨切 MAD 也分不开（真切点 3.1~90.1、假切点 32.1~46.5、镜内基线 0.9~69.6，完全重叠），不实现。原则⑦⑤④⑧：阈值是全局常量、不按工程配——同一素材在任何工程里切分结果必须相同，否则索引缓存（原则③）无法复用；镜头边界是索引的事实，归 ingest 所有，“同一地点、不同机位算不算同一场景”是判断，不能用一个数字假装由检测器说了算；单阈值已到天花板，再调数字就是凭感觉改数；把问题推给阈值会在别的素材上丢真切点、制造更多人工复核，错修比不修贵。只改 `SCENE_THRESHOLD` 的注释钉住结论；`merge_short_shots`（MIN_SHOT_S=0.5s）未动——九素材在 0.4 下无任何 <0.5s 镜头，合并规则一次未触发，无证据表明它有问题。未决（属 solver lane）：同源相邻去重 / 人工合并入口 / 维持现状，三选一未立项；0.4 漏切 arkansas 6.14（0.302，疑似真切点），降阈净亏，不做；以后要做同场景合并需新信号（切点前后相邻帧比较，或 VLM 同场景判断），另立任务。
+
+**D123——export 产物各归其主，清单内容变才写：** `clip export` 只写 `export.otio`，`clip export --mp4` 只写 `export.mp4`，互不碰对方；共享的只有编译缓存（两边都刷新，本就是同一份编译结果）与署名清单（同一份清单，内容变才写）；**不删除对方产物**（用户留着 export.otio 可能是给 NLE 往返用的，静默删除是丢用户数据，原则⑧）。导出成功后向 stderr 报一行提示“另一产物为之前导出的产物，本次未更新”，按清单 `changed` 分流打印“署名清单 …”/“署名清单 … 未变”；JSON 输出字段不变，提示走 stderr，JSON stdout 保持干净。原则⑤⑦：一个文件只由一个写入方负责，才不会出现“两个文件都躺着、分不清哪个是新的”；两次导出行为一致，用户不用记两种模式各有什么例外。`attribution.rs` 清单头由“与 export.otio 对应”改为“与本次导出对应（export / export --mp4 共用）”，口径不变。未决：Web `/api/export` 仍不发 attribution.txt（既有残留，D116 已记）；`--out` 指到别处时另一产物提示以 `--out` 同目录为准；不建“最后一次导出方式”标记文件。
+
+**D124——锁里 `failed_check` 字段 load 必须接受（D112 残留收口，2026-12-07 协调人补）：** resynth 在 `asr_permille < 100` 时写 `failed_check: true` 进锁条目（D112，`skip_serializing_if = "is_false"`，只在触发时序列化），但 `core-store` 的 `raw::Tts` 没有这个字段，`deny_unknown_fields` 导致下次 `clip validate`/`compile` 整体加载失败（exit 2，已实测复现）。修法：`raw::Tts` 加 `#[serde(default)] pub failed_check: bool`，只读、编译不消费；旧锁无此字段读作 false。原则⑤⑦：锁是反向检查事实的唯一主人，读侧必须接受写侧写出的字段，否则一次失败检查会把整个工程锁死——检查失败本应只进待决、不阻塞。注意：D112 说的“进待决队列”目前只有 resynth 输出 `note` 里的文字，load/compile 并没有把 `failed_check` 转成 queue 条目——队列接线仍未决，另案定。
+
 ### 7.5 库的物理形态
 
 #### 7.5.1 素材文件存在哪
@@ -2036,6 +2052,15 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
   ⑨（锁就是记忆，锁文件与 TTS 锁同族放在 locks/ 下，变更集写不到它）。字段表与执行时漂移注记见 §5.2。
 - **U23（视频生成槽位反向检查细节）**：抽帧数、是否跑 ASR、比对阈值，待生成服务商接入时再定；
   C-M3 只留 D72 的槽位。
+- **U25（同源相邻段去重，2026-12-07 冰雹样片 D122 未决，属 solver lane）**：13.15s 是真切点，
+  ingest 不改；“同一门廊出现两次”要在 solver 层解决，候选：同源相邻段去重、人工合并入口、
+  维持现状。三选一未立项、未开工。
+- **U26（`failed_check` 进待决队列的接线，2026-12-07 D124 未决）**：D112 说的“进待决队列”
+  目前只有 resynth 输出 `note` 里的文字，load/compile 并不把锁条目的 `failed_check` 转成
+  queue 条目；队列接线另案定。
+- **U27（execute 汇总与孤儿 gen 条目，2026-12-07 D121 未决）**：execute 汇总“锁定 N 条”
+  是否区分“引用未写入”的条目（未改计数口径）；visual 无槽位错误未同步加指引；锁已建但无任何
+  槽位引用的“孤儿条目”validate 不告警（加警告要动 load，另案定）。
 
 ## 13. 建议的 `design.md` 改动（不直接改，由 parent 合）
 

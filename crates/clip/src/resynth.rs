@@ -6,6 +6,7 @@
 //! 已锁定的素材换服务商不覆盖）。
 //!
 //! 触发方式：手动触发。`clip resynth <工程> [句子ID]` 或网页端“重新合成”按钮。
+//! 缺锁记录的句子先自动补估算 stub 再加载（D119），不再要求人手写 stub JSON。
 //! retext 本身不动（仍先走估算），resynth 成功后替换锁文件条目、去“估算”标签、
 //! 重新求解回显真实总长。不做每次改字自动调 API（避免误触扣费与网络抖动）。
 //! 重合成不走变更集（它不改源文件，只写锁文件与 gen/ 音频；锁文件的哈希
@@ -53,12 +54,19 @@ const TTS_FAILED_CHECK_PERMILLE: i64 = 100;
 const ALIGN_MIN_PERMILLE: i64 = 500;
 /// MiMo 调用重试次数（429 / 5xx / curl 失败才重试，4xx 直接失败）。
 const MIMO_TRIES: usize = 3;
+/// D119：缺锁记录时自动生成的估算 stub 的语速——每字 0.24s。
+/// 设计 §6.6：中文约每秒 4–5 字，0.24s/字 ≈ 4.17 字/秒，落在区间内；
+/// 夹具 S2.1 实测 15 字 3.6s，正好是 0.24s/字。整数 flicks，不经过浮点。
+const STUB_FLICKS_PER_CHAR: i64 = 169_344_000;
 
 /// 一句旁白的重合成结果。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OutcomeStatus {
     Synthesized,
     Cached,
+    /// D119：缺锁记录、又没法真合成时自动生成的估算 stub（不是音频、
+    /// 不是失败）：compile 能过，但 dry_run 仍报 needed、页面仍标未合成。
+    Stub,
     Failed,
 }
 
@@ -69,6 +77,10 @@ pub struct Outcome {
     pub detail: String,
     pub dur_cs: Option<i64>,
     pub asr_permille: Option<i64>,
+    /// whisper 反向检查听到的原文（D120）：原样存，不加工——专名错听
+    /// 本身就是判断“读错还是听错”的证据。JSON 与锁文件都带；文本行
+    /// `detail` 只在低于 0.9 需要人判断时才附（原则⑧）。
+    pub asr_text: Option<String>,
     pub words_estimated: bool,
 }
 
@@ -79,11 +91,13 @@ impl Outcome {
             "status": match self.status {
                 OutcomeStatus::Synthesized => "synthesized",
                 OutcomeStatus::Cached => "cached",
+                OutcomeStatus::Stub => "stub",
                 OutcomeStatus::Failed => "failed",
             },
             "detail": self.detail,
             "dur_cs": self.dur_cs,
             "asr_permille": self.asr_permille,
+            "asr_text": self.asr_text,
             "words_estimated": self.words_estimated,
         })
     }
@@ -754,7 +768,7 @@ pub fn similarity_permille(a: &str, b: &str) -> i64 {
 ///
 /// 注意：这里没有复用 `core_collab::generate::LockRecord`（C-M3 D3 的抽取本想升成
 /// 通用锁记录读写，但复用会改格式）：TTS 条目除 fingerprint 外还带词级时间（words）、
-/// 反向检查结果（asr_permille）与估算标记（words_estimated），这些没有通用记录里的位置；
+/// 反向检查结果（asr_permille、asr_text）与估算标记（words_estimated），这些没有通用记录里的位置；
 /// 把 LockRecord 嵌进条目会改变序列化形状、破坏“未动条目逐字节不变”（设计 D4）。
 /// 所以锁读写保持现状；LockRecord 只作为以后新 kind 的锁记录类型（见 generate.rs 的注释）。
 #[derive(Serialize, Deserialize)]
@@ -773,6 +787,12 @@ struct LockEntry {
     words_estimated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asr_permille: Option<i64>,
+    /// 反向检查听到的原文（D120）：与 asr_permille 同一次转录的产物，
+    /// 锁里存全文——缓存命中时也要能报出文本，否则复查低分还得重跑
+    /// whisper；只是一句旁白的长度，锁不膨胀。旧条目无此字段，读作
+    /// None、写回逐字节不变。原样存，不加工。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asr_text: Option<String>,
     /// 反向检查失败档（D112）：`asr_permille < 100` 时为真，记进待决队列。
     /// 只在触发时序列化；旧条目无此字段，读作 false、写回逐字节不变。
     #[serde(default, skip_serializing_if = "is_false")]
@@ -792,8 +812,18 @@ fn is_false(b: &bool) -> bool {
 }
 
 fn read_lock(dir: &Path) -> Result<LockFile, String> {
-    let text = fs::read_to_string(dir.join("locks/tts.lock.json"))
-        .map_err(|e| format!("读锁文件失败：{e}"))?;
+    // D119：锁文件整个缺失 = 一条记录都没有（与空 entries 等价），由
+    // resynth 给每句补 stub；解析失败仍是错，不静默吞掉。
+    let text = match fs::read_to_string(dir.join("locks/tts.lock.json")) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LockFile {
+                entries: BTreeMap::new(),
+                format: 1,
+            });
+        }
+        Err(e) => return Err(format!("读锁文件失败：{e}")),
+    };
     serde_json::from_str(&text).map_err(|e| format!("锁文件解析失败：{e}"))
 }
 
@@ -843,7 +873,24 @@ pub fn run(
     asr: &dyn AsrProvider,
 ) -> Result<Vec<Outcome>, String> {
     let src = SourceSet::read_dir(dir).map_err(|e| format!("读取工程失败：{e}"))?;
-    let p = load(&src).map_err(|e| format!("工程无效：{e}"))?;
+    // D119：load() 要求每句旁白都有锁记录——缺了的工程根本加载不进来，
+    // resynth 自己也进不去。所以先在内存里给缺记录的句子补估算 stub，
+    // 再拿补过的锁去 load；load 与目标校验都过了才把 stub 落盘（load
+    // 不过则一个字不写，仍报原来的工程无效）。补 stub 只写锁文件，
+    // 不动旁白源文件。落盘先于 TTS 构造：即使后面缺密钥失败，compile
+    // 也不再被缺锁记录卡住。
+    let mut lock = read_lock(dir)?;
+    let fresh_stubs = ensure_stub_entries(&src, &mut lock);
+    let load_src = if fresh_stubs.is_empty() {
+        src.clone()
+    } else {
+        let mut patched = src.clone();
+        let text =
+            serde_json::to_string_pretty(&lock).map_err(|e| format!("锁文件序列化失败：{e}"))?;
+        patched.insert("locks/tts.lock.json", format!("{text}\n"));
+        patched
+    };
+    let p = load(&load_src).map_err(|e| format!("工程无效：{e}"))?;
     let packs = parse_voices(src.get("voices.yaml"))?;
     let ids: Vec<String> = match target {
         Some(id) => {
@@ -854,6 +901,9 @@ pub fn run(
         }
         None => p.narration.keys().map(|k| k.as_str().to_string()).collect(),
     };
+    if !fresh_stubs.is_empty() {
+        write_lock(dir, &lock).map_err(|e| format!("写锁文件失败：{e}"))?;
+    }
     // 预检：目标句子里有没有 provider 是 mimo 的；没有就不构造 provider，
     // 这样未知句子与 stub 包在无密钥环境下也能得到应有的 400 / failed。
     let needs_tts = ids.iter().any(|id| {
@@ -868,7 +918,6 @@ pub fn run(
             .is_some_and(|pack| pack.provider == "mimo")
     });
     let tts: Option<Box<dyn TtsProvider>> = if needs_tts { Some(make_tts()?) } else { None };
-    let mut lock = read_lock(dir)?;
     let mut outcomes = Vec::new();
     for id in &ids {
         outcomes.push(resynth_one(
@@ -879,9 +928,43 @@ pub fn run(
             id,
             tts.as_deref(),
             asr,
+            &fresh_stubs,
         ));
     }
     Ok(outcomes)
+}
+
+/// D119 预检（run() 里 load 之前跑）：给缺锁记录的旁白句补估算 stub。
+/// 只补内存里的 lock，不落盘（落盘由 run() 在 load 成功后做）；返回
+/// 本次补了的句子 id。narration.yaml 解析失败时返回空集——真正的错
+/// 由后面的 load 报，这里不抢报错口径。没有可说内容的句子不补
+/// （估算不出正句长；由 resynth_one 报“没有能说的内容”——前提是
+/// 别的句子先把 load 顶过去）。
+fn ensure_stub_entries(src: &SourceSet, lock: &mut LockFile) -> BTreeSet<String> {
+    #[derive(Deserialize)]
+    struct RawNarration {
+        text: String,
+    }
+    let Some(text) = src.get("narration.yaml") else {
+        return BTreeSet::new();
+    };
+    let Ok(narration) = serde_yaml_ng::from_str::<BTreeMap<String, RawNarration>>(text) else {
+        return BTreeSet::new();
+    };
+    let mut fresh = BTreeSet::new();
+    for (id, narr) in narration {
+        if lock.entries.contains_key(&id) {
+            continue;
+        }
+        let words = split_words(&spoken_text(&narr.text));
+        if words.is_empty() {
+            continue;
+        }
+        lock.entries
+            .insert(id.clone(), build_stub_entry(&id, &words));
+        fresh.insert(id);
+    }
+    fresh
 }
 
 /// 生成前 dry-run（阶段 5 M1，T2-06 过程断言）：只算成本预估，不构造 provider、
@@ -1089,6 +1172,40 @@ fn sections_of_narration(
     out
 }
 
+/// D119：一条估算 stub 的内容（纯构造，不写盘；写盘由调用方定）。
+/// 句长按 0.24s/字估算，词时间按字数比例分（复用 `estimate_words`，
+/// 与重合成里 whisper 对不齐时的回落同一算法）；hash 固定
+/// `stub-unverified`，`words_estimated: true`，没有反向检查结果——
+/// 编译把它当估算用，`audio_url` 不出（web.rs 要求 hash 真实且文件
+/// 存在），接好 MiMo 后再跑 resynth 会真合成并替换这条记录（stub hash
+/// 永远不等于指纹，不会误判缓存命中）。
+fn build_stub_entry(id: &str, words: &[String]) -> LockEntry {
+    let chars: i64 = words.iter().map(|w| w.chars().count() as i64).sum();
+    let dur = chars * STUB_FLICKS_PER_CHAR;
+    let (dur, spans) = estimate_words(dur, chars, words);
+    LockEntry {
+        audio: format!("gen/{}.wav", id.replace(':', "_")),
+        dur,
+        hash: "stub-unverified".to_string(),
+        words: words
+            .iter()
+            .zip(spans)
+            .enumerate()
+            .map(|(i, (text, (t0, t1)))| LockWord {
+                i: u32::try_from(i + 1).unwrap_or(u32::MAX),
+                t0,
+                t1,
+                txt: text.clone(),
+            })
+            .collect(),
+        words_estimated: true,
+        asr_permille: None,
+        asr_text: None,
+        failed_check: false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // D119 多了 fresh_stubs 一个参数：本函数是 resynth 的单句入口，拆 struct 是重构，不是修 lint。
 fn resynth_one(
     dir: &Path,
     p: &core_model::Project,
@@ -1097,6 +1214,7 @@ fn resynth_one(
     id: &str,
     tts: Option<&dyn TtsProvider>,
     asr: &dyn AsrProvider,
+    fresh_stubs: &BTreeSet<String>,
 ) -> Outcome {
     let failed = |detail: String| Outcome {
         id: id.to_string(),
@@ -1104,6 +1222,7 @@ fn resynth_one(
         detail,
         dur_cs: None,
         asr_permille: None,
+        asr_text: None,
         words_estimated: false,
     };
     let Ok(nid) = core_model::NarrationId::parse(id) else {
@@ -1112,6 +1231,56 @@ fn resynth_one(
     let Some(narr) = p.narration.get(&nid) else {
         return failed(format!("旁白 {id} 不存在"));
     };
+    // D119：本次运行刚补的 stub——load 靠它才能进来。能真合成时落到
+    // 下面正常合成（stub hash 不等于指纹，不会误判缓存命中）；不能时
+    // 报 stub，不走“替身包 failed”的老路（那条是给早就有的 stub 用的，
+    // 见 stub_pack_is_rejected_without_api_call 的钉子）。
+    if fresh_stubs.contains(id) {
+        let spoken = spoken_text(&narr.text);
+        let words = split_words(&spoken);
+        if words.is_empty() {
+            return failed("这句没有能说的内容，无法合成".to_string());
+        }
+        for sid in sections_of_narration(p, &nid) {
+            if p.frozen.contains_key(&sid) {
+                return failed(format!(
+                    "段落 {} 已冻结，归 L1 所有：先解冻再重合成",
+                    sid.as_str()
+                ));
+            }
+        }
+        let can_synth = match packs.get(&narr.voice) {
+            Some(pack) if pack.provider == "mimo" => match &pack.voice {
+                Some(_) => {
+                    let rate = pack.rate.unwrap_or(1.0);
+                    rate.is_finite()
+                        && rate.is_sign_positive()
+                        && rate.to_bits() == 1.0f64.to_bits()
+                }
+                None => false,
+            },
+            _ => false,
+        };
+        if !can_synth {
+            let Some(e) = lock.entries.get(id) else {
+                return failed("内部错误：刚补的 stub 锁记录找不到了".to_string());
+            };
+            return Outcome {
+                id: id.to_string(),
+                status: OutcomeStatus::Stub,
+                detail: format!(
+                    "已生成估算锁记录（{} 字，约 {}，未合成）：先用估算编译；接好 MiMo 后再跑 clip resynth 合成真音频",
+                    words.len(),
+                    fmt_cs(to_cs(e.dur))
+                ),
+                dur_cs: Some(to_cs(e.dur)),
+                asr_permille: None,
+                asr_text: None,
+                words_estimated: true,
+            };
+        }
+        // 能真合成：落到下面的正常路径（包校验会再次通过，不重复报）。
+    }
     let Some(pack) = packs.get(&narr.voice) else {
         return failed(format!("声音包 {} 未在 voices.yaml 里定义", narr.voice));
     };
@@ -1156,16 +1325,21 @@ fn resynth_one(
     if let Some(e) = lock.entries.get(id) {
         let locked_words: String = e.words.iter().map(|w| w.txt.as_str()).collect();
         if e.hash == fp && locked_words == words.join("") {
+            // D120：缓存命中也报转写文本（从锁里取；低于 0.9 才附进 detail，
+            // 与新合成同一口径）。旧锁没有 asr_text 时报 None。
+            let detail = format!(
+                "已缓存（文本与声音包没变，复用 {}，总长 {}）",
+                e.audio,
+                fmt_cs(to_cs(e.dur))
+            );
+            let detail = append_asr_text(detail, e.asr_permille, e.asr_text.as_deref());
             return Outcome {
                 id: id.to_string(),
                 status: OutcomeStatus::Cached,
-                detail: format!(
-                    "已缓存（文本与声音包没变，复用 {}，总长 {}）",
-                    e.audio,
-                    fmt_cs(to_cs(e.dur))
-                ),
+                detail,
                 dur_cs: Some(to_cs(e.dur)),
                 asr_permille: e.asr_permille,
+                asr_text: e.asr_text.clone(),
                 words_estimated: e.words_estimated,
             };
         }
@@ -1206,7 +1380,7 @@ fn resynth_one(
     // 反向检查 + 词时间：本地 faster-whisper 转录原文比对（≥0.9 通过，
     // 低于 0.9 只警告并标注；低于 100‰ 记 failed_check 进待决队列，D112）。
     // 转录失败或对不齐时回落到等比估算并明确标注，不阻塞锁定。
-    let (asr_permille, asr_note, spans, words_estimated, align_note) = match asr
+    let (asr_permille, asr_text, asr_note, spans, words_estimated, align_note) = match asr
         .transcribe(&audio_path)
     {
         Ok(tr) => {
@@ -1241,9 +1415,18 @@ fn resynth_one(
                     format!("词时间估算（whisper 对不齐：{e}）"),
                 ),
             };
-            (Some(pm), note, spans, words_estimated, align_note)
+            // D120：转写文本原样留下来（专名错听不加工），供人判断读错还是听错。
+            (
+                Some(pm),
+                Some(tr.text),
+                note,
+                spans,
+                words_estimated,
+                align_note,
+            )
         }
         Err(e) => (
+            None,
             None,
             format!("反向检查未完成（{e}），已锁定但未校验"),
             est_spans,
@@ -1268,6 +1451,7 @@ fn resynth_one(
             .collect(),
         words_estimated,
         asr_permille,
+        asr_text: asr_text.clone(),
         // D112：asr_permille < 100 记 failed_check（仍锁定，只进待决队列）。
         failed_check: asr_permille.is_some_and(|pm| pm < TTS_FAILED_CHECK_PERMILLE),
     };
@@ -1275,20 +1459,45 @@ fn resynth_one(
     if let Err(e) = write_lock(dir, lock) {
         return failed(format!("音频已写 {audio_rel}，但写锁文件失败：{e}"));
     }
-    Outcome {
-        id: id.to_string(),
-        status: OutcomeStatus::Synthesized,
-        detail: format!(
+    // D120：低于 0.9 才把转写文本附进文本行——这时人才需要拿它判断
+    // 是 TTS 读错还是 whisper 听错；通过时不占注意力（JSON 里总有全文）。
+    let detail = append_asr_text(
+        format!(
             "已合成 {} · 总长 {} · {} · {}",
             audio_rel,
             fmt_cs(to_cs(dur)),
             asr_note,
             align_note
         ),
+        asr_permille,
+        asr_text.as_deref(),
+    );
+    Outcome {
+        id: id.to_string(),
+        status: OutcomeStatus::Synthesized,
+        detail,
         dur_cs: Some(to_cs(dur)),
         asr_permille,
+        asr_text,
         words_estimated,
     }
+}
+
+/// D120：反向检查低于 0.9 时，把 whisper 转写文本原样附进文本行，
+/// 供人一眼判断是 TTS 读错还是 whisper 听错；通过（≥0.9）或没有
+/// 文本时不动。JSON（`Outcome::to_json`）里任何分数都带全文。
+fn append_asr_text(
+    mut detail: String,
+    asr_permille: Option<i64>,
+    asr_text: Option<&str>,
+) -> String {
+    let low = asr_permille.is_some_and(|pm| pm < ASR_WARN_PERMILLE);
+    if low {
+        if let Some(text) = asr_text {
+            detail.push_str(&format!(" · whisper 听到：「{text}」"));
+        }
+    }
+    detail
 }
 
 /// 千分比 → "0.95" 展示串。
@@ -1754,6 +1963,145 @@ mod tests {
     }
 
     #[test]
+    fn missing_lock_entry_gets_stub_when_no_real_tts() {
+        // D119：缺锁记录 + 替身包 → 自动生成估算 stub，不调 API、不让人手写 JSON。
+        let dir = copy_fixture("stub-auto");
+        fs::write(dir.join("voices.yaml"), "narrator: {provider: stub}\n").unwrap();
+        // 删掉 n:S2.2 的锁记录，模拟新加旁白句的状态。
+        let mut lock = read_lock_json(&dir);
+        lock["entries"].as_object_mut().unwrap().remove("n:S2.2");
+        fs::write(
+            dir.join("locks/tts.lock.json"),
+            serde_json::to_string_pretty(&lock).unwrap(),
+        )
+        .unwrap();
+        let mock = Mock::new(48_000, MockAsr::Echo);
+        let called = Cell::new(false);
+        let outcomes = run(
+            &dir,
+            Some("n:S2.2"),
+            || {
+                called.set(true);
+                Ok(Box::new(mock.clone()) as Box<dyn TtsProvider>)
+            },
+            &mock,
+        )
+        .unwrap();
+        assert_eq!(outcomes.len(), 1);
+        let o = &outcomes[0];
+        assert_eq!(o.status, OutcomeStatus::Stub, "{}", o.detail);
+        assert!(!called.get(), "stub 不构造 provider");
+        assert_eq!(mock.calls.get(), 0);
+        assert!(o.words_estimated);
+        assert_eq!(o.asr_permille, None);
+        // 15 字 × 0.24s = 3.6s
+        assert_eq!(o.dur_cs, Some(360));
+        let lock = read_lock_json(&dir);
+        let e = &lock["entries"]["n:S2.2"];
+        assert_eq!(e["hash"], "stub-unverified");
+        assert_eq!(e["audio"], "gen/n_S2.2.wav");
+        assert_eq!(e["dur"], 15i64 * 169_344_000);
+        assert_eq!(e["words_estimated"], true);
+        assert!(e.get("asr_permille").is_none());
+        let words = e["words"].as_array().unwrap();
+        assert_eq!(words.len(), 15);
+        assert_eq!(words[0]["txt"], "数");
+        assert_eq!(words[0]["t0"], 0);
+        assert_eq!(words[14]["t1"], 15i64 * 169_344_000);
+        // 未动过的条目逐字节不变
+        let before = read_lock_json(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden/fixtures/min_explainer"),
+        );
+        assert_eq!(lock["entries"]["n:S1.1"], before["entries"]["n:S1.1"]);
+        assert_eq!(lock["entries"]["n:S2.1"], before["entries"]["n:S2.1"]);
+        // 补上 stub 就能编译；dry_run 仍不认它是真音频：替身包时报 failed，
+        // 换成 mimo 包时报 needed（stub hash 永远不等于指纹，不会误判缓存命中）。
+        let src = SourceSet::read_dir(&dir).unwrap();
+        assert!(core_compile::compile(&src).is_ok());
+        let v = dry_run(&dir, Some("n:S2.2")).unwrap();
+        assert_eq!(v["sentences"][0]["status"], "failed", "{v}");
+        fs::write(
+            dir.join("voices.yaml"),
+            "narrator: {provider: mimo, voice: 茉莉, rate: 1.0}\n",
+        )
+        .unwrap();
+        let v = dry_run(&dir, Some("n:S2.2")).unwrap();
+        assert_eq!(v["sentences"][0]["status"], "needed", "{v}");
+        assert_eq!(v["sentences"][0]["est_dur_cs"], 360);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_lock_file_is_treated_as_empty_and_stubbed() {
+        // D119：锁文件整个缺失 = 一条记录都没有，三句全补 stub，文件重建。
+        let dir = copy_fixture("stub-nolock");
+        fs::write(dir.join("voices.yaml"), "narrator: {provider: stub}\n").unwrap();
+        fs::remove_file(dir.join("locks/tts.lock.json")).unwrap();
+        let mock = Mock::new(48_000, MockAsr::Echo);
+        let outcomes = run(
+            &dir,
+            None,
+            || Ok(Box::new(mock.clone()) as Box<dyn TtsProvider>),
+            &mock,
+        )
+        .unwrap();
+        assert_eq!(outcomes.len(), 3);
+        assert!(
+            outcomes.iter().all(|o| o.status == OutcomeStatus::Stub),
+            "{outcomes:?}"
+        );
+        assert_eq!(mock.calls.get(), 0);
+        let lock = read_lock_json(&dir);
+        assert_eq!(lock["entries"].as_object().unwrap().len(), 3);
+        // n:S1.1：11 字 × 0.24s = 2.64s = 264cs
+        assert_eq!(lock["entries"]["n:S1.1"]["dur"], 11i64 * 169_344_000);
+        assert_eq!(outcomes[0].dur_cs, Some(264));
+        let src = SourceSet::read_dir(&dir).unwrap();
+        assert!(core_compile::compile(&src).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_lock_entry_with_mimo_pack_still_synthesizes() {
+        // D119：缺锁记录但包是真 mimo → 真合成，不生成 stub（守卫分流）。
+        let dir = copy_fixture("stub-mimo");
+        let mut lock = read_lock_json(&dir);
+        lock["entries"].as_object_mut().unwrap().remove("n:S2.2");
+        fs::write(
+            dir.join("locks/tts.lock.json"),
+            serde_json::to_string_pretty(&lock).unwrap(),
+        )
+        .unwrap();
+        let mock = Mock::new(48_000, MockAsr::Echo);
+        let outcomes = run(
+            &dir,
+            Some("n:S2.2"),
+            || Ok(Box::new(mock.clone()) as Box<dyn TtsProvider>),
+            &mock,
+        )
+        .unwrap();
+        assert_eq!(
+            outcomes[0].status,
+            OutcomeStatus::Synthesized,
+            "{}",
+            outcomes[0].detail
+        );
+        assert_eq!(mock.calls.get(), 1);
+        // 锁里是真 hash，不是 stub。这里不断言编译（D120 的 asr_text
+        // 写锁后 load 暂不认，见基线 4 个失败，由 D120 lane 收尾）。
+        let lock = read_lock_json(&dir);
+        assert!(
+            lock["entries"]["n:S2.2"]["hash"]
+                .as_str()
+                .unwrap()
+                .starts_with("mimo-v2.5-tts:"),
+            "{}",
+            lock["entries"]["n:S2.2"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn missing_key_factory_error_propagates() {
         // 真要合成 mimo 句子但工厂失败（缺密钥）时，错误直接返回，不静默成 failed。
         let dir = copy_fixture("nokey");
@@ -1895,6 +2243,71 @@ mod tests {
         let lock = read_lock_json(&dir);
         assert_eq!(lock["entries"]["n:S2.2"]["asr_permille"], pm);
         assert_eq!(lock["entries"]["n:S2.2"]["words_estimated"], true);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asr_text_reported_verbatim_and_cached() {
+        // D120：低于 0.9 时转写文本原样进 Outcome / JSON / 锁文件；
+        // 缓存命中时仍能报出（从锁里取），不用重跑 whisper 才能复查。
+        let dir = copy_fixture("asr-text");
+        let heard = "指标达标，三年里没有一项数据显示。";
+        let mock = Mock::new(48_000, MockAsr::Wrong);
+        let outcomes = run(
+            &dir,
+            Some("n:S2.2"),
+            || Ok(Box::new(mock.clone()) as Box<dyn TtsProvider>),
+            &mock,
+        )
+        .unwrap();
+        assert_eq!(outcomes[0].status, OutcomeStatus::Synthesized);
+        let pm = outcomes[0].asr_permille.unwrap();
+        assert!(pm < ASR_WARN_PERMILLE, "{pm}");
+        // 原样：词序打乱的错听不加工，正是判断读错还是听错的证据。
+        assert_eq!(outcomes[0].asr_text.as_deref(), Some(heard));
+        assert_eq!(outcomes[0].to_json()["asr_text"], heard);
+        assert!(outcomes[0].detail.contains(heard), "{}", outcomes[0].detail);
+        let lock = read_lock_json(&dir);
+        assert_eq!(lock["entries"]["n:S2.2"]["asr_text"], heard);
+        // 再跑一次：缓存命中，不调 API，文本仍在（旧锁无此字段时为 None）。
+        let outcomes = run(
+            &dir,
+            Some("n:S2.2"),
+            || Ok(Box::new(mock.clone()) as Box<dyn TtsProvider>),
+            &mock,
+        )
+        .unwrap();
+        assert_eq!(outcomes[0].status, OutcomeStatus::Cached);
+        assert_eq!(mock.calls.get(), 1);
+        assert_eq!(outcomes[0].asr_text.as_deref(), Some(heard));
+        assert_eq!(outcomes[0].to_json()["asr_text"], heard);
+        assert!(outcomes[0].detail.contains(heard), "{}", outcomes[0].detail);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asr_text_in_json_but_not_in_detail_when_passing() {
+        // D120：通过（≥0.9）时文本行不附全文（不占注意力），JSON 里总有。
+        let dir = copy_fixture("asr-text-pass");
+        let mock = Mock::new(48_000, MockAsr::Echo);
+        let outcomes = run(
+            &dir,
+            Some("n:S2.2"),
+            || Ok(Box::new(mock.clone()) as Box<dyn TtsProvider>),
+            &mock,
+        )
+        .unwrap();
+        assert_eq!(outcomes[0].asr_permille, Some(1000));
+        let spoken = "数据显示，三年里没有一项指标达标。";
+        assert_eq!(outcomes[0].asr_text.as_deref(), Some(spoken));
+        assert_eq!(outcomes[0].to_json()["asr_text"], spoken);
+        assert!(
+            !outcomes[0].detail.contains("whisper 听到"),
+            "{}",
+            outcomes[0].detail
+        );
+        let lock = read_lock_json(&dir);
+        assert_eq!(lock["entries"]["n:S2.2"]["asr_text"], spoken);
         let _ = fs::remove_dir_all(&dir);
     }
 

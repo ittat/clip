@@ -435,6 +435,15 @@ mod raw {
         /// 反向检查（ASR 回读）相似度，千分比（900 = 0.9）；缺省 = 未检查
         #[serde(default)]
         pub asr_permille: Option<i64>,
+        /// 反向检查听到的原文（D120）：与 asr_permille 同一次转录的产物，
+        /// 原样存；缺省 = 未记录（旧锁）。只读，编译不消费。
+        #[serde(default)]
+        pub asr_text: Option<String>,
+        /// 反向检查失败档（D112）：asr_permille < 100 时 resynth 写 true。
+        /// 缺省 = 否（旧锁）。只读，编译不消费；缺了它，带 failed_check 的
+        /// 锁会因 deny_unknown_fields 导致整个工程加载失败（D124）。
+        #[serde(default)]
+        pub failed_check: bool,
     }
 
     #[derive(Deserialize)]
@@ -2613,6 +2622,24 @@ mod tests {
             "{\n  \"entries\": {},\n  \"format\": 1\n}\n".to_string(),
         );
         src
+    }
+
+    #[test]
+    fn tts_lock_with_failed_check_and_asr_text_loads() {
+        // D124：resynth 在 asr_permille < 100 时写 failed_check: true（D112），
+        // 在转录成功时写 asr_text（D120）；load 的 raw::Tts 必须接受这两个
+        // 字段，否则带失败档的锁会让整个工程加载失败。
+        let mut src = minimal_src("shots: {}\nevents: {}\nmusic: {}\nmarks: {}\n");
+        src.insert(
+            "narration.yaml",
+            "\"n:S1.1\": {text: 你好世界, voice: narrator}\n".to_string(),
+        );
+        src.insert(
+            "locks/tts.lock.json",
+            "{\n  \"entries\": {\n    \"n:S1.1\": {\"audio\": \"gen/n-S1.1.wav\", \"dur\": 705600000, \"hash\": \"mimo:abc\", \"words\": [{\"i\": 1, \"t0\": 0, \"t1\": 705600000, \"txt\": \"你好世界\"}], \"asr_permille\": 50, \"asr_text\": \"你好世界\", \"failed_check\": true}\n  },\n  \"format\": 1\n}\n".to_string(),
+        );
+        let p = load(&src).unwrap();
+        assert!(p.tts.contains_key(&NarrationId::parse("n:S1.1").unwrap()));
     }
 
     #[test]
