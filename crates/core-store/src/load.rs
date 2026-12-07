@@ -725,6 +725,59 @@ fn content_has_gen_ref(content: &raw::Content) -> bool {
     })
 }
 
+/// content.yaml 里出现过的 `{gen:}` id 集合（D127 孤儿扫描用）。
+/// 只看槽位写了什么，不看解析成败——槽位写了引用就不算孤儿
+/// （解析失败的错已另记，不再多记一条警告）。
+fn content_gen_refs(content: &raw::Content) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for b in content.beats.values() {
+        for v in &b.visual {
+            if let Some(g) = &v.gen {
+                out.insert(g.clone());
+            }
+        }
+        if let Some(m) = &b.music {
+            if let Some(g) = &m.gen {
+                out.insert(g.clone());
+            }
+        }
+    }
+    out
+}
+
+/// D127：孤儿锁条目警告——锁文件里有记录、但 content.yaml 里没有任何槽位
+/// 引用它的 gen 条目。只告警、不阻塞（D27 漂移警告同口径：`cx.warn` →
+/// `Project.warnings` → 编译报告 warnings；`clip validate` 也打印）。
+/// 锁文件缺失/损坏/格式不对时静默返回：那种情况 build_gen_tables 已另记
+/// 错（或根本没人读锁），这里不抢它的错、不重复报错。
+/// 只看带 `entry_ref` 的记录（与 build_gen_tables 的 `locks` 表同口径）：
+/// 没有 entry_ref 的记录不是库引用锁，解析时已另有错误。
+fn warn_orphan_gen_locks(src: &SourceSet, referenced: &BTreeSet<String>, cx: &mut Ctx) {
+    const LOCK: &str = "locks/generate.lock.json";
+    let Some(text) = src.get(LOCK) else {
+        return;
+    };
+    let Ok(file) = serde_json::from_str::<GenLockFile>(text) else {
+        return;
+    };
+    if file.format != 1 {
+        return;
+    }
+    for (id, rec) in &file.entries {
+        if rec.entry_ref.is_none() || referenced.contains(id) {
+            continue;
+        }
+        cx.warn(
+            "gen_orphan_lock",
+            LOCK,
+            &format!("entries.{id}"),
+            format!(
+                "gen 条目 {id} 已锁定，但 content.yaml 里没有任何槽位引用它（孤儿条目，成片用不上它）；在 content.yaml 对应槽位写上 {{gen: {id}}} 后再跑 clip execute 补写引用，暂不用可先留着（不影响编译）"
+            ),
+        );
+    }
+}
+
 /// 建 `{gen:}` 解析用的两张表。只在 content.yaml 里真有 `{gen:}` 引用时调用。
 /// 锁文件只在任一条目已锁定（`lock_ref` 非空）时才读——全是未锁定时锁文件
 /// 本就不存在，报错口径应是“未锁定”，不要先报“锁文件缺失”。
@@ -1051,6 +1104,8 @@ fn load_inner(src: &SourceSet, resolve_gen: bool) -> Result<Project, LoadErrors>
     // U4：`{gen:}` 引用只在 content.yaml 里真有时才读表（懒读）；execute
     // 专用入口跳过解析（见 load_for_execute）。
     let has_gen = content_has_gen_ref(&content);
+    // D127：孤儿扫描要的引用集合——content 在 build_beats 里被移走，先算好。
+    let referenced = content_gen_refs(&content);
     let tables: Option<GenTables> = if resolve_gen && has_gen {
         build_gen_tables(src, &mut cx)
     } else {
@@ -1067,6 +1122,11 @@ fn load_inner(src: &SourceSet, resolve_gen: bool) -> Result<Project, LoadErrors>
         GenMode::Direct
     };
     let beats = build_beats(&mut cx, content, &fps, &narration, &tts, &media, &gen_mode);
+    // D127：锁已建但无槽位引用的孤儿条目只告警、不阻塞（D27 漂移警告同口径）。
+    // execute 的 load（resolve_gen=false）不扫：它只读库、不消费节拍。
+    if resolve_gen {
+        warn_orphan_gen_locks(src, &referenced, &mut cx);
+    }
     check_membership(&mut cx, &sections, &beats);
     let overrides = overrides
         .map(|o| build_overrides(&mut cx, o, &fps, &tts, &media, &beats))
@@ -2691,6 +2751,9 @@ mod tests {
 
     const GEN_CONTENT_BOTH: &str = "beats:\n  S1.b1:\n    visual:\n      - {gen: \"gen:vid.S1.1\", role: a-roll}\n    music: {gen: \"gen:mus.S1\", fit: bars}\n    pause: {after: 1s, flex: 0.5s..2s}\n";
 
+    /// 只有 visual 引用、没有 music 槽位的 content（D127 孤儿用例：music 锁了但没槽位引用它）。
+    const GEN_CONTENT_VISUAL_ONLY: &str = "beats:\n  S1.b1:\n    visual:\n      - {gen: \"gen:vid.S1.1\", role: a-roll}\n    pause: {after: 1s, flex: 0.5s..2s}\n";
+
     const GEN_CONTENT_DIRECT: &str = "beats:\n  S1.b1:\n    visual:\n      - {shot: \"shot:B.2\", role: a-roll}\n    music: {cue: M1, fit: bars}\n    pause: {after: 1s, flex: 0.5s..2s}\n";
 
     fn gen_src(
@@ -2844,6 +2907,77 @@ mod tests {
             b.music.as_ref().unwrap().cue,
             MusicId::parse("M1").unwrap(),
             "music {{gen:}} 应解析成锁定的 cue"
+        );
+    }
+
+    #[test]
+    fn gen_orphan_lock_warns_but_loads() {
+        // D127：music 锁已建、但 content.yaml 里没有任何槽位引用它——
+        // 只记一条 gen_orphan_lock 警告，不阻塞加载；文案写清条目 id 与建议动作。
+        let p = load(&gen_locked_src(GEN_CONTENT_VISUAL_ONLY)).unwrap();
+        let orphans: Vec<_> = p
+            .warnings
+            .iter()
+            .filter(|w| w.code == "gen_orphan_lock")
+            .collect();
+        assert_eq!(orphans.len(), 1, "只应有一条孤儿警告：{:?}", p.warnings);
+        assert_eq!(orphans[0].file, "locks/generate.lock.json");
+        assert!(
+            orphans[0].message.contains("gen:mus.S1"),
+            "{}",
+            orphans[0].message
+        );
+        assert!(
+            orphans[0].message.contains("孤儿条目"),
+            "{}",
+            orphans[0].message
+        );
+        assert!(
+            orphans[0].message.contains("clip execute"),
+            "建议动作应指去补写引用：{}",
+            orphans[0].message
+        );
+        // 被引用的 visual 条目不应出现在孤儿警告里。
+        assert!(
+            !p.warnings
+                .iter()
+                .any(|w| w.code == "gen_orphan_lock" && w.message.contains("gen:vid.S1.1")),
+            "{:?}",
+            p.warnings
+        );
+    }
+
+    #[test]
+    fn gen_orphan_lock_not_warned_when_all_referenced() {
+        // D127 反面：锁里的两条都被 content.yaml 引用时，一条孤儿警告也没有。
+        let p = load(&gen_locked_src(GEN_CONTENT_BOTH)).unwrap();
+        assert!(
+            !p.warnings.iter().any(|w| w.code == "gen_orphan_lock"),
+            "{:?}",
+            p.warnings
+        );
+    }
+
+    #[test]
+    fn gen_orphan_lock_warns_when_content_has_no_gen_ref_at_all() {
+        // D127：content.yaml 里一个 {gen:} 引用都没有、但锁文件有两条记录时，
+        // 两条都是孤儿——扫描不依赖“content 里先有引用才读锁表”。
+        let p = load(&gen_locked_src(GEN_CONTENT_DIRECT)).unwrap();
+        let mut ids: Vec<_> = p
+            .warnings
+            .iter()
+            .filter(|w| w.code == "gen_orphan_lock")
+            .map(|w| w.at.clone())
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec![
+                "entries.gen:mus.S1".to_string(),
+                "entries.gen:vid.S1.1".to_string()
+            ],
+            "{:?}",
+            p.warnings
         );
     }
 

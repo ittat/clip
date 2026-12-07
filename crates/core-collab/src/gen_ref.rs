@@ -47,11 +47,19 @@ pub fn read_slot_ref(
             })?;
             let vi = d
                 .find(&["beats", beat, "visual"])
-                .ok_or_else(|| format!("content.yaml 里找不到 {beat} 的 visual"))?;
+                .ok_or_else(|| {
+                    // D127：节拍原本就没有 visual 键时，引用无处读——照 D121
+                    // music 口径报清下一步（先加槽位、再跑 execute 补写），
+                    // 不让调用方把“读不到”等同于“没有引用”。
+                    format!("content.yaml 里找不到 {beat} 的 visual，引用无处读：先在 content.yaml 里给该节拍加上 visual 槽位（visual: [{{shot: 镜头 id, role: a-roll}}]），再跑 clip execute 补写引用")
+                })?;
             let j = *d
                 .items(vi)
                 .get(idx)
-                .ok_or_else(|| format!("{beat} 没有 visual[{idx}]"))?;
+                .ok_or_else(|| {
+                    // D127：visual 项数不够时同款报清下一步（补第几项）。
+                    format!("{beat} 没有 visual[{idx}]，引用无处读：先在 content.yaml 里给该节拍的 visual 补上第 {} 项（- {{shot: 镜头 id, role: a-roll}}），再跑 clip execute 补写引用", idx + 1)
+                })?;
             let m = parse_map(&d.item_value(j))
                 .ok_or_else(|| "槽位不是行内写法 {a: b}，请手动修改".to_string())?;
             let has = |k: &str| m.iter().any(|(key, _)| unquote(key) == k);
@@ -186,11 +194,19 @@ fn write_visual_ref(
 ) -> Result<(), String> {
     let vi = d
         .find(&["beats", beat, "visual"])
-        .ok_or_else(|| format!("content.yaml 里找不到 {beat} 的 visual"))?;
+        .ok_or_else(|| {
+            // D127：节拍原本就没有 visual 键时，引用无处写——照 D121 music
+            // 口径报清下一步（先加槽位、再跑 execute 补写），execute 不替
+            // L2 新建 visual 键。
+            format!("content.yaml 里找不到 {beat} 的 visual，引用无处写：先在 content.yaml 里给该节拍加上 visual 槽位（visual: [{{shot: 镜头 id, role: a-roll}}]），再跑 clip execute 补写引用")
+        })?;
     let items = d.items(vi);
     let j = *items
         .get(idx)
-        .ok_or_else(|| format!("{beat} 没有 visual[{idx}]"))?;
+        .ok_or_else(|| {
+            // D127：visual 项数不够时同款报清下一步（补第几项）。
+            format!("{beat} 没有 visual[{idx}]，引用无处写：先在 content.yaml 里给该节拍的 visual 补上第 {} 项（- {{shot: 镜头 id, role: a-roll}}），再跑 clip execute 补写引用", idx + 1)
+        })?;
     let inline = d.item_value(j);
     let m = parse_map(&inline).ok_or_else(|| "槽位不是行内写法 {a: b}，请手动修改".to_string())?;
     let has = |k: &str| m.iter().any(|(key, _)| unquote(key) == k);
@@ -432,6 +448,48 @@ mod tests {
         let err =
             write_gen_ref(CONTENT, "video", "S2.b1.visual[5]", "gen:vid.S2.2", &[]).unwrap_err();
         assert!(err.contains("没有 visual[5]"), "{err}");
+    }
+
+    #[test]
+    fn visual_beat_without_visual_slot_is_rejected_with_next_step() {
+        // D127：节拍原本就没有 visual 键时，引用无处写——照 D121 music 口径
+        // 报清下一步（先加槽位、再跑 execute 补写）。
+        const NO_VISUAL: &str = r#"beats:
+  S2.b1:
+    voice: {narration: "n:S2.1", fit: rigid}
+    music: {cue: M1, fit: bars}
+"#;
+        let err =
+            write_gen_ref(NO_VISUAL, "video", "S2.b1.visual[0]", "gen:vid.S2.1", &[]).unwrap_err();
+        assert!(err.contains("找不到 S2.b1 的 visual"), "{err}");
+        assert!(err.contains("引用无处写"), "{err}");
+        assert!(
+            err.contains("先在 content.yaml 里给该节拍加上 visual 槽位"),
+            "{err}"
+        );
+        assert!(err.contains("再跑 clip execute 补写引用"), "{err}");
+        // 读路径同款：D104 补写判定读不到槽位时也报清下一步。
+        let err = read_slot_ref(NO_VISUAL, "video", "S2.b1.visual[0]", &[]).unwrap_err();
+        assert!(err.contains("引用无处读"), "{err}");
+        assert!(
+            err.contains("先在 content.yaml 里给该节拍加上 visual 槽位"),
+            "{err}"
+        );
+        assert!(err.contains("再跑 clip execute 补写引用"), "{err}");
+    }
+
+    #[test]
+    fn visual_index_out_of_range_is_rejected_with_next_step() {
+        // D127：visual 项数不够时，报清补第几项（0-based 槽位 → 第 idx+1 项）。
+        let err =
+            write_gen_ref(CONTENT, "video", "S2.b1.visual[5]", "gen:vid.S2.2", &[]).unwrap_err();
+        assert!(err.contains("没有 visual[5]"), "{err}");
+        assert!(err.contains("引用无处写"), "{err}");
+        assert!(err.contains("补上第 6 项"), "{err}");
+        assert!(err.contains("再跑 clip execute 补写引用"), "{err}");
+        let err = read_slot_ref(CONTENT, "video", "S2.b1.visual[5]", &[]).unwrap_err();
+        assert!(err.contains("引用无处读"), "{err}");
+        assert!(err.contains("补上第 6 项"), "{err}");
     }
 
     #[test]

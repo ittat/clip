@@ -31,6 +31,7 @@ mod geobase;
 mod golden;
 mod ingest;
 mod mcp;
+mod merge_shots;
 mod provenance;
 mod recall;
 mod relink;
@@ -263,6 +264,15 @@ enum Cmd {
         bpm: Option<u32>,
         #[arg(long)]
         force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 人工合并相邻同源镜头段（D125，U25）：只合同一 src 文件里时间相邻的两段，
+    /// 时间在前的存活、时间在后的被吸掉；被引用（槽位/冻结段/generate 锁）的段拒绝合并
+    MergeShots {
+        dir: PathBuf,
+        a: String,
+        b: String,
         #[arg(long)]
         json: bool,
     },
@@ -608,6 +618,7 @@ fn real_main() -> ExitCode {
         Cmd::Execute { dir, id, json } => execute::execute_cmd(&dir, id.as_deref(), json),
         Cmd::Relink { dir, json } => relink::relink_cmd(&dir, json),
         Cmd::Discard { dir, id, json } => discard::discard_cmd(&dir, &id, json),
+        Cmd::MergeShots { dir, a, b, json } => merge_shots::merge_shots_cmd(&dir, &a, &b, json),
         Cmd::Answer {
             dir,
             item,
@@ -844,7 +855,21 @@ fn validate_cmd(dir: &Path, json: bool) -> ExitCode {
                 "frozen": p.frozen.len(),
             });
             if json {
-                println!("{}", json!({"status": "ok", "counts": counts}));
+                println!(
+                    "{}",
+                    json!({
+                        "status": "ok",
+                        "counts": counts,
+                        // D127：load 的警告（孤儿锁条目、漂移等）与编译报告同口径进 warnings，
+                        // 不阻塞、validate 退出码仍为 0。
+                        "warnings": p.warnings.iter().map(|w| json!({
+                            "code": w.code,
+                            "file": w.file,
+                            "at": w.at,
+                            "message": w.message,
+                        })).collect::<Vec<_>>(),
+                    })
+                );
             } else {
                 println!(
                     "工程有效：{} 个段落、{} 个节拍、{} 句旁白、{} 个补丁、{} 条规则、{} 个冻结段",
@@ -855,6 +880,9 @@ fn validate_cmd(dir: &Path, json: bool) -> ExitCode {
                     p.rules.len(),
                     p.frozen.len()
                 );
+                for w in &p.warnings {
+                    println!("警告：{}: {}: {}", w.file, w.at, w.message);
+                }
             }
             ExitCode::SUCCESS
         }

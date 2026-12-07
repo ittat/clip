@@ -757,48 +757,105 @@ fn decide(
 
 /// 每条的处理结果（输出用）。`failed_check` 为真时该条已进待决队列
 /// （D112：仍锁定、不阻塞、不删除）。
+/// `ref_written`（D127）：已锁定条目的引用是否写进 content.yaml——
+/// locked 且 false = 锁了但引用未写入（汇总要单列）；backfilled 为 true；
+/// 其余 outcome 不用此字段（false）。
 struct ItemResult {
     id: String,
     kind: String,
     outcome: &'static str,
     reason: String,
     failed_check: bool,
+    ref_written: bool,
+}
+
+/// execute 汇总计数（D127）：锁定条目按“引用是否写进 content.yaml”拆开——
+/// 只报“锁定 N 条”会把“锁了但片里没用上”藏起来（D121 的静默缺失）。
+/// `locked_ref_written + locked_ref_missing == locked` 恒成立；
+/// backfilled 是已锁定条目的补写，单列、不进锁定计数。
+struct ExecuteSummary {
+    locked: usize,
+    locked_ref_written: usize,
+    locked_ref_missing: usize,
+    locked_ref_missing_ids: Vec<String>,
+    skipped: usize,
+    refused: usize,
+    backfilled: usize,
+    failed_check: usize,
+}
+
+fn summarize(results: &[ItemResult]) -> ExecuteSummary {
+    let locked = results.iter().filter(|r| r.outcome == "locked").count();
+    let locked_ref_written = results
+        .iter()
+        .filter(|r| r.outcome == "locked" && r.ref_written)
+        .count();
+    let locked_ref_missing_ids: Vec<String> = results
+        .iter()
+        .filter(|r| r.outcome == "locked" && !r.ref_written)
+        .map(|r| r.id.clone())
+        .collect();
+    ExecuteSummary {
+        locked,
+        locked_ref_written,
+        locked_ref_missing: locked_ref_missing_ids.len(),
+        locked_ref_missing_ids,
+        skipped: results.iter().filter(|r| r.outcome == "skipped").count(),
+        refused: results.iter().filter(|r| r.outcome == "refused").count(),
+        backfilled: results.iter().filter(|r| r.outcome == "backfilled").count(),
+        failed_check: results.iter().filter(|r| r.failed_check).count(),
+    }
 }
 
 fn print_results(results: &[ItemResult], json_out: bool) {
-    let locked = results.iter().filter(|r| r.outcome == "locked").count();
-    let skipped = results.iter().filter(|r| r.outcome == "skipped").count();
-    let refused = results.iter().filter(|r| r.outcome == "refused").count();
-    let backfilled = results.iter().filter(|r| r.outcome == "backfilled").count();
-    let failed_check = results.iter().filter(|r| r.failed_check).count();
+    let s = summarize(results);
     if json_out {
         println!(
             "{}",
             json!({
                 "status": "ok",
-                "results": results.iter().map(|r| json!({
-                    "id": r.id,
-                    "kind": r.kind,
-                    "result": r.outcome,
-                    "reason": r.reason,
-                })).collect::<Vec<_>>(),
-                "locked": locked,
-                "skipped": skipped,
-                "refused": refused,
-                "backfilled": backfilled,
-                "failed_check": failed_check,
+                "results": results.iter().map(|r| {
+                    let mut o = json!({
+                        "id": r.id,
+                        "kind": r.kind,
+                        "result": r.outcome,
+                        "reason": r.reason,
+                    });
+                    if r.outcome == "locked" || r.outcome == "backfilled" {
+                        o["ref_written"] = json!(r.ref_written);
+                    }
+                    o
+                }).collect::<Vec<_>>(),
+                "locked": s.locked,
+                "locked_ref_written": s.locked_ref_written,
+                "locked_ref_missing": s.locked_ref_missing,
+                "locked_ref_missing_ids": s.locked_ref_missing_ids,
+                "skipped": s.skipped,
+                "refused": s.refused,
+                "backfilled": s.backfilled,
+                "failed_check": s.failed_check,
             })
         );
     } else {
         for r in results {
             println!("{} {}：{}", r.id, r.outcome, r.reason);
         }
-        println!("锁定 {locked} 条，跳过 {skipped} 条，拒绝 {refused} 条");
-        if backfilled > 0 {
-            println!("补写引用 {backfilled} 条");
+        println!(
+            "锁定 {} 条（引用已写入 {} 条，引用未写入 {} 条），跳过 {} 条，拒绝 {} 条",
+            s.locked, s.locked_ref_written, s.locked_ref_missing, s.skipped, s.refused
+        );
+        if s.locked_ref_missing > 0 {
+            println!(
+                "引用未写入 {} 条：{}",
+                s.locked_ref_missing,
+                s.locked_ref_missing_ids.join("、")
+            );
         }
-        if failed_check > 0 {
-            println!("失败检查 {failed_check} 条（已进待决队列，不阻塞）");
+        if s.backfilled > 0 {
+            println!("补写引用 {} 条", s.backfilled);
+        }
+        if s.failed_check > 0 {
+            println!("失败检查 {} 条（已进待决队列，不阻塞）", s.failed_check);
         }
     }
 }
@@ -1050,6 +1107,8 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                 }
                 // D88/D95：锁定成功后把 `{gen:}` 引用写进 content.yaml 对应槽位
                 // （image 与 video 同款；引用写失败不影响锁本身，reason 写明）。
+                // D127：引用写没写进去要记下来，汇总按它拆分锁定计数。
+                let mut ref_written = false;
                 let ref_note = match &content_text {
                     None => "（content.yaml 读不到，引用未写入）".to_string(),
                     Some(text) => {
@@ -1073,6 +1132,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                                 }
                                 content_text = Some(new_text);
                                 content_changed = true;
+                                ref_written = true;
                                 format!("，引用已写入 {slot}")
                             }
                             Err(e) => format!("（引用未写入：{e}）"),
@@ -1085,6 +1145,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                     outcome: "locked",
                     reason: format!("已锁定 {candidate}{ref_note}{warn_note}"),
                     failed_check,
+                    ref_written,
                 });
             }
             Decision::Skipped { reason } => {
@@ -1115,6 +1176,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                             kind,
                             outcome: "skipped",
                             failed_check: false,
+                            ref_written: false,
                             reason: "已锁定：段落已冻结，引用不补写".to_string(),
                         });
                     } else {
@@ -1124,6 +1186,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                                 kind,
                                 outcome: "skipped",
                                 failed_check: false,
+                                ref_written: false,
                                 reason: "已锁定：content.yaml 读不到，引用不补写".to_string(),
                             }),
                             Some(text) => {
@@ -1170,6 +1233,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                                                 kind,
                                                 outcome: "backfilled",
                                                 failed_check: false,
+                                                ref_written: true,
                                                 reason: format!(
                                                     "已锁定：引用已补写进 {entry_slot}"
                                                 ),
@@ -1180,6 +1244,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                                             kind,
                                             outcome: "skipped",
                                             failed_check: false,
+                                            ref_written: false,
                                             reason: format!("已锁定：引用补写失败：{e}"),
                                         }),
                                     },
@@ -1189,6 +1254,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                                             kind,
                                             outcome: "skipped",
                                             failed_check: false,
+                                            ref_written: false,
                                             reason: "已锁定，引用已在".to_string(),
                                         });
                                     }
@@ -1197,6 +1263,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                                         kind,
                                         outcome: "skipped",
                                         failed_check: false,
+                                        ref_written: false,
                                         reason: format!("已锁定：引用已指向 {other}，不覆盖"),
                                     }),
                                     Err(e) => results.push(ItemResult {
@@ -1204,6 +1271,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                                         kind,
                                         outcome: "skipped",
                                         failed_check: false,
+                                        ref_written: false,
                                         reason: format!(
                                             "已锁定：槽位引用状态读不到（{e}），不补写"
                                         ),
@@ -1218,6 +1286,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                         kind,
                         outcome: "skipped",
                         failed_check: false,
+                        ref_written: false,
                         reason: "已锁定：锁记录不在 locks/generate.lock.json，引用不补写"
                             .to_string(),
                     });
@@ -1227,6 +1296,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                         kind,
                         outcome: "skipped",
                         failed_check: false,
+                        ref_written: false,
                         reason,
                     });
                 }
@@ -1278,6 +1348,7 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
                     kind,
                     outcome: "refused",
                     failed_check: false,
+                    ref_written: false,
                     reason,
                 });
             }
@@ -1314,6 +1385,62 @@ pub fn execute_cmd(dir: &Path, only_id: Option<&str>, json_out: bool) -> ExitCod
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_splits_locked_by_ref_written() {
+        // D127：汇总按“引用是否写进 content.yaml”拆分锁定计数——
+        // 锁了但引用未写入的条目单列 id，不藏进“锁定 N 条”里；
+        // locked_ref_written + locked_ref_missing == locked 恒成立。
+        let results = vec![
+            ItemResult {
+                id: "gen:vid.S2.2".to_string(),
+                kind: "video".to_string(),
+                outcome: "locked",
+                reason: "已锁定 shot:D.1，引用已写入 S2.b2.visual[0]".to_string(),
+                failed_check: false,
+                ref_written: true,
+            },
+            ItemResult {
+                id: "gen:mus.S2".to_string(),
+                kind: "music".to_string(),
+                outcome: "locked",
+                reason: "已锁定 M1（引用未写入：段落 S2 里没有 music 槽位，引用无处写）"
+                    .to_string(),
+                failed_check: false,
+                ref_written: false,
+            },
+            ItemResult {
+                id: "gen:img.S2.1".to_string(),
+                kind: "image".to_string(),
+                outcome: "skipped",
+                reason: "已锁定，引用已在".to_string(),
+                failed_check: false,
+                ref_written: false,
+            },
+        ];
+        let s = summarize(&results);
+        assert_eq!(s.locked, 2);
+        assert_eq!(s.locked_ref_written, 1);
+        assert_eq!(s.locked_ref_missing, 1);
+        assert_eq!(s.locked_ref_missing_ids, vec!["gen:mus.S2".to_string()]);
+        assert_eq!(s.skipped, 1);
+        assert_eq!(s.refused, 0);
+        assert_eq!(s.backfilled, 0);
+        // backfilled 不进锁定计数（它是已锁定条目的补写，单列）。
+        let mut with_backfill = results;
+        with_backfill.push(ItemResult {
+            id: "gen:img.S2.1".to_string(),
+            kind: "image".to_string(),
+            outcome: "backfilled",
+            reason: "已锁定：引用已补写进 S2.b1.visual[1]".to_string(),
+            failed_check: false,
+            ref_written: true,
+        });
+        let s = summarize(&with_backfill);
+        assert_eq!(s.locked, 2, "backfilled 不算新锁定");
+        assert_eq!(s.backfilled, 1);
+        assert_eq!(s.locked_ref_written, 1, "backfilled 不进已写入计数");
+    }
 
     #[test]
     fn image_failed_check_needs_score_below_floor_and_a_comparable_field() {

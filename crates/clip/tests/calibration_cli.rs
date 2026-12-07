@@ -261,7 +261,10 @@ fn music_over_loud_refused() {
     commit(&dir, &id);
     let out = execute_ok(&dir);
     assert!(out.contains("gen:mus.S2 refused"), "{out}");
-    assert!(out.contains("锁定 0 条，跳过 0 条，拒绝 1 条"), "{out}");
+    assert!(
+        out.contains("锁定 0 条（引用已写入 0 条，引用未写入 0 条），跳过 0 条，拒绝 1 条"),
+        "{out}"
+    );
     assert!(!dir.join("locks/generate.lock.json").exists());
     let entry = &generators(&dir)["generators"][0];
     assert_eq!(entry["check"]["verdict"], "refused");

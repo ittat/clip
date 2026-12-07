@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 use core_model::*;
 use core_store::{load, SourceSet};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::{propose, rej, report_of, secs, Op, Reject};
@@ -405,7 +406,193 @@ pub fn build(src: &SourceSet) -> Result<Vec<(String, Value)>, Reject> {
     }
     items.extend(rule_patch_advisories(&r));
     items.extend(rule_suggestions(&p, src));
+    items.extend(failed_check_items(src));
     Ok(items)
+}
+
+/// D112/D126：锁里记了 `failed_check` 的条目 → 待决提醒项。
+///
+/// 事实的主人是锁文件（原则⑤）：TTS 锁 `locks/tts.lock.json` 条目的
+/// `failed_check` 字段（resynth 在 `asr_permille < 100` 时写）、generate 锁
+/// `locks/generate.lock.json` 锁记录的 `check.verdict == "failed_check"`
+///（execute 在 image 总分 < 200‰ 且有可比对字段时写）。queue.yaml 只是派生
+/// 视图——`build()` 每次全量重算，同一条目永远只产一个条目，重复同步不追加
+///（幂等不靠去重状态，靠确定性重算，原则⑦；D112“待决队列 = 锁文件里
+/// verdict 为 `failed_check` 的条目”至此才真正落地，此前只有 resynth 输出
+/// `note` 里的文字）。
+///
+/// 条目只是提醒：`blocking: false`、`decidable: "human_only"`、`options: []`，
+/// 与 `rule_vs_patch` 提醒项同款——AI 不替人回答，锁的状态一字不动（仍锁定、
+/// 不阻塞、不删除，D112 口径不变）。条目没有 `answer` 的展开路径（空 options，
+/// `expand` 会报 invalid）；消失的唯一路径是底层检查修好（重合成通过、换图
+/// 重锁），下次同步按锁现状重算即消失。`close` 关不掉它（`close` 只关
+/// `q:ask:*` 提问，不碰队列条目）。
+///
+/// 落点为什么是这里而不是 `load()`/`compile()`：`load()` 产出的是 Project
+/// 模型，不拥有 queue.yaml；`compile()` 从不写 queue.yaml。队列的生成逻辑
+/// 本来就全在这里（冲突 → 条目），`failed_check` 只是多一路派生源；锁文件
+/// 已在 SourceSet 里，`build()` 直接读得到，不必另开通道。
+fn failed_check_items(src: &SourceSet) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    out.extend(tts_failed_check_items(src));
+    out.extend(gen_failed_check_items(src));
+    out
+}
+
+const TTS_LOCK: &str = "locks/tts.lock.json";
+const GENERATE_LOCK: &str = "locks/generate.lock.json";
+
+/// 锁文件的最小读视图：只读反向检查失败档要的字段，其余一律忽略——锁记录会
+/// 演进，队列不拥有它（`core-store` 读 generate 锁的 GenLockFile 同款口径）。
+/// 文件缺失或损坏 → 该来源无条目：损坏本身由 `load()`/`execute` 报错，不由
+/// 队列兜底（TTS 锁损坏时 `load()` 已先失败，`build()` 到不了这里）。
+#[derive(Deserialize)]
+struct TtsLockView {
+    #[serde(default)]
+    entries: BTreeMap<String, TtsEntryView>,
+}
+
+#[derive(Deserialize)]
+struct TtsEntryView {
+    #[serde(default)]
+    failed_check: bool,
+    #[serde(default)]
+    asr_permille: Option<i64>,
+    #[serde(default)]
+    asr_text: Option<String>,
+}
+
+fn kind_label(kind: &str) -> &str {
+    match kind {
+        "image" => "图片",
+        "video" => "视频",
+        "music" => "配乐",
+        other => other,
+    }
+}
+
+fn tts_failed_check_items(src: &SourceSet) -> Vec<(String, Value)> {
+    let Some(text) = src.get(TTS_LOCK) else {
+        return Vec::new();
+    };
+    let Ok(lock) = serde_json::from_str::<TtsLockView>(text) else {
+        return Vec::new();
+    };
+    // BTreeMap 顺序即确定顺序：同一批锁永远产出同一批条目（原则⑦）。
+    lock.entries
+        .into_iter()
+        .filter(|(_, e)| e.failed_check)
+        .map(|(id, e)| {
+            let mut note = match e.asr_permille {
+                Some(pm) => format!(
+                    "旁白 {id} 反向检查相似度 {pm}‰（失败档以下），已锁定、不阻塞；\
+                     请人复核是 TTS 读错还是 whisper 听错，决定重合成或接受"
+                ),
+                None => format!(
+                    "旁白 {id} 反向检查记失败档（未记录相似度），已锁定、不阻塞；\
+                     请人复核是 TTS 读错还是 whisper 听错，决定重合成或接受"
+                ),
+            };
+            // D120：转写文本是人判断“读错还是听错”的证据，有就附上。
+            if let Some(t) = e.asr_text.as_deref().filter(|t| !t.is_empty()) {
+                note.push_str(&format!("；whisper 听到：「{t}」"));
+            }
+            let mut item = json!({
+                "code": "failed_check",
+                "blocking": false,
+                "decidable": "human_only",
+                "assignee": "human",
+                "options": [],
+                "source": format!("{TTS_LOCK}#{id}"),
+                "kind": "tts",
+                "entry": id,
+                "note": note,
+            });
+            if let Some(pm) = e.asr_permille {
+                item["asr_permille"] = json!(pm);
+            }
+            (format!("q:failed_check:{id}"), item)
+        })
+        .collect()
+}
+
+/// `locks/generate.lock.json` 的最小读视图（同款口径）。
+#[derive(Deserialize)]
+struct GenLockView {
+    #[serde(default)]
+    entries: BTreeMap<String, GenLockRecordView>,
+}
+
+#[derive(Deserialize)]
+struct GenLockRecordView {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    slot: String,
+    #[serde(default)]
+    entry_ref: Option<String>,
+    #[serde(default)]
+    check: GenLockCheckView,
+}
+
+#[derive(Deserialize, Default)]
+struct GenLockCheckView {
+    #[serde(default)]
+    verdict: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    total_permille: Option<i64>,
+}
+
+fn gen_failed_check_items(src: &SourceSet) -> Vec<(String, Value)> {
+    let Some(text) = src.get(GENERATE_LOCK) else {
+        return Vec::new();
+    };
+    let Ok(lock) = serde_json::from_str::<GenLockView>(text) else {
+        return Vec::new();
+    };
+    lock.entries
+        .into_iter()
+        .filter(|(_, r)| r.check.verdict == "failed_check")
+        .map(|(id, r)| {
+            let label = kind_label(&r.kind);
+            let mut note = match r.check.total_permille {
+                Some(total) => format!(
+                    "{label} {id} 反向检查总分 {total}‰（失败档以下），已锁定、不阻塞；\
+                     请人复核后决定换素材、重生成或接受"
+                ),
+                None => format!(
+                    "{label} {id} 反向检查记失败档（未记录总分），已锁定、不阻塞；\
+                     请人复核后决定换素材、重生成或接受"
+                ),
+            };
+            if !r.check.note.is_empty() {
+                note.push_str(&format!("；检查记录：{}", r.check.note));
+            }
+            let mut item = json!({
+                "code": "failed_check",
+                "blocking": false,
+                "decidable": "human_only",
+                "assignee": "human",
+                "options": [],
+                "source": format!("{GENERATE_LOCK}#{id}"),
+                "kind": r.kind,
+                "entry": id,
+                "note": note,
+            });
+            if !r.slot.is_empty() {
+                item["slot"] = json!(r.slot);
+            }
+            if let Some(er) = r.entry_ref {
+                item["entry_ref"] = json!(er);
+            }
+            if let Some(total) = r.check.total_permille {
+                item["total_permille"] = json!(total);
+            }
+            (format!("q:failed_check:{id}"), item)
+        })
+        .collect()
 }
 
 /// G-15：人重复做同一修改 ≥3 次 → 在队列里提规则建议。
@@ -695,6 +882,114 @@ mod tests {
         let src = test_fixture();
         assert!(build(&src).unwrap().is_empty());
         assert_eq!(sync_text(&src).unwrap(), None, "items: {{}} 已是最新");
+    }
+
+    /// D126：TTS 锁里 `failed_check: true` 的条目进队列，正常条目不进。
+    fn tts_lock_with_failed() -> SourceSet {
+        let mut src = test_fixture();
+        let lock = src.get("locks/tts.lock.json").unwrap().replace(
+            "\"audio\": \"gen/n_S1.1.wav\",",
+            "\"audio\": \"gen/n_S1.1.wav\",\n      \"asr_permille\": 50,\n      \"asr_text\": \"你好世界\",\n      \"failed_check\": true,",
+        );
+        assert!(lock.contains("failed_check"));
+        src.insert("locks/tts.lock.json", lock);
+        src
+    }
+
+    /// D126：generate 锁里 `check.verdict == "failed_check"` 的条目进队列，
+    /// `pass` 的不进。
+    fn gen_lock_with_failed() -> SourceSet {
+        let mut src = test_fixture();
+        src.insert(
+            "locks/generate.lock.json",
+            "{\n  \"entries\": {\n    \"gen:img.S1.1\": {\"kind\": \"image\", \"slot\": \"S1.1.visual[0]\", \"entry_ref\": \"img:factory\", \"check\": {\"verdict\": \"failed_check\", \"note\": \"主体不符（总分低于失败档 200‰，已进待决队列）\", \"total_permille\": 150}},\n    \"gen:img.S1.2\": {\"kind\": \"image\", \"slot\": \"S1.2.visual[0]\", \"entry_ref\": \"img:street\", \"check\": {\"verdict\": \"pass\", \"note\": \"总分 800‰，阈值 300‰\", \"total_permille\": 800}}\n  },\n  \"format\": 1\n}\n"
+                .to_string(),
+        );
+        src
+    }
+
+    #[test]
+    fn failed_check_tts_entry_becomes_queue_item() {
+        let items = build(&tts_lock_with_failed()).unwrap();
+        let it = item(&items, "q:failed_check:n:S1.1");
+        assert_eq!(it["code"], "failed_check");
+        assert_eq!(it["blocking"], false);
+        assert_eq!(it["decidable"], "human_only");
+        assert_eq!(it["assignee"], "human");
+        assert_eq!(it["options"], json!([]), "只是提醒，AI 不替人回答");
+        assert_eq!(it["source"], "locks/tts.lock.json#n:S1.1");
+        assert_eq!(it["kind"], "tts");
+        assert_eq!(it["entry"], "n:S1.1");
+        assert_eq!(it["asr_permille"], 50);
+        let note = it["note"].as_str().unwrap();
+        assert!(note.contains("50‰"), "{note}");
+        assert!(note.contains("whisper 听到：「你好世界」"), "{note}");
+        assert!(note.contains("已锁定、不阻塞"), "{note}");
+        // 正常条目（n:S2.1/n:S2.2，无 failed_check）不进队列
+        assert!(!items.iter().any(|(id, _)| id == "q:failed_check:n:S2.1"));
+        assert!(!items.iter().any(|(id, _)| id == "q:failed_check:n:S2.2"));
+    }
+
+    #[test]
+    fn failed_check_image_lock_entry_becomes_queue_item() {
+        let items = build(&gen_lock_with_failed()).unwrap();
+        let it = item(&items, "q:failed_check:gen:img.S1.1");
+        assert_eq!(it["code"], "failed_check");
+        assert_eq!(it["blocking"], false);
+        assert_eq!(it["decidable"], "human_only");
+        assert_eq!(it["assignee"], "human");
+        assert_eq!(it["options"], json!([]));
+        assert_eq!(it["source"], "locks/generate.lock.json#gen:img.S1.1");
+        assert_eq!(it["kind"], "image");
+        assert_eq!(it["entry"], "gen:img.S1.1");
+        assert_eq!(it["slot"], "S1.1.visual[0]");
+        assert_eq!(it["entry_ref"], "img:factory");
+        assert_eq!(it["total_permille"], 150);
+        let note = it["note"].as_str().unwrap();
+        assert!(note.contains("150‰"), "{note}");
+        assert!(note.contains("已锁定、不阻塞"), "{note}");
+        // verdict 是 pass 的条目不进队列
+        assert!(!items
+            .iter()
+            .any(|(id, _)| id == "q:failed_check:gen:img.S1.2"));
+    }
+
+    #[test]
+    fn failed_check_queue_items_are_idempotent_and_absent_when_clean() {
+        // 两路失败各一条：重复 build / 同步不重复追加
+        let mut src = tts_lock_with_failed();
+        src.insert(
+            "locks/generate.lock.json",
+            gen_lock_with_failed()
+                .get("locks/generate.lock.json")
+                .unwrap()
+                .to_string(),
+        );
+        let first = build(&src).unwrap();
+        assert_eq!(
+            first
+                .iter()
+                .filter(|(id, _)| id.starts_with("q:failed_check:"))
+                .count(),
+            2
+        );
+        let mut src2 = src.clone();
+        src2.insert(QUEUE, render(&first));
+        assert_eq!(sync_text(&src2).unwrap(), None, "渲染后已是最新");
+        let second = build(&src2).unwrap();
+        assert_eq!(first, second, "重复跑产出同一批条目，不追加");
+        assert_eq!(
+            second
+                .iter()
+                .filter(|(id, _)| id.starts_with("q:failed_check:"))
+                .count(),
+            2
+        );
+        // 无 failed_check 的干净工程：队列里没有这类条目
+        let clean = build(&test_fixture()).unwrap();
+        assert!(!clean
+            .iter()
+            .any(|(id, _)| id.starts_with("q:failed_check:")));
     }
 
     #[test]
