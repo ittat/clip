@@ -1,12 +1,13 @@
-//! 导出署名清单（D116，U16）：`clip export` 在写 `export.otio` 的同时，
-//! 在同目录写 `build/attribution.txt`（`--out` 改路径时跟 .otio 走）。
+//! 导出署名清单（D116，U16）：`clip export` / `clip export --mp4` 在写产物
+//! 的同时，在同目录写 `build/attribution.txt`（`--out` 改路径时跟产物走）。
 //!
 //! 口径：按编译出的时间线里**实际用到**的 src（片段的 `src` 字段去重排序）
 //! 对 provenance 表拼清单；clean 素材不列、attribution 素材必列、unknown
 //! 素材（缺行也算 unknown，D31）标“来源不明，需人工复核”。`gen/` 下的
 //! 合成产物（TTS 音频等）是本工程自己产的、没有外部来源，不进清单。
-//! 清单与 .otio 是同一次编译结果，Web `/api/export` 只返 OTIO 字节流
-//! （单文件下载，无处放第二文件），暂不发 attribution.txt（待定残留）。
+//! 清单与本次导出是同一次编译结果（D123：OTIO 与 --mp4 共用同一份清单，
+//! 内容不变时不重写），Web `/api/export` 只返 OTIO 字节流（单文件下载，
+//! 无处放第二文件），暂不发 attribution.txt（待定残留）。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -79,7 +80,7 @@ pub fn build_attribution(
         }
     }
     let mut text = String::from(
-        "# 署名清单：与 export.otio 同一次编译结果对应（clip export 自动生成，勿手改）\n# clean 素材不列；attribution 素材必列；unknown 素材标“来源不明，需人工复核”\n",
+        "# 署名清单：与本次导出同一次编译结果对应（clip export / export --mp4 自动生成，勿手改）\n# clean 素材不列；attribution 素材必列；unknown 素材标“来源不明，需人工复核”\n",
     );
     text.push_str(&format!(
         "# 共 {} 条（attribution {attribution_count} 条，来源不明 {unknown_count} 条）\n",

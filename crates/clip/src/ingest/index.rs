@@ -502,6 +502,11 @@ pub fn write_images(dir: &Path, images: &BTreeMap<String, IndexImage>) -> Result
             }
         }
     }
+    // D119：与 write_index 同款——media/ 不存在时先建目录再写文件，
+    // 不让调用方猜目录在不在（ingest-image 主流程会先建 media/<子目录>，
+    // 但直接调本函数时不应因此失败）。
+    let media = dir.join("media");
+    std::fs::create_dir_all(&media).map_err(|e| format!("创建 {} 失败：{e}", media.display()))?;
     std::fs::write(dir.join("media/images.yaml"), out)
         .map_err(|e| format!("写 {} 失败：{e}", dir.join("media/images.yaml").display()))
 }

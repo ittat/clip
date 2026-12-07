@@ -94,7 +94,12 @@ pub fn read_slot_ref(
                 }
             }
             if !any_music {
-                return Err(format!("段落 {slot} 里没有 music 槽位，引用无处读"));
+                // D121：节拍原本就没有 music 键时，引用无处读——报清下一步，
+                // 不让调用方把“读不到”等同于“没有引用”（execute 的 D104 补写
+                // 靠这条错误决定跳过还是补写）。
+                return Err(format!(
+                    "段落 {slot} 里没有 music 槽位，引用无处读：先在 content.yaml 里给该段落的节拍加上 music 槽位（music: {{cue: 配乐 id, fit: bars}}），再跑 clip execute 补写引用"
+                ));
             }
             if let Some(f) = &found {
                 if seen_none {
@@ -233,7 +238,12 @@ fn write_music_refs(
         wrote += 1;
     }
     if wrote == 0 {
-        return Err(format!("段落 {section} 里没有 music 槽位，引用无处写"));
+        // D121：节拍原本就没有 music 键时，引用无处写——不是“写失败”，是
+        // 槽位不存在。execute 不替 L2 新建 music 键（哪一拍配乐、fit 取
+        // 什么，是 L2 的决策，不是执行；见 D121），只报清下一步。
+        return Err(format!(
+            "段落 {section} 里没有 music 槽位，引用无处写：先在 content.yaml 里给该段落的节拍加上 music 槽位（music: {{cue: 配乐 id, fit: bars}}），再跑 clip execute 补写引用"
+        ));
     }
     Ok(())
 }

@@ -32,7 +32,11 @@ use serde_json::Value;
 use super::{DescSource, EventDraft, Quality, ShotDraft, WordDraft};
 use crate::resynth::{AsrProvider, WhisperAsr};
 
-/// 场景切分阈值（与 2026-11-30 验收实测一致）。
+/// 场景切分阈值（2026-11-30 验收实测定 0.4；2026-12-07 九素材 × 四阈值
+/// 复测仍是 0.4 最优，见 D122：0.5 修不好冰雹 13.15s 切分（该切点分数
+/// 0.533 仍过阈）却丢已验真的切点；0.3 多出摇镜假切点。阈值是全局常量，
+/// 不按工程/素材配——同一素材在任何工程里切分结果必须相同，否则索引
+/// 缓存无法复用（原则③⑦）。
 const SCENE_THRESHOLD: &str = "0.4";
 /// 镜头最短时长（秒）：短于此的镜头不独立成镜（合并规则见
 /// `merge_short_shots`）。
