@@ -1,2 +1,4 @@
 /target
 golden/fixtures/*/build/
+# 样例工程是黄金用例的输入：在上面跑 clip web / propose 产生的历史不进仓库
+golden/fixtures/*/history/

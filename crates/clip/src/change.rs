@@ -538,7 +538,15 @@ pub(crate) fn resynth_as_human(
     };
     match store_propose(dir, &src, vec![op], "human", &intent) {
         Ok(prop) => {
-            let mut v = store_commit_with(dir, &prop.id, synth)?;
+            // 人在网页 / 命令行点的重合成没有“拿提案 ID 重试”这一步：失败时把提案删掉，
+            // 不在 history/proposed/ 里留孤儿（AI 走 propose/commit，提案保留可重试）
+            let mut v = match store_commit_with(dir, &prop.id, synth) {
+                Ok(v) => v,
+                Err(r) => {
+                    remove_history(dir, &proposed(&prop.id)).map_err(io_err)?;
+                    return Err(r);
+                }
+            };
             outcomes.extend(v["outcomes"].as_array().cloned().unwrap_or_default());
             v["outcomes"] = json!(outcomes);
             Ok(v)
@@ -920,6 +928,16 @@ mod tests {
             find_proposed(&dir, &prop.id).unwrap().is_some(),
             "提案留着，修好后可重试"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_human_resynth_leaves_no_proposal() {
+        let dir = project("human-broken");
+        let err = resynth_as_human(&dir, Some("n:S2.2"), &broken_synth).unwrap_err();
+        assert_eq!(err.code, "failed");
+        let left = list_history(&dir, "proposed").unwrap();
+        assert!(left.is_empty(), "不留孤儿提案：{left:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
