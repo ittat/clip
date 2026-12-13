@@ -38,7 +38,12 @@
 //!   （走 `Op::Swap` 变更集；冻结段、不存在的镜头都会被拒）
 //! - `POST /api/freeze` / `POST /api/unfreeze`：`{"section": "S2"}` 冻结 / 解冻段落
 //! - `POST /api/resynth`：`{"id": "n:S2.2"}` 只重合成这句，`id` 缺失时全部重合成
-//!   （调 MiMo 真合成、写锁文件、去“估算”标签；不走变更集，和 CLI `clip resynth` 一样）
+//!   （调 MiMo 真合成、写锁文件、去“估算”标签；走变更集，作者是人，和 CLI `clip resynth` 一样）
+//! - `GET /api/inbox`：人的待办——待决队列（选项已试算）、等人审阅的 AI 变更集、AI 的提问
+//! - `POST /api/answer`：`{"item": "q:intent_over", "option": "A"}` 以人的身份试改（只建提案，
+//!   返回影响摘要，不生效）；`POST /api/commit`：`{"id": "cs:…"}` 确认后提交
+//! - `POST /api/review`：`{"id": "cs:…", "action": "accept" | "reject"}` 审阅 AI 的变更集
+//! - `POST /api/question/close`：`{"id": "q:ask:…"}` 关掉一个已处理的 AI 提问
 //! - `GET /api/export`：下载通用 OTIO（`.otio`，附件 `export.otio`）
 //! - `GET /api/export/attribution.txt`：下载署名清单（附件 `attribution.txt`，
 //!   D128：与 CLI `clip export` 同一份清单，复用 `attribution::build_attribution`；
@@ -68,7 +73,10 @@ use core_model::{format_duration, Anchor, Fit, MusicId, Role, Tick, FLICKS_PER_S
 use core_store::{load, remove_source, write_source, SourceSet};
 use serde_json::{json, Value};
 
-use crate::change::{io_err, read_src_r, rj, store_commit, store_propose};
+use crate::change::{
+    impact_text, io_err, pending_list, read_src_r, resynth_as_human, rj, store_commit,
+    store_propose, store_review,
+};
 use crate::EXIT_INTERNAL;
 
 const PAGE: &str = include_str!("web_ui.html");
@@ -648,45 +656,126 @@ fn freeze_route(dir: &Path, body: &[u8], do_freeze: bool) -> (u16, String, &'sta
 
 /// 纯函数：方法 + 路径 + 请求体 →（状态码，响应体，Content-Type）。便于单元测试。
 /// `POST /api/resynth`：`{"id": "n:S2.2"}` 只重合成这句，`id` 缺失或为空时全部重合成。
-/// 不走变更集（锁文件不进变更集，和 CLI `clip resynth` 同一条管线）。
+/// 走变更集（D-29，作者是人，直接生效），和 CLI `clip resynth` 同一条路径。
 fn resynth_route(dir: &Path, body: &[u8]) -> (u16, String, &'static str) {
     let id = match body_opt_str(body, "id") {
         Ok(v) => v.filter(|s| !s.is_empty()),
         Err(r) => return (400, err_json(&r).to_string(), JSON),
     };
-    let asr = crate::resynth::WhisperAsr::resolve();
-    match crate::resynth::run(
-        dir,
-        id.as_deref(),
-        || {
-            crate::resynth::MimoProvider::from_env()
-                .map(|p| Box::new(p) as Box<dyn crate::resynth::TtsProvider>)
-                .map_err(|e| format!("找不到 MiMo 密钥：{e}"))
-        },
-        &asr,
-    ) {
-        Ok(outcomes) => {
-            // 重新编译回显总长与状态（project_json 重新读锁文件，估算标签已消）
-            match project_json(dir) {
-                Ok(project) => (
-                    200,
-                    json!({
-                        "status": "ok",
-                        "outcomes": outcomes.iter().map(|o| o.to_json()).collect::<Vec<_>>(),
-                        "total_cs": project["total_cs"],
-                        "solve_status": project["status"],
-                        "project": project,
-                    })
-                    .to_string(),
-                    JSON,
-                ),
-                Err(r) => (500, err_json(&r).to_string(), JSON),
+    let mut v = match resynth_as_human(dir, id.as_deref(), &crate::resynth::real_synth) {
+        Ok(v) => v,
+        Err(r) => {
+            let code = if r.code == "invalid" || r.code == "failed" {
+                400
+            } else {
+                500
+            };
+            return (code, err_json(&r).to_string(), JSON);
+        }
+    };
+    // 重新编译回显总长与状态（project_json 重新读锁文件，估算标签已消）
+    match project_json(dir) {
+        Ok(project) => {
+            v["total_cs"] = project["total_cs"].clone();
+            v["solve_status"] = project["status"].clone();
+            v["project"] = project;
+            (200, v.to_string(), JSON)
+        }
+        Err(r) => (500, err_json(&r).to_string(), JSON),
+    }
+}
+
+/// `GET /api/inbox`：人的待办。待决项带编号（`id`）和试算过的选项；待审阅的变更集带
+/// 人读的影响摘要，`stale` 表示工程在提案之后变过（接受会被拒，只能拒绝或让 AI 重提）。
+fn inbox_json(dir: &Path) -> Result<Value, Reject> {
+    let src = read_src_r(dir)?;
+    let cur = core_collab::version(&src);
+    let items: Vec<Value> = core_collab::queue::build(&src)?
+        .into_iter()
+        .map(|(id, mut it)| {
+            it["id"] = json!(id);
+            it
+        })
+        .collect();
+    let pending: Vec<Value> = pending_list(dir)?
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "by": p.by,
+                "risk": p.risk,
+                "risk_text": p.risk.text(),
+                "intent": p.intent,
+                "impact_text": impact_text(p),
+                "ops": p.ops,
+                "stale": p.base != cur,
+            })
+        })
+        .collect();
+    let questions = crate::ask::list_questions(dir)?;
+    let count = items.len() + pending.len() + questions.len();
+    Ok(json!({
+        "items": items,
+        "pending": pending,
+        "questions": questions,
+        "count": count,
+    }))
+}
+
+/// 待办里的写操作：回答待决项（只试改）、提交、审阅、关提问。成功时附上新的工程状态。
+fn inbox_route(dir: &Path, path: &str, body: &[u8]) -> (u16, String, &'static str) {
+    let run = || -> Result<Value, Reject> {
+        let mut v = match path {
+            "/api/answer" => {
+                let item = body_id(body, "item")?;
+                let option = body_id(body, "option")?;
+                let src = read_src_r(dir)?;
+                let op = core_collab::Op::Answer {
+                    target: item.clone(),
+                    option: option.clone(),
+                };
+                let intent = format!("网页回答 {item}：选 {option}");
+                let prop = store_propose(dir, &src, vec![op], "human", &intent)?;
+                // 只是试改：不附工程状态，等人确认后再 /api/commit
+                return Ok(json!({
+                    "status": "proposed",
+                    "id": prop.id,
+                    "risk": prop.risk,
+                    "risk_text": prop.risk.text(),
+                    "impact_text": impact_text(&prop),
+                    "ops": prop.ops,
+                    "files": prop.files,
+                }));
             }
-        }
-        Err(e) => {
-            let code = if e.starts_with("旁白 ") { 400 } else { 500 };
-            (code, err_json(&io_err(e)).to_string(), JSON)
-        }
+            "/api/commit" => store_commit(dir, &body_id(body, "id")?)?,
+            "/api/review" => {
+                let id = body_id(body, "id")?;
+                let accept = match body_id(body, "action")?.as_str() {
+                    "accept" => true,
+                    "reject" => false,
+                    other => {
+                        return Err(rj(
+                            "invalid",
+                            format!("未知动作 `{other}`"),
+                            Some("可选 accept / reject"),
+                        ))
+                    }
+                };
+                store_review(dir, &id, accept, &crate::resynth::real_synth)?
+            }
+            "/api/question/close" => {
+                let id = body_id(body, "id")?;
+                crate::ask::close_question(dir, &id)?;
+                json!({"status": "closed", "id": id})
+            }
+            _ => return Err(rj("invalid", format!("没有 {path}"), None)),
+        };
+        v["project"] = project_json(dir)?;
+        Ok(v)
+    };
+    match run() {
+        Ok(v) => (200, v.to_string(), JSON),
+        Err(r) => (400, err_json(&r).to_string(), JSON),
     }
 }
 
@@ -1488,6 +1577,13 @@ fn handle(dir: &Path, method: &str, path: &str, body: &[u8]) -> (u16, String, &'
             (code, v.to_string(), JSON)
         }
         ("POST", "/api/resynth") => resynth_route(dir, body),
+        ("GET", "/api/inbox") => match inbox_json(dir) {
+            Ok(v) => (200, v.to_string(), JSON),
+            Err(r) => (500, err_json(&r).to_string(), JSON),
+        },
+        ("POST", "/api/answer" | "/api/commit" | "/api/review" | "/api/question/close") => {
+            inbox_route(dir, path, body)
+        }
         _ => (
             404,
             json!({"status": "not_found", "message": format!("没有 {method} {path}")}).to_string(),
@@ -2926,6 +3022,114 @@ mod tests {
             fs::read_to_string(dir.join("locks/tts.lock.json")).unwrap(),
             lock_before
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inbox_review_accepts_ai_changeset() {
+        let dir = copy_fixture("inbox-review");
+        let src = read_src_r(&dir).unwrap();
+        let op = core_collab::Op::Swap {
+            target: "S2.b1.visual[0]".into(),
+            shot: "shot:A.1".into(),
+        };
+        let prop = store_propose(&dir, &src, vec![op], "ai:bot", "换镜头").unwrap();
+        assert_eq!(
+            store_commit(&dir, &prop.id).unwrap()["status"],
+            "pending_review"
+        );
+        let (code, body, _) = handle(&dir, "GET", "/api/inbox", b"");
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["pending"][0]["id"], prop.id.as_str());
+        assert_eq!(v["pending"][0]["by"], "ai:bot");
+        assert_eq!(v["pending"][0]["stale"], false);
+        assert!(v["pending"][0]["impact_text"]
+            .as_str()
+            .unwrap()
+            .contains("时长"));
+        assert!(v["count"].as_u64().unwrap() >= 1);
+        let req = json!({"id": prop.id, "action": "accept"}).to_string();
+        let (code, body, _) = handle(&dir, "POST", "/api/review", req.as_bytes());
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "applied");
+        assert!(v["project"]["total_cs"].is_i64());
+        let (_, body, _) = handle(&dir, "GET", "/api/inbox", b"");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["pending"], json!([]));
+        let content = fs::read_to_string(dir.join("content.yaml")).unwrap();
+        assert_eq!(
+            content.matches("\"shot:A.1\"").count(),
+            2,
+            "S1 和 S2.b1 都用 A.1"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inbox_answer_previews_then_commits() {
+        let dir = copy_fixture("inbox-answer");
+        let cpath = dir.join("content.yaml");
+        let c = fs::read_to_string(&cpath).unwrap().replace(
+            r#"- {shot: "shot:B.3", role: b-roll, fit: fill}"#,
+            r#"- {shot: "shot:B.3", role: b-roll, fit: fixed, len: 6s}"#,
+        );
+        assert!(c.contains("len: 6s"));
+        fs::write(&cpath, c).unwrap();
+        let (code, body, _) = handle(&dir, "GET", "/api/inbox", b"");
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let ids: Vec<&str> = v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"q:anchor_diverged:ov2"), "{body}");
+        let before = fs::read_to_string(dir.join("overrides.yaml")).unwrap();
+        let req = json!({"item": "q:anchor_diverged:ov2", "option": "B"}).to_string();
+        let (code, body, _) = handle(&dir, "POST", "/api/answer", req.as_bytes());
+        assert_eq!(code, 200, "{body}");
+        let p: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(p["status"], "proposed");
+        assert!(p["impact_text"].is_string());
+        assert_eq!(
+            fs::read_to_string(dir.join("overrides.yaml")).unwrap(),
+            before,
+            "试改不落盘"
+        );
+        let req = json!({"id": p["id"]}).to_string();
+        let (code, body, _) = handle(&dir, "POST", "/api/commit", req.as_bytes());
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "applied", "人的变更直接生效：{body}");
+        assert!(!fs::read_to_string(dir.join("overrides.yaml"))
+            .unwrap()
+            .contains("alt:"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inbox_lists_and_closes_ai_questions() {
+        let dir = copy_fixture("inbox-ask");
+        let q = crate::ask::store_ask(
+            &dir,
+            "ai:bot",
+            "要删哪一句？",
+            &["n:S2.1".to_string(), "n:S2.2".to_string()],
+            &["S2".to_string()],
+        )
+        .unwrap();
+        let (_, body, _) = handle(&dir, "GET", "/api/inbox", b"");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["questions"][0]["question"], "要删哪一句？");
+        let req = json!({"id": q["id"]}).to_string();
+        let (code, body, _) = handle(&dir, "POST", "/api/question/close", req.as_bytes());
+        assert_eq!(code, 200, "{body}");
+        let (_, body, _) = handle(&dir, "GET", "/api/inbox", b"");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["questions"], json!([]));
         let _ = fs::remove_dir_all(&dir);
     }
 

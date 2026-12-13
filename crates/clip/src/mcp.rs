@@ -23,7 +23,8 @@ use serde_json::{json, Map, Value};
 
 use crate::ask::{list_questions, store_ask};
 use crate::change::{
-    find_proposed, io_err, pending_list, proposal_json, read_src_r, rj, store_commit, store_propose,
+    find_proposed, io_err, pending_list, proposal_json, read_src_r, resynth_err, rj, store_commit,
+    store_propose,
 };
 
 pub const PROTOCOL: &str = "2026-07-28";
@@ -361,7 +362,7 @@ fn tool_defs() -> Value {
                         "type": "array",
                         "minItems": 1,
                         "description": "操作列表，例如 [{\"op\":\"set\",\"target\":\"S2.b1.pause\",\"value\":\"0.3s\"}]",
-                        "items": {"type": "object", "properties": {"op": {"type": "string", "enum": ["set", "swap", "move", "remove", "mark", "anchor", "add_rule", "answer", "retext", "brief", "generate", "add_section", "add_beat"]}}, "required": ["op"]},
+                        "items": {"type": "object", "properties": {"op": {"type": "string", "enum": ["set", "swap", "move", "remove", "mark", "anchor", "add_rule", "answer", "retext", "brief", "generate", "add_section", "add_beat", "resynth"]}}, "required": ["op"]},
                     },
                     "intent": prop("这次修改想做什么（记入历史，给审阅的人看）", "string"),
                     "lease": lease_arg,
@@ -424,12 +425,14 @@ fn tool_defs() -> Value {
         {
             "name": "resynth",
             "title": "重合成旁白",
-            "description": "重合成旁白音频：带 id 只合成这句（例如 n:S2.2），不带 id 全部重合成。调 MiMo 合成、写锁文件与 gen/ 音频、去“估算”标签；缺锁记录先自动补估算 stub；反向检查用本地 whisper 转写比对原文。dry_run 只算成本预估，不调网络、不写文件。不走变更集，不改源文件。",
+            "description": "提出重合成旁白音频的变更集（等于 propose [{\"op\":\"resynth\"}]）：带 id 只重合成这句（例如 n:S2.2），不带 id 是全部需要重合成的句子。返回计划（哪几句要合成、字数）和风险：1 句低风险，多句中风险要人审阅。之后照常 commit，commit 时才调 MiMo 真合成、写锁文件与 gen/ 音频，历史里记下每句结果。dry_run 只看计划，不建变更集。缺锁记录的句子要人先在网页或命令行补。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": prop("只重合成这句旁白，例如 n:S2.2；不带则全部重合成", "string"),
-                    "dry_run": {"type": "boolean", "description": "只算成本预估（字数、时长、cached / needed / failed），不调网络、不写文件"},
+                    "dry_run": {"type": "boolean", "description": "只看计划（字数、时长、cached / needed / failed），不建变更集、不调网络、不写文件"},
+                    "intent": prop("这次重合成想做什么（记入历史，给审阅的人看）", "string"),
+                    "lease": prop("租约句柄（lease 工具返回的 lease:…）。别人租了这句所在的段落时必须带上", "string"),
                 },
                 "additionalProperties": false,
             },
@@ -470,7 +473,7 @@ fn call_tool(
         "commit" => tool_commit(dir, args, by, now),
         "queue" => tool_queue(dir, args, by, now),
         "lease" => tool_lease(dir, args, by, now),
-        "resynth" => tool_resynth(dir, args),
+        "resynth" => tool_resynth(dir, args, by, now),
         _ => return None,
     })
 }
@@ -858,71 +861,40 @@ fn tool_lease(dir: &Path, args: &Value, by: &str, now: u64) -> Result<Value, Rej
 /// `id` 缺失时全部重合成；`dry_run` 只算成本预估，不调网络、不写文件。
 /// build/ 不重写（与 web 的 `/api/resynth` 同口径；build/ 随时可重新生成，
 /// 见设计 §3.2，`view` / `compile` 即算）。
-fn tool_resynth(dir: &Path, args: &Value) -> Result<Value, Reject> {
+fn tool_resynth(dir: &Path, args: &Value, by: &str, now: u64) -> Result<Value, Reject> {
     let id = s_arg(args, "id").filter(|s| !s.is_empty());
     if args["dry_run"].as_bool().unwrap_or(false) {
         let mut v = crate::resynth::dry_run(dir, id).map_err(resynth_err)?;
-        v["next"] = json!(["resynth {}", "resynth {\"id\":\"n:S2.2\"}"]);
+        v["next"] = json!([
+            "resynth {}（提出重合成变更集）",
+            "resynth {\"id\":\"n:S2.2\"}"
+        ]);
         return Ok(v);
     }
-    let asr = crate::resynth::WhisperAsr::resolve();
-    let outcomes = crate::resynth::run(
-        dir,
-        id,
-        || {
-            crate::resynth::MimoProvider::from_env()
-                .map(|p| Box::new(p) as Box<dyn crate::resynth::TtsProvider>)
-        },
-        &asr,
-    )
-    .map_err(resynth_err)?;
-    let list: Vec<Value> = outcomes.iter().map(|o| o.to_json()).collect();
-    let failed = outcomes
-        .iter()
-        .filter(|o| o.status == crate::resynth::OutcomeStatus::Failed)
-        .count();
-    let text = outcomes
-        .iter()
-        .map(|o| {
-            format!(
-                "{}（{}）：{}",
-                o.id,
-                o.to_json()["status"].as_str().unwrap_or("?"),
-                o.detail
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    Ok(json!({
-        "text": text,
-        "outcomes": list,
-        "failed": failed,
-        "next": if failed > 0 {
-            json!(["resynth {\"dry_run\":true}（先看哪句失败、为什么）", "view {}"])
-        } else {
-            json!(["view {}", "queue {}"])
-        },
-    }))
-}
-
-/// `resynth::run` / `dry_run` 的 Err → Reject（invalid）：工程读不进来、
-/// 旁白不存在、缺密钥都在这里报。单句合成失败不是 Err，是 outcomes 里的
-/// failed，由调用方按句处理，不整个拒绝。
-fn resynth_err(e: String) -> Reject {
-    if e.starts_with("旁白 ") {
-        rj(
+    let missing = crate::resynth::missing_lock_ids(dir);
+    if !missing.is_empty() {
+        return Err(rj(
             "invalid",
-            e,
-            Some("旁白 ID 写错了：用 view {} 看已有的旁白句"),
-        )
-    } else if e.contains("MIMO_API_KEY") {
-        rj(
-            "invalid",
-            e,
-            Some("在环境变量或 ~/workspace/mimo-tts/.env 里配 MIMO_API_KEY 再试"),
-        )
-    } else {
-        rj("invalid", e, None)
+            format!("这些旁白还没有锁记录：{}", missing.join("、")),
+            Some("请人在网页点「重新合成」或运行 clip resynth，系统会先补估算记录；AI 不直接写锁文件"),
+        ));
+    }
+    let src = read_src_r(dir)?;
+    let op = Op::Resynth {
+        target: id.map(str::to_string),
+    };
+    let intent = match (s_arg(args, "intent"), id) {
+        (Some(i), _) => i.to_string(),
+        (None, Some(t)) => format!("重合成 {t}"),
+        (None, None) => "重合成全部需要的旁白".to_string(),
+    };
+    match propose_checked(dir, &src, vec![op], by, &intent, s_arg(args, "lease"), now) {
+        Err(r) if r.code == "noop" => Ok(json!({
+            "status": "up_to_date",
+            "message": r.message,
+            "next": ["view {}"],
+        })),
+        other => other,
     }
 }
 
@@ -1197,71 +1169,94 @@ mod tests {
     }
 
     #[test]
-    fn resynth_stub_auto_generates_lock_entry() {
-        // D119 经 MCP 走通：缺锁记录 + 替身包 → 自动补估算 stub，不调 API、不配密钥。
-        let dir = project("resynth-stub");
-        fs::write(dir.join("voices.yaml"), "narrator: {provider: stub}\n").unwrap();
+    fn resynth_needs_lock_entries_first() {
+        // AI 不直接写锁文件：缺锁记录时拒绝，让人先补（网页按钮或 clip resynth 会补估算记录）。
+        let dir = project("resynth-nolock");
         let mut lock = read_lock(&dir);
         lock["entries"].as_object_mut().unwrap().remove("n:S2.2");
         write_lock(&dir, &lock);
+        let before = read_lock(&dir);
         let (o, e) = call(&dir, "bot", "resynth", json!({"id": "n:S2.2"}), T0);
-        assert!(!e, "{o}");
-        assert_eq!(o["outcomes"].as_array().unwrap().len(), 1);
-        let one = &o["outcomes"][0];
-        assert_eq!(one["status"], "stub", "{o}");
-        assert_eq!(one["dur_cs"], 360, "15 字 × 0.24s = 3.6s");
-        assert!(one["asr_text"].is_null());
-        assert!(one["words_estimated"].as_bool().unwrap());
-        assert_eq!(o["failed"], 0);
-        let lock = read_lock(&dir);
-        let entry = &lock["entries"]["n:S2.2"];
-        assert_eq!(entry["hash"], "stub-unverified");
-        assert_eq!(entry["words_estimated"], true);
-        assert!(!dir.join("gen/n_S2.2.wav").exists(), "stub 不写音频");
+        assert!(e, "{o}");
+        assert_eq!(o["code"], "invalid");
+        assert!(o["message"].as_str().unwrap().contains("锁记录"), "{o}");
+        assert_eq!(read_lock(&dir), before, "拒绝时不写锁文件");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn resynth_cached_reports_asr_text() {
-        // D120 经 MCP 走通：缓存命中也带出锁里的 asr_text，低于 0.9 时 detail 附全文。
+    fn resynth_up_to_date_is_not_an_error() {
         let dir = project("resynth-cached");
         let spoken = core_model::spoken_text("数据显示，三年里没有一项指标达标。");
         let mut lock = read_lock(&dir);
-        let entry = &mut lock["entries"]["n:S2.2"];
-        entry["hash"] = json!(crate::resynth::fingerprint(
+        lock["entries"]["n:S2.2"]["hash"] = json!(crate::resynth::fingerprint(
             crate::resynth::MIMO_TTS_MODEL,
             "茉莉",
             1.0f64.to_bits(),
             &spoken
         ));
-        entry["asr_permille"] = json!(466);
-        entry["asr_text"] = json!("指标达标，三年里没有一项数据显示。");
         write_lock(&dir, &lock);
-        // 缓存命中仍要过 run() 的 provider 预检（mimo 包）：给一个假密钥，
-        // 只构造 provider、不调网络；用完恢复原值（与 ingest/vlm.rs 测试同款口径）。
-        let prev_key = std::env::var("MIMO_API_KEY").ok();
-        std::env::set_var("MIMO_API_KEY", "test-dummy-key");
         let (o, e) = call(&dir, "bot", "resynth", json!({"id": "n:S2.2"}), T0);
-        match prev_key {
-            Some(v) => std::env::set_var("MIMO_API_KEY", v),
-            None => std::env::remove_var("MIMO_API_KEY"),
-        }
         assert!(!e, "{o}");
-        let one = &o["outcomes"][0];
-        assert_eq!(one["status"], "cached", "{o}");
-        assert_eq!(one["asr_permille"], 466);
-        assert_eq!(one["asr_text"], "指标达标，三年里没有一项数据显示。");
-        assert!(
-            one["detail"].as_str().unwrap().contains("whisper 听到"),
-            "{}",
-            one["detail"]
-        );
-        assert!(!dir.join("gen/n_S2.2.wav").exists(), "缓存命中不写音频");
+        assert_eq!(o["status"], "up_to_date", "{o}");
+        assert!(!dir.join("history/proposed").exists(), "不建变更集");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn resynth_dry_run_and_per_sentence_failure() {
+    fn resynth_is_a_changeset() {
+        // D-29：MCP 的 resynth 是 propose 的快捷入口；commit 才真合成。
+        let dir = project("resynth-cs");
+        let before = read_lock(&dir);
+        let (one, e) = call(&dir, "bot", "resynth", json!({"id": "n:S2.2"}), T0);
+        assert!(!e, "{one}");
+        assert_eq!(one["status"], "proposed");
+        assert_eq!(one["by"], "ai:bot");
+        assert_eq!(one["risk"], "low", "1 句低风险：{one}");
+        assert_eq!(one["impact"]["resynth"]["needed"], json!(["n:S2.2"]));
+        let (all, e) = call(&dir, "bot", "resynth", json!({}), T0);
+        assert!(!e, "{all}");
+        assert_eq!(all["risk"], "medium", "多句要人审阅：{all}");
+        assert_eq!(all["needs_review"], true);
+        assert!(
+            all["risk_reasons"][0]
+                .as_str()
+                .unwrap()
+                .contains("重合成 3 句"),
+            "{all}"
+        );
+        // 中风险：commit 进审阅，不合成、不写锁文件（不调网络）
+        let (c, e) = call(&dir, "bot", "commit", json!({"id": all["id"]}), T0);
+        assert!(!e, "{c}");
+        assert_eq!(c["status"], "pending_review");
+        assert_eq!(read_lock(&dir), before);
+        // 直接用 propose 写 resynth 操作也一样
+        let (p2, e) = call(
+            &dir,
+            "bot",
+            "propose",
+            json!({"ops": [{"op": "resynth", "target": "n:S1.1"}]}),
+            T0,
+        );
+        assert!(!e, "{p2}");
+        assert_eq!(p2["risk"], "low");
+        // 租约：别人租了 S2，就不能重合成 S2 的句子
+        let (l, e) = call(
+            &dir,
+            "other",
+            "lease",
+            json!({"action": "acquire", "section": "S2"}),
+            T0,
+        );
+        assert!(!e, "{l}");
+        let (blocked, e) = call(&dir, "bot", "resynth", json!({"id": "n:S2.1"}), T0);
+        assert!(e);
+        assert_eq!(blocked["code"], "leased", "{blocked}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resynth_dry_run_and_unsynthesizable() {
         let dir = project("resynth-dry");
         let before = read_lock(&dir);
         let (o, e) = call(&dir, "bot", "resynth", json!({"dry_run": true}), T0);
@@ -1277,20 +1272,12 @@ mod tests {
             "{o}"
         );
         assert_eq!(read_lock(&dir), before, "dry_run 不写锁文件");
-        // 单句失败是 outcomes 里的 failed，不是工具错误（替身包）。
+        // 替身声音包合成不了：明确拒绝并写清原因
         fs::write(dir.join("voices.yaml"), "narrator: {provider: stub}\n").unwrap();
         let (o, e) = call(&dir, "bot", "resynth", json!({"id": "n:S2.2"}), T0);
-        assert!(!e, "{o}");
-        assert_eq!(o["outcomes"][0]["status"], "failed");
-        assert!(
-            o["outcomes"][0]["detail"]
-                .as_str()
-                .unwrap()
-                .contains("替身"),
-            "{o}"
-        );
-        assert_eq!(o["failed"], 1);
-        // 不存在的句子是工具错误（Reject invalid）。
+        assert!(e, "{o}");
+        assert!(o["message"].as_str().unwrap().contains("替身"), "{o}");
+        // 不存在的句子是工具错误（Reject invalid）
         let (bad, e) = call(&dir, "bot", "resynth", json!({"id": "n:S9.9"}), T0);
         assert!(e);
         assert_eq!(bad["code"], "invalid");

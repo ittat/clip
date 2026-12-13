@@ -13,13 +13,11 @@
 //! 直接引用本模块的已校准常量；`classify_loudness` 与 `compare_image_desc` 本身
 //! 不冻结任何真实阈值——数值只在调用方（`clip execute`）与常量处落定。
 //!
-//! 调用方说明：本模块的调用方是执行命令（`clip execute`，U22：锁定前跑反向检查）。
-//! 图表检查（`check_chart_data`）只有单测调用——等 geo-base 插件 lane（D73/D74）；
-//! 响度实测（`measure_loudness_lufs`）的生产调用方是 `ingest::music::analyze`
-//!（U13 定了量与阈值之后接上）；`check_chart_data` 各带窄 `allow(dead_code)`，
-//! 不另起一套比对。
+//! 调用方说明：本模块的调用方是执行命令（`clip execute`，U22：锁定前跑反向检查）；
+//! 响度实测（`measure_loudness_lufs`）的生产调用方是 `ingest::music::analyze`。
+//! 图表/地图的数据校验（D73/D74）没有实现：chart kind 按 D82 一律拒绝（U1 分支 B），
+//! 接图表插件时再写，不预先放没有调用方的代码。
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 /// 音乐响度已校准常量（U13，D96，2026-12-03 校准，见校准报告）：
@@ -477,85 +475,6 @@ pub fn parse_loudnorm_json(stderr: &str) -> Option<LoudnessMeasurement> {
         integrated_lufs: parse_f("input_i")?,
         true_peak_db: parse_f("input_tp")?,
     })
-}
-
-/// 图表/地图的数据（D73/D74 的比对输入）：数值、标签、单位、范围四项，
-/// 全是字符串（数值比对时按数字比，见 `check_chart_data`）。
-// 等 geo-base 插件 lane（D73/D74）再接生产调用方；目前只有单测调用。
-#[allow(dead_code)]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ChartData {
-    /// 渲染所用的每个数据值（键 → 值，如 `"2024.人口" → "14.1"`）。
-    pub values: BTreeMap<String, String>,
-    /// 轴标签、图例。
-    pub labels: BTreeMap<String, String>,
-    /// 单位。
-    pub units: BTreeMap<String, String>,
-    /// 时间范围、数值范围。
-    pub ranges: BTreeMap<String, String>,
-}
-
-/// 图表/地图数据校验的结论（D73/D74）：通过（附校验项数）/ 拒绝入库（逐项不匹配）。
-// 等 geo-base 插件 lane（D73/D74）再接生产调用方；目前只有单测调用。
-#[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ChartCheck {
-    Pass { checked_items: usize },
-    Reject { mismatches: Vec<String> },
-}
-
-/// 图表/地图反向检查（D73）：数据等值校验，不看画面。校验三项且只校验这三项——
-/// 数值逐项相等、标签与单位一致、范围一致；不校验配色、字号、布局美观。
-/// 数据源的唯一主人是 spec（D74）：比对是 spec 与插件回执的逐项等值，
-/// 回执与 spec 不一致时拒绝入库并报错，不静默接受。数值能解析为数字时按数字比
-///（`"1.0"` 与 `"1"` 相等），否则按去空白后的字符串比。
-// 等 geo-base 插件 lane（D73/D74）再接生产调用方；目前只有单测调用。
-#[allow(dead_code)]
-pub fn check_chart_data(spec: &ChartData, receipt: &ChartData) -> ChartCheck {
-    let mut mismatches: Vec<String> = Vec::new();
-    let mut checked = 0usize;
-    for (section, a, b) in [
-        ("数值", &spec.values, &receipt.values),
-        ("标签", &spec.labels, &receipt.labels),
-        ("单位", &spec.units, &receipt.units),
-        ("范围", &spec.ranges, &receipt.ranges),
-    ] {
-        for (k, want) in a {
-            checked += 1;
-            match b.get(k) {
-                None => mismatches.push(format!("{section} {k}：spec 有“{want}”，回执缺失")),
-                Some(got) if values_equal(want, got) => {}
-                Some(got) => {
-                    mismatches.push(format!("{section} {k}：spec 是“{want}”，回执是“{got}”"))
-                }
-            }
-        }
-        for k in b.keys() {
-            if !a.contains_key(k) {
-                mismatches.push(format!("{section} {k}：回执多出“{}”", b[k]));
-            }
-        }
-    }
-    if mismatches.is_empty() {
-        ChartCheck::Pass {
-            checked_items: checked,
-        }
-    } else {
-        ChartCheck::Reject { mismatches }
-    }
-}
-
-/// 图表数值等值：数字按数值比（"1.0" 与 "1" 相等），非数字按去空白后的字符串比。
-// 工作区禁浮点比较，这里窄 allow：要的就是数值相等（小数写法不同仍相等），
-// 字符串比对会误判；图表数值不含 NaN/无穷，不触发浮点比较的陷阱。
-// 只被 `check_chart_data` 调用（同上，等 geo-base 插件 lane）。
-#[allow(dead_code)]
-#[allow(clippy::float_cmp)]
-fn values_equal(a: &str, b: &str) -> bool {
-    match (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => a.trim() == b.trim(),
-    }
 }
 
 #[cfg(test)]
@@ -1029,85 +948,6 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn chart_data_mismatch_rejected() {
-        let spec = ChartData {
-            values: [("2024.人口".to_string(), "14.1".to_string())]
-                .into_iter()
-                .collect(),
-            labels: [("x".to_string(), "年份".to_string())]
-                .into_iter()
-                .collect(),
-            units: [("y".to_string(), "亿人".to_string())]
-                .into_iter()
-                .collect(),
-            ranges: [("x".to_string(), "2020-2024".to_string())]
-                .into_iter()
-                .collect(),
-        };
-        // 数值不等：拒绝，逐项写明。
-        let mut receipt = spec.clone();
-        receipt
-            .values
-            .insert("2024.人口".to_string(), "14.2".to_string());
-        let ChartCheck::Reject { mismatches } = check_chart_data(&spec, &receipt) else {
-            panic!("数值不等应拒绝");
-        };
-        assert!(
-            mismatches.iter().any(|m| m.contains("2024.人口")),
-            "{mismatches:?}"
-        );
-        // 标签不等同样拒绝。
-        let mut receipt = spec.clone();
-        receipt.labels.insert("x".to_string(), "时间".to_string());
-        assert!(matches!(
-            check_chart_data(&spec, &receipt),
-            ChartCheck::Reject { .. }
-        ));
-        // 回执缺项 / 多出项同样拒绝。
-        let mut receipt = spec.clone();
-        receipt.units.remove("y");
-        assert!(matches!(
-            check_chart_data(&spec, &receipt),
-            ChartCheck::Reject { .. }
-        ));
-        let mut receipt = spec.clone();
-        receipt
-            .values
-            .insert("2025.人口".to_string(), "14.0".to_string());
-        assert!(matches!(
-            check_chart_data(&spec, &receipt),
-            ChartCheck::Reject { .. }
-        ));
-    }
-
-    #[test]
-    fn chart_data_match_passes() {
-        let spec = ChartData {
-            values: [("2024.人口".to_string(), "14.1".to_string())]
-                .into_iter()
-                .collect(),
-            labels: [("x".to_string(), "年份".to_string())]
-                .into_iter()
-                .collect(),
-            units: [("y".to_string(), "亿人".to_string())]
-                .into_iter()
-                .collect(),
-            ranges: [("x".to_string(), "2020-2024".to_string())]
-                .into_iter()
-                .collect(),
-        };
-        // 数值 "1.0" 与 "1" 按数字相等（去格式差异，不误判）。
-        let mut receipt = spec.clone();
-        receipt
-            .values
-            .insert("2024.人口".to_string(), "14.10".to_string());
-        assert_eq!(
-            check_chart_data(&spec, &receipt),
-            ChartCheck::Pass { checked_items: 4 }
-        );
     }
 
     #[test]

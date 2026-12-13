@@ -428,9 +428,11 @@ const VERBS: &str = r#"
   anchor   {"op":"anchor","target":"ov2","at":"ev:B.2.1","offset":"+2f"}
   add_rule {"op":"add_rule","id":"r:2","scope":{"section":"S2"},"do":{"cut_on":"beat.strong"}}
   answer   {"op":"answer","target":"q:intent_over","option":"A"}
-  retext   {\"op\":\"retext\",\"target\":\"n:S2.2\",\"text\":\"新句子\"}  改旁白文本（must 词必须保留；时长按旧语速估算，标为估算值）
+  retext   {"op":"retext","target":"n:S2.2","text":"新句子"}  改旁白文本（must 词必须保留；时长按旧语速估算，标为估算值）
   brief    {"op":"brief","target":"S4.b2","brief":{"景别":"近","主体":"手","动作":"拧紧螺丝","环境":"车间"}}  写画面简述（景别须是 远/全/中/近/特写；target 是节拍或 S4.b2.visual[0]；镜头另用 swap 从 query 的候选里选）
-  generate {"op":"generate","kind":"tts","spec":{"voice":"narrator_b"},"slot":"S1"}  改声音（只接 TTS：改 narration.yaml 的 voice 引用，锁文件不动，之后跑 clip resynth；生图/生视频/AI 配乐没有管线，会明确拒绝）
+  generate {"op":"generate","kind":"tts","spec":{"voice":"narrator_b"},"slot":"S1"}  改声音（只接 TTS：改 narration.yaml 的 voice 引用，锁文件不动，之后再提出 resynth；生图/生视频/AI 配乐没有管线，会明确拒绝）
+  resynth  {"op":"resynth","target":"n:S2.2"}  重合成旁白音频（target 缺省 = 全部需要重合成的句子；必须单独一个变更集；
+           propose 只给计划，commit 才真合成；1 句低风险直接生效，多句要人审阅；resynth 工具是它的快捷入口）
   add_section {"op":"add_section","id":"S6","role":"visual"}  新建段落（after 缺省 = 追加到末尾；after:"S1" = 插在 S1 后面）
   add_beat {"op":"add_beat","id":"S6.b1","section":"S6","narration":"n:S5.1","shot":"shot:B.6"}  新建节拍（after 缺省 = 追加到该段末尾；narration/shot 可省；role 缺省 a-roll、fit 缺省 fill、停顿缺省 0.4s/0.2s..0.8s；纯画面节拍写 fit:"fixed" + len，如 len:"6s"）
 停顿：编译器只在 flex 区间内自动压缩或拉长停顿。区间太窄导致超时或偏短时，改 <节拍>.pause.flex（下限不低于 0.15s）

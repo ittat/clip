@@ -5,12 +5,14 @@
 //! MiMo 合成 wav）→ 锁定（写 gen/*.wav + 锁文件）→ 入库（编译时读锁文件；
 //! 已锁定的素材换服务商不覆盖）。
 //!
-//! 触发方式：手动触发。`clip resynth <工程> [句子ID]` 或网页端“重新合成”按钮。
+//! 触发方式：手动触发。`clip resynth <工程> [句子ID]`、网页端“重新合成”按钮，
+//! 或 AI 经 MCP 提出 resynth 变更集。
 //! 缺锁记录的句子先自动补估算 stub 再加载（D119），不再要求人手写 stub JSON。
 //! retext 本身不动（仍先走估算），resynth 成功后替换锁文件条目、去“估算”标签、
 //! 重新求解回显真实总长。不做每次改字自动调 API（避免误触扣费与网络抖动）。
-//! 重合成不走变更集（它不改源文件，只写锁文件与 gen/ 音频；锁文件的哈希
-//! 就是审计痕迹）；`write_edited` 不写锁文件的守卫原样保留。
+//! 重合成走变更集（D-29，`Op::Resynth`）：propose 只算计划，commit 时 `change`
+//! 调本模块的 `run` 真合成，变更集记下作者与每句结果；本模块只是引擎，
+//! 自己不记历史。`write_edited` 不写锁文件的守卫原样保留。
 //!
 //! 词时间：MiMo 不给词级时间戳，改由本地 faster-whisper 转录拿词戳，再按
 //! backfill.py 的规则（稿子原文为准，听错的字按序列位置插值）对齐到原文，
@@ -932,6 +934,52 @@ pub fn run(
         ));
     }
     Ok(outcomes)
+}
+
+/// 真实引擎：MiMo 合成 + 本地 whisper 反向检查。变更集 commit 时由 `change` 调用（D-29）。
+pub(crate) fn real_synth(dir: &Path, target: Option<&str>) -> Result<Vec<Outcome>, String> {
+    let asr = WhisperAsr::resolve();
+    run(
+        dir,
+        target,
+        || MimoProvider::from_env().map(|p| Box::new(p) as Box<dyn TtsProvider>),
+        &asr,
+    )
+}
+
+/// 还没有锁记录的旁白句（D119 的 stub 要补给谁）。只读，不写盘。
+pub(crate) fn missing_lock_ids(dir: &Path) -> Vec<String> {
+    let Ok(src) = SourceSet::read_dir(dir) else {
+        return Vec::new();
+    };
+    let Ok(mut lock) = read_lock(dir) else {
+        return Vec::new();
+    };
+    ensure_stub_entries(&src, &mut lock).into_iter().collect()
+}
+
+/// D119 落盘：给缺锁记录的旁白句补估算 stub（人的入口用：网页、CLI）。
+/// 补过之后工程必须能加载，否则一个字不写、报原来的工程无效。
+/// 返回补了的句子和估算时长（厘秒）。
+pub(crate) fn fill_stubs(dir: &Path) -> Result<Vec<(String, i64)>, String> {
+    let src = SourceSet::read_dir(dir).map_err(|e| format!("读取工程失败：{e}"))?;
+    let mut lock = read_lock(dir)?;
+    let fresh = ensure_stub_entries(&src, &mut lock);
+    if fresh.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut patched = src.clone();
+    let text = serde_json::to_string_pretty(&lock).map_err(|e| format!("锁文件序列化失败：{e}"))?;
+    patched.insert("locks/tts.lock.json", format!("{text}\n"));
+    load(&patched).map_err(|e| format!("工程无效：{e}"))?;
+    write_lock(dir, &lock).map_err(|e| format!("写锁文件失败：{e}"))?;
+    Ok(fresh
+        .into_iter()
+        .map(|id| {
+            let cs = lock.entries.get(&id).map(|e| to_cs(e.dur)).unwrap_or(0);
+            (id, cs)
+        })
+        .collect())
 }
 
 /// D119 预检（run() 里 load 之前跑）：给缺锁记录的旁白句补估算 stub。

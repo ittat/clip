@@ -118,6 +118,14 @@ pub enum Op {
         target: String,
         option: String,
     },
+    /// 重合成旁白音频（D-29）：`target` 是旁白句 `n:S2.2`，缺省 = 全部需要重合成的句子。
+    /// 不改任何源文件：propose 只算计划（哪几句要合成、字数、时长），commit 时才真调
+    /// TTS、写锁文件与 gen/ 音频。必须单独成一个变更集，不和别的操作混在一起。
+    /// 风险按句数定（由 CLI 层算，它知道缓存状态）：1 句低风险，多句中风险。
+    Resynth {
+        #[serde(default)]
+        target: Option<String>,
+    },
 }
 
 fn tokens(line: &str) -> Result<Vec<String>, String> {
@@ -246,6 +254,9 @@ pub fn parse_line(line: &str) -> Result<Op, String> {
                 option: s(2),
             })
         }
+        Some("resynth") => Ok(Op::Resynth {
+            target: t.get(1).map(|x| (*x).to_string()),
+        }),
         Some(v @ ("add_rule" | "brief" | "generate" | "add_section" | "add_beat")) => {
             Err(format!("`{v}` 请用 JSON 写"))
         }

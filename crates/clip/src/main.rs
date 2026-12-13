@@ -27,7 +27,6 @@ mod exam;
 mod execute;
 mod export_guard;
 mod generate_check;
-mod geobase;
 mod golden;
 mod ingest;
 mod mcp;
@@ -208,7 +207,8 @@ enum Cmd {
         mp4: bool,
     },
     /// 真实重合成 TTS（阶段 3 M3）：调 MiMo 合成旁白、写锁文件、去“估算”标签。
-    /// 不带句子 ID 则合成全部旁白（缓存命中的复用，不重复调 API）
+    /// 不带句子 ID 则合成全部需要的旁白（缓存命中的复用，不重复调 API）。
+    /// 记成一个作者为 human 的变更集（D-29）
     Resynth {
         dir: PathBuf,
         /// 只合成这句旁白，例如 n:S2.2
@@ -1386,28 +1386,13 @@ fn resynth_cmd(dir: &Path, sentence: Option<&str>, dry_run: bool, json_out: bool
             }
         };
     }
-    let asr = resynth::WhisperAsr::resolve();
-    let outcomes = match resynth::run(
-        dir,
-        sentence,
-        || resynth::MimoProvider::from_env().map(|p| Box::new(p) as Box<dyn resynth::TtsProvider>),
-        &asr,
-    ) {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("{e}");
-            // 工程读不进来是格式错误，其他是内部错误（与 compile_cmd 同一套映射）
-            return if e.starts_with("工程无效") || e.starts_with("voices.yaml 解析失败") {
-                ExitCode::from(EXIT_FORMAT)
-            } else {
-                ExitCode::from(EXIT_INTERNAL)
-            };
-        }
+    // 人发起的重合成也是变更集（D-29）：先补缺的估算锁记录，再以人的身份提交
+    let res = match change::resynth_as_human(dir, sentence, &resynth::real_synth) {
+        Ok(v) => v,
+        Err(r) => return change::reject_exit(&r, json_out),
     };
-    let failed = outcomes
-        .iter()
-        .filter(|o| o.status == resynth::OutcomeStatus::Failed)
-        .count();
+    let outcomes: Vec<serde_json::Value> = res["outcomes"].as_array().cloned().unwrap_or_default();
+    let failed = outcomes.iter().filter(|o| o["status"] == "failed").count();
     // 重新求解，回显真实总长与状态（写回 build/，和 compile 一致）
     let src = match SourceSet::read_dir(dir) {
         Ok(s) => s,
@@ -1446,14 +1431,22 @@ fn resynth_cmd(dir: &Path, sentence: Option<&str>, dry_run: bool, json_out: bool
             "{}",
             json!({
                 "status": if failed == 0 { "ok" } else { "partial" },
-                "outcomes": outcomes.iter().map(|o| o.to_json()).collect::<Vec<_>>(),
+                "outcomes": outcomes,
+                "changeset": res["id"],
                 "total_cs": total_cs,
                 "solve_status": status,
             })
         );
     } else {
         for o in &outcomes {
-            println!("{} · {}", o.id, o.detail);
+            println!(
+                "{} · {}",
+                o["id"].as_str().unwrap_or("?"),
+                o["detail"].as_str().unwrap_or("")
+            );
+        }
+        if let Some(id) = res["id"].as_str() {
+            println!("变更集 {id}（作者 human）");
         }
         println!(
             "重新求解：总长 {}.{:02}s · 状态 {status}",

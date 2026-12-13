@@ -22,6 +22,27 @@
   main { max-width: 760px; margin: 0 auto; padding: 20px; }
   .conflicts { background: #fff7e6; border: 1px solid #f5c66b; border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; font-size: 14px; }
   .conflicts:empty { display: none; }
+  #inbox h3 { font-size: 14px; margin: 14px 0 8px; }
+  #inbox h3:first-child { margin-top: 4px; }
+  .inbox-card { border: 1px solid #e3e6ea; border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; font-size: 13px; background: #fff; }
+  .inbox-card.ai { border-left: 4px solid #2563eb; }
+  .inbox-card.block { border-left: 4px solid #d93025; }
+  .inbox-card .ihead { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .inbox-card .ihead b { font-size: 14px; }
+  .inbox-card pre { white-space: pre-wrap; font: inherit; font-size: 12px; color: #444; background: #f6f7f9; border-radius: 6px; padding: 6px 8px; margin: 6px 0 0; }
+  .inbox-card .note { color: #555; margin-top: 4px; line-height: 1.6; }
+  .inbox-card .opts { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+  .inbox-card button { border: 1px solid #dfe3e8; background: #fff; border-radius: 6px; padding: 4px 10px; font: inherit; font-size: 12px; cursor: pointer; text-align: left; }
+  .inbox-card button:hover { background: #eef2f5; }
+  .inbox-card button:disabled { cursor: not-allowed; opacity: 0.5; }
+  .inbox-card button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+  .inbox-card button.primary:hover { background: #1d4ed8; }
+  .inbox-card .acts { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+  .inbox-card .why { font-size: 12px; color: #888; margin-left: 4px; }
+  .risk { font-size: 11px; padding: 1px 7px; border-radius: 20px; background: #e6f4ea; color: #137333; }
+  .risk.medium { background: #fef7e0; color: #7a5c00; }
+  .risk.high { background: #fce8e6; color: #a50e0e; }
+  #inboxNav.has { color: #d93025; font-weight: 600; }
   section { background: #fff; border: 1px solid #e3e6ea; border-radius: 10px; margin-bottom: 16px; padding: 14px 16px; }
   section.frozen { background: #fafafa; }
   .sec-head { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; margin-bottom: 10px; }
@@ -120,6 +141,7 @@
   /* 布局切换（设计 §10 两种默认布局）：时间线为主时时间线排最前、页变宽 */
   body.layout-timeline main { display: flex; flex-direction: column; max-width: 1180px; }
   body.layout-timeline .conflicts { order: -3; }
+  body.layout-timeline #inbox { order: -3; }
   /* 预览与时间线同为 -2：DOM 里预览在时间线前面，同 order 时按 DOM 顺序，预览在上 */
   body.layout-timeline #preview { order: -2; }
   body.layout-timeline #timeline { order: -2; }
@@ -205,13 +227,18 @@
   <span class="total" id="total">—</span>
   <span class="target" id="target"></span>
   <span class="badge" id="statusBadge">—</span>
-  <nav><a href="#outline">大纲</a><a href="#sections">脚本</a><a href="#timeline">时间线</a><a href="#media">素材库</a><a href="#patches">补丁</a></nav>
+  <nav><a href="#inbox" id="inboxNav">待办</a><a href="#outline">大纲</a><a href="#sections">脚本</a><a href="#timeline">时间线</a><a href="#media">素材库</a><a href="#patches">补丁</a></nav>
   <button class="layout-btn" id="layoutToggle" title="切换默认布局：时间线为主 / 脚本视图为主（宽屏默认时间线为主，窄屏默认脚本为主）">布局：脚本</button>
   <a class="dl" href="/api/export" download="export.otio" title="按当前编译结果导出通用 OTIO 文件，达芬奇等剪辑软件可读回">导出 OTIO</a>
   <a class="dl" href="/api/export/attribution.txt" download="attribution.txt" title="下载署名清单：与本次导出同一份清单，clean 不列、attribution 必列、来源不明需人工复核">下载署名清单</a>
 </header>
 <main>
   <div class="conflicts" id="conflicts"></div>
+  <div class="tl-card" id="inbox">
+    <h2>待办<span id="inboxCount"></span></h2>
+    <div class="tl-hint">要你决定的事都在这里：AI 提交后等你审阅的改动、待决队列、AI 的提问。回答待决项先看影响再确认，确认后记成一条作者为人的变更集。</div>
+    <div id="inboxBody"><div class="tl-hint">正在加载待办…</div></div>
+  </div>
   <div class="tl-card" id="outline">
     <h2>大纲</h2>
     <div class="tl-hint">拖段落卡片重排顺序（拖动时半透明预演，松手提交，走变更集）；点卡片选中段落，和脚本视图、时间线联动。预算条：空心是推导值、实心是声明值；黑竖线是当前时长，灰竖线是最短时长。</div>
@@ -275,7 +302,8 @@
   每句旁白旁有「重新合成」按钮（冻结段禁用）：调 MiMo 真合成，写锁文件，去「估算」/「待重合成」标签；词时间由本地 faster-whisper 对齐出真实值，对不齐时回落到等比估算，标「词时间估算」。
   每次改动都记成一条变更集（作者是人），删含 must 词的句子会被拒绝，改 must 句时 must 词必须保留。
   时间线里能拖的是停顿和画面片段的边：节拍时长由旁白和画面决定；段落预算在脚本视图里拖滑杆改（往小拖立刻压缩，往大拖只留空间）。
-  冻结直接写 frozen/ 文件（和 CLI 相同），不走变更集；预算、补丁锚点的改动走变更集；重合成写锁文件和音频，也不走变更集。
+  冻结直接写 frozen/ 文件（和 CLI 相同），不走变更集；预算、补丁锚点的改动走变更集；重合成也记成一条变更集（作者是人），写锁文件和音频。
+  待办：AI 的中、高风险改动不会自己生效，在「待办」里接受或拒绝；待决队列的选项都已试算过，点选项先看影响，确认后才提交；AI 的提问处理完点「已处理」关掉。
   预算是段落的时间上限：往小拖立刻压缩，往大拖只预留空间，求解器不会为了填满预算去拉长。
   大纲在最上方：拖段落卡片重排顺序，预算条空心是推导值、实心是声明值；情绪曲线按每段的 mood 字段画（低落→平静→上扬→高潮）。
   素材库：搜镜头 ID 与描述字段；点节拍看每个画面槽位的可替换候选（top 5，附理由），点候选换镜头，走变更集；冻结段不能换。
@@ -453,6 +481,7 @@ function render(p) {
   const items = (p.conflicts || []).concat(p.warnings || []);
   const texts = items.map((c) => warningText(c)).filter((t) => t);
   conf.innerHTML = texts.map((t) => '<div>' + esc(t) + '</div>').join('');
+  refreshInbox();
   renderOutline(p);
   renderMood(p);
   const host = $('#sections');
@@ -2392,6 +2421,146 @@ async function resynthSentence(n) {
   const o = (v.outcomes || [])[0];
   st.textContent = '重合成 ' + (o ? o.id + '：' + o.detail : '完成') + ' · 总长 ' + fmt(v.total_cs) + ' · 状态 ' + v.solve_status;
   render(v.project);
+}
+
+// ── 待办：待审阅的 AI 变更集、待决队列、AI 提问 ──
+const sv = (x) => esc(String(x == null ? '' : x));
+let inboxToken = 0;
+
+function riskTag(risk, text) {
+  return '<span class="risk ' + sv(risk) + '">' + sv(text || risk) + '风险</span>';
+}
+
+async function refreshInbox() {
+  const token = ++inboxToken;
+  let r, v;
+  try {
+    r = await fetch('/api/inbox');
+    v = await r.json();
+  } catch (e) {
+    $('#inboxBody').innerHTML = '<span class="err">待办加载失败：' + sv(e) + '</span>';
+    return;
+  }
+  if (token !== inboxToken) return; // 有更新的请求，丢掉旧的
+  if (!r.ok) {
+    $('#inboxBody').innerHTML = '<span class="err">待办加载失败：' + sv(v.message) + '</span>';
+    return;
+  }
+  renderInbox(v);
+}
+
+function renderInbox(v) {
+  const n = v.count || 0;
+  $('#inboxCount').textContent = n ? '（' + n + '）' : '';
+  const nav = $('#inboxNav');
+  nav.textContent = n ? '待办 ' + n : '待办';
+  nav.classList.toggle('has', n > 0);
+  const host = $('#inboxBody');
+  if (!n) {
+    host.innerHTML = '<div class="tl-hint">没有待办：没有等你审阅的改动，队列里也没有要人决定的事。</div>';
+    return;
+  }
+  let h = '';
+  if (v.pending.length) {
+    h += '<h3>等你审阅的改动（' + v.pending.length + '）</h3>';
+    for (const p of v.pending) {
+      h += '<div class="inbox-card ai"><div class="ihead"><b>' + sv(p.id) + '</b>' + riskTag(p.risk, p.risk_text)
+        + '<span>' + sv(p.by) + '</span></div>'
+        + '<div class="note">' + sv(p.intent || '（没写意图）') + '</div>'
+        + '<pre>' + sv(p.impact_text) + '</pre>';
+      if (p.stale) h += '<div class="note err">工程在 AI 提案之后变过：接受会被拒绝，只能拒绝或让 AI 重新提。</div>';
+      h += '<div class="acts"><button class="primary" data-review="accept" data-id="' + sv(p.id) + '"' + (p.stale ? ' disabled' : '') + '>接受</button>'
+        + '<button data-review="reject" data-id="' + sv(p.id) + '">拒绝</button></div></div>';
+    }
+  }
+  if (v.items.length) {
+    h += '<h3>待决队列（' + v.items.length + '）</h3>';
+    for (const it of v.items) {
+      h += '<div class="inbox-card' + (it.blocking ? ' block' : '') + '"><div class="ihead"><b>' + sv(it.id) + '</b>'
+        + (it.blocking ? '<span class="risk high">阻塞</span>' : '')
+        + '<span>' + (it.decidable === 'rule' ? '规则可判定' : '要人判断') + '</span></div>';
+      if (it.note) h += '<div class="note">' + sv(it.note) + '</div>';
+      if (it.forced) h += '<div class="note">规则可判定：选 ' + sv(it.forced) + (it.why ? '（' + sv(it.why) + '）' : '') + '</div>';
+      if (it.hint) h += '<div class="note">怎么办：' + sv(it.hint) + '</div>';
+      const opts = it.options || [];
+      if (!opts.length) {
+        h += '<div class="note">这是提醒，不用选。</div>';
+      } else {
+        h += '<div class="opts">';
+        for (const o of opts) {
+          const ok = o.status === 'ok';
+          let tail = ok ? '' : '（' + (o.status === 'manual' ? '要人手动处理' : '不能直接做') + '）';
+          if (ok && o.resolves) tail = '（能消除这个冲突）';
+          h += '<button data-item="' + sv(it.id) + '" data-opt="' + sv(o.id) + '"' + (ok ? '' : ' disabled') + '>'
+            + sv(o.id) + '. ' + sv(o.summary) + (it.recommend === o.id ? ' ★推荐' : '') + ' ' + (ok ? riskTag(o.risk) : '') + sv(tail)
+            + (o.why ? '<span class="why">' + sv(o.why) + '</span>' : '') + '</button>';
+        }
+        h += '</div>';
+      }
+      h += '<div class="answer-preview" data-for="' + sv(it.id) + '"></div></div>';
+    }
+  }
+  if (v.questions.length) {
+    h += '<h3>AI 的提问（' + v.questions.length + '）</h3>';
+    for (const q of v.questions) {
+      h += '<div class="inbox-card ai"><div class="ihead"><b>' + sv(q.by) + '</b><span>' + sv((q.about || []).join('、')) + '</span></div>'
+        + '<div class="note">' + sv(q.question) + '</div>';
+      if ((q.options || []).length) h += '<pre>' + (q.options || []).map((o, i) => (i + 1) + '. ' + sv(o)).join('\n') + '</pre>';
+      h += '<div class="acts"><button data-close="' + sv(q.id) + '">已处理（关掉）</button></div></div>';
+    }
+  }
+  host.innerHTML = h;
+  host.querySelectorAll('button[data-review]').forEach((b) => b.addEventListener('click', () => reviewChange(b.dataset.id, b.dataset.review)));
+  host.querySelectorAll('button[data-opt]').forEach((b) => b.addEventListener('click', () => previewAnswer(b.dataset.item, b.dataset.opt)));
+  host.querySelectorAll('button[data-close]').forEach((b) => b.addEventListener('click', () => closeQuestion(b.dataset.close)));
+}
+
+async function postJson(path, body) {
+  const r = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  return { ok: r.ok, v: await r.json() };
+}
+
+function showErr(prefix, v) {
+  $('#status').innerHTML = '<span class="err">' + sv(prefix) + sv(v.message || '未知错误') + (v.fix ? '（' + sv(v.fix) + '）' : '') + '</span>';
+}
+
+async function reviewChange(id, action) {
+  const verb = action === 'accept' ? '接受' : '拒绝';
+  if (!confirm(verb + ' ' + id + '？')) return;
+  const { ok, v } = await postJson('/api/review', { id, action });
+  if (!ok) { showErr(verb + '失败：', v); refreshInbox(); return; }
+  let msg = '已' + verb + ' ' + id;
+  if (v.outcomes) msg += ' · ' + v.outcomes.map((o) => o.id + '：' + o.detail).join('；');
+  $('#status').textContent = msg;
+  if (v.project) { current = v.project; render(v.project); } else refreshInbox();
+}
+
+async function previewAnswer(item, option) {
+  const box = document.querySelector('.answer-preview[data-for="' + CSS.escape(item) + '"]');
+  const { ok, v } = await postJson('/api/answer', { item, option });
+  if (!ok) { showErr('试改失败：', v); return; }
+  box.innerHTML = '<div class="inbox-card"><div class="ihead"><b>选 ' + sv(option) + ' 的影响</b>' + riskTag(v.risk, v.risk_text) + '</div>'
+    + '<pre>' + sv(v.impact_text) + '</pre>'
+    + '<div class="acts"><button class="primary" data-commit="' + sv(v.id) + '">确认提交</button><button data-cancel="1">取消</button></div></div>';
+  box.querySelector('button[data-commit]').addEventListener('click', () => commitAnswer(v.id, item));
+  box.querySelector('button[data-cancel]').addEventListener('click', () => { box.innerHTML = ''; });
+}
+
+async function commitAnswer(id, item) {
+  const { ok, v } = await postJson('/api/commit', { id });
+  if (!ok) { showErr('提交失败：', v); refreshInbox(); return; }
+  $('#status').textContent = '已回答 ' + item + ' · 变更集 ' + id;
+  if (v.project) { current = v.project; render(v.project); } else refreshInbox();
+}
+
+async function closeQuestion(id) {
+  const { ok, v } = await postJson('/api/question/close', { id });
+  if (!ok) { showErr('关闭失败：', v); return; }
+  refreshInbox();
 }
 
 load().catch((e) => {
