@@ -18,7 +18,7 @@
 - 风险先按操作类型定，再按效果上调：全片或任一段落的时长变化达到 0.3s 或原长度的 3%，低风险升为中风险，原因写在 `risk_reasons` 里
 - 人在命令行上的修改不受租约限制
 
-## 8 个工具
+## 9 个工具
 
 | 工具 | 作用 | 改不改文件 |
 |---|---|---|
@@ -30,6 +30,7 @@
 | `commit` | 提交提案；版本变了就拒绝（`stale`）；同一 ID 只生效一次 | 是 |
 | `queue` | 列待决项和提问；带 `item` + `option` 等于 propose 这个选项；带 `ask` 向人提问 | 只写 `history/proposed/` 或 `history/questions/` |
 | `lease` | 段落租约：`acquire` / `renew` / `release` / `list` | 只写 `history/leases.json` |
+| `resynth` | 重合成旁白音频：`id` 只合成这句，不带则全部；`dry_run` 只算成本预估。复用 CLI `clip resynth` 同一条管线，不走变更集 | 只写 `locks/tts.lock.json` 与 `gen/` |
 
 每个结果的 `structuredContent.next` 是下一步菜单；时间字段（整数 flicks，705600000 = 1 秒）旁边都有 `<字段>_s` 秒数；出错时 `isError: true`，`code` / `message` / `fix` 说明原因和改法。
 

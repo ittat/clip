@@ -181,7 +181,7 @@ enum Cmd {
     },
     /// 看一个对象的细节：段落、节拍、旁白、镜头、补丁、规则
     Inspect { dir: PathBuf, target: String },
-    /// MCP 服务（协议 2026-07-28，stdio）：给 AI 客户端用，8 个工具
+    /// MCP 服务（协议 2026-07-28，stdio）：给 AI 客户端用，9 个工具
     Mcp { dir: PathBuf },
     /// 脚本视图（阶段 2 M1）：Web 服务挂 localhost，改句子、删句子、看时长和冲突
     Web {

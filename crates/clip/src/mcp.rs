@@ -2,7 +2,7 @@
 //!
 //! - 无握手、无会话：每个请求在 `_meta` 里带协议版本和客户端能力；`initialize` 一律拒绝并说明
 //!   支持的版本。服务进程只绑定一个工程目录（启动参数），工程状态全在磁盘上
-//! - 8 个工具：onboard · view · query · inspect · propose · commit · queue · lease
+//! - 9 个工具：onboard · view · query · inspect · propose · commit · queue · lease · resynth
 //! - 通过 MCP 来的一律是 AI（作者 `ai:<客户端名>`）：AI 不能接受自己的审阅，审阅只能由人在 CLI 做
 //! - 跨调用的状态只有租约，用服务端发的句柄（`lease:…`）显式传递；租约按时间过期，
 //!   读时钟只发生在这里，编译和求解不碰时钟
@@ -295,7 +295,7 @@ fn prop(desc: &str, ty: &str) -> Value {
     json!({"type": ty, "description": desc})
 }
 
-/// 8 个工具，顺序固定（客户端可以缓存）。
+/// 9 个工具，顺序固定（客户端可以缓存）。
 fn tool_defs() -> Value {
     let lease_arg = prop(
         "租约句柄（lease 工具返回的 lease:…）。别人租了你要改的段落时必须带上",
@@ -421,6 +421,20 @@ fn tool_defs() -> Value {
             },
             "annotations": {"readOnlyHint": false, "destructiveHint": false},
         },
+        {
+            "name": "resynth",
+            "title": "重合成旁白",
+            "description": "重合成旁白音频：带 id 只合成这句（例如 n:S2.2），不带 id 全部重合成。调 MiMo 合成、写锁文件与 gen/ 音频、去“估算”标签；缺锁记录先自动补估算 stub；反向检查用本地 whisper 转写比对原文。dry_run 只算成本预估，不调网络、不写文件。不走变更集，不改源文件。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": prop("只重合成这句旁白，例如 n:S2.2；不带则全部重合成", "string"),
+                    "dry_run": {"type": "boolean", "description": "只算成本预估（字数、时长、cached / needed / failed），不调网络、不写文件"},
+                },
+                "additionalProperties": false,
+            },
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true},
+        },
     ])
 }
 
@@ -456,6 +470,7 @@ fn call_tool(
         "commit" => tool_commit(dir, args, by, now),
         "queue" => tool_queue(dir, args, by, now),
         "lease" => tool_lease(dir, args, by, now),
+        "resynth" => tool_resynth(dir, args),
         _ => return None,
     })
 }
@@ -835,6 +850,82 @@ fn tool_lease(dir: &Path, args: &Value, by: &str, now: u64) -> Result<Value, Rej
     }
 }
 
+/// `resynth`：复用 CLI `clip resynth` 同一条管线（`resynth::run` / `dry_run`），
+/// MCP 层只做薄的 JSON-RPC 适配，不另起语义：TTS 锁 stub 自动生成（D119）、
+/// 反向检查附 whisper 转写文本（D120）、指纹与缓存判定全在 resynth.rs 里。
+/// 不走变更集（只写锁文件与 gen/ 音频，不改源文件），也不查租约——租约挡的
+/// 是 propose / commit 对源文件的修改；冻结段仍由 resynth_one 按句拒绝。
+/// `id` 缺失时全部重合成；`dry_run` 只算成本预估，不调网络、不写文件。
+/// build/ 不重写（与 web 的 `/api/resynth` 同口径；build/ 随时可重新生成，
+/// 见设计 §3.2，`view` / `compile` 即算）。
+fn tool_resynth(dir: &Path, args: &Value) -> Result<Value, Reject> {
+    let id = s_arg(args, "id").filter(|s| !s.is_empty());
+    if args["dry_run"].as_bool().unwrap_or(false) {
+        let mut v = crate::resynth::dry_run(dir, id).map_err(resynth_err)?;
+        v["next"] = json!(["resynth {}", "resynth {\"id\":\"n:S2.2\"}"]);
+        return Ok(v);
+    }
+    let asr = crate::resynth::WhisperAsr::resolve();
+    let outcomes = crate::resynth::run(
+        dir,
+        id,
+        || {
+            crate::resynth::MimoProvider::from_env()
+                .map(|p| Box::new(p) as Box<dyn crate::resynth::TtsProvider>)
+        },
+        &asr,
+    )
+    .map_err(resynth_err)?;
+    let list: Vec<Value> = outcomes.iter().map(|o| o.to_json()).collect();
+    let failed = outcomes
+        .iter()
+        .filter(|o| o.status == crate::resynth::OutcomeStatus::Failed)
+        .count();
+    let text = outcomes
+        .iter()
+        .map(|o| {
+            format!(
+                "{}（{}）：{}",
+                o.id,
+                o.to_json()["status"].as_str().unwrap_or("?"),
+                o.detail
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(json!({
+        "text": text,
+        "outcomes": list,
+        "failed": failed,
+        "next": if failed > 0 {
+            json!(["resynth {\"dry_run\":true}（先看哪句失败、为什么）", "view {}"])
+        } else {
+            json!(["view {}", "queue {}"])
+        },
+    }))
+}
+
+/// `resynth::run` / `dry_run` 的 Err → Reject（invalid）：工程读不进来、
+/// 旁白不存在、缺密钥都在这里报。单句合成失败不是 Err，是 outcomes 里的
+/// failed，由调用方按句处理，不整个拒绝。
+fn resynth_err(e: String) -> Reject {
+    if e.starts_with("旁白 ") {
+        rj(
+            "invalid",
+            e,
+            Some("旁白 ID 写错了：用 view {} 看已有的旁白句"),
+        )
+    } else if e.contains("MIMO_API_KEY") {
+        rj(
+            "invalid",
+            e,
+            Some("在环境变量或 ~/workspace/mimo-tts/.env 里配 MIMO_API_KEY 再试"),
+        )
+    } else {
+        rj("invalid", e, None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -928,7 +1019,10 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["onboard", "view", "query", "inspect", "propose", "commit", "queue", "lease"]
+            [
+                "onboard", "view", "query", "inspect", "propose", "commit", "queue", "lease",
+                "resynth"
+            ]
         );
         assert!(list["result"]["ttlMs"].is_u64());
         let unknown = rpc(
@@ -1087,6 +1181,120 @@ mod tests {
         assert_eq!(renew["code"], "lease_expired");
         let (list, _) = call(&dir, "a", "lease", json!({"action": "list"}), later);
         assert_eq!(list["leases"], json!([]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn read_lock(dir: &Path) -> Value {
+        serde_json::from_str(&fs::read_to_string(dir.join("locks/tts.lock.json")).unwrap()).unwrap()
+    }
+
+    fn write_lock(dir: &Path, v: &Value) {
+        fs::write(
+            dir.join("locks/tts.lock.json"),
+            serde_json::to_string_pretty(v).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn resynth_stub_auto_generates_lock_entry() {
+        // D119 经 MCP 走通：缺锁记录 + 替身包 → 自动补估算 stub，不调 API、不配密钥。
+        let dir = project("resynth-stub");
+        fs::write(dir.join("voices.yaml"), "narrator: {provider: stub}\n").unwrap();
+        let mut lock = read_lock(&dir);
+        lock["entries"].as_object_mut().unwrap().remove("n:S2.2");
+        write_lock(&dir, &lock);
+        let (o, e) = call(&dir, "bot", "resynth", json!({"id": "n:S2.2"}), T0);
+        assert!(!e, "{o}");
+        assert_eq!(o["outcomes"].as_array().unwrap().len(), 1);
+        let one = &o["outcomes"][0];
+        assert_eq!(one["status"], "stub", "{o}");
+        assert_eq!(one["dur_cs"], 360, "15 字 × 0.24s = 3.6s");
+        assert!(one["asr_text"].is_null());
+        assert!(one["words_estimated"].as_bool().unwrap());
+        assert_eq!(o["failed"], 0);
+        let lock = read_lock(&dir);
+        let entry = &lock["entries"]["n:S2.2"];
+        assert_eq!(entry["hash"], "stub-unverified");
+        assert_eq!(entry["words_estimated"], true);
+        assert!(!dir.join("gen/n_S2.2.wav").exists(), "stub 不写音频");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resynth_cached_reports_asr_text() {
+        // D120 经 MCP 走通：缓存命中也带出锁里的 asr_text，低于 0.9 时 detail 附全文。
+        let dir = project("resynth-cached");
+        let spoken = core_model::spoken_text("数据显示，三年里没有一项指标达标。");
+        let mut lock = read_lock(&dir);
+        let entry = &mut lock["entries"]["n:S2.2"];
+        entry["hash"] = json!(crate::resynth::fingerprint(
+            crate::resynth::MIMO_TTS_MODEL,
+            "茉莉",
+            1.0f64.to_bits(),
+            &spoken
+        ));
+        entry["asr_permille"] = json!(466);
+        entry["asr_text"] = json!("指标达标，三年里没有一项数据显示。");
+        write_lock(&dir, &lock);
+        // 缓存命中仍要过 run() 的 provider 预检（mimo 包）：给一个假密钥，
+        // 只构造 provider、不调网络；用完恢复原值（与 ingest/vlm.rs 测试同款口径）。
+        let prev_key = std::env::var("MIMO_API_KEY").ok();
+        std::env::set_var("MIMO_API_KEY", "test-dummy-key");
+        let (o, e) = call(&dir, "bot", "resynth", json!({"id": "n:S2.2"}), T0);
+        match prev_key {
+            Some(v) => std::env::set_var("MIMO_API_KEY", v),
+            None => std::env::remove_var("MIMO_API_KEY"),
+        }
+        assert!(!e, "{o}");
+        let one = &o["outcomes"][0];
+        assert_eq!(one["status"], "cached", "{o}");
+        assert_eq!(one["asr_permille"], 466);
+        assert_eq!(one["asr_text"], "指标达标，三年里没有一项数据显示。");
+        assert!(
+            one["detail"].as_str().unwrap().contains("whisper 听到"),
+            "{}",
+            one["detail"]
+        );
+        assert!(!dir.join("gen/n_S2.2.wav").exists(), "缓存命中不写音频");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resynth_dry_run_and_per_sentence_failure() {
+        let dir = project("resynth-dry");
+        let before = read_lock(&dir);
+        let (o, e) = call(&dir, "bot", "resynth", json!({"dry_run": true}), T0);
+        assert!(!e, "{o}");
+        assert_eq!(o["sentences"].as_array().unwrap().len(), 3);
+        assert_eq!(o["total_words"], 42);
+        assert!(
+            o["sentences"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|x| x["status"] == "needed"),
+            "{o}"
+        );
+        assert_eq!(read_lock(&dir), before, "dry_run 不写锁文件");
+        // 单句失败是 outcomes 里的 failed，不是工具错误（替身包）。
+        fs::write(dir.join("voices.yaml"), "narrator: {provider: stub}\n").unwrap();
+        let (o, e) = call(&dir, "bot", "resynth", json!({"id": "n:S2.2"}), T0);
+        assert!(!e, "{o}");
+        assert_eq!(o["outcomes"][0]["status"], "failed");
+        assert!(
+            o["outcomes"][0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("替身"),
+            "{o}"
+        );
+        assert_eq!(o["failed"], 1);
+        // 不存在的句子是工具错误（Reject invalid）。
+        let (bad, e) = call(&dir, "bot", "resynth", json!({"id": "n:S9.9"}), T0);
+        assert!(e);
+        assert_eq!(bad["code"], "invalid");
+        assert!(bad["message"].as_str().unwrap().contains("不存在"), "{bad}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
