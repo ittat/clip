@@ -910,6 +910,10 @@ mod tests {
         fs::create_dir_all(b)?;
         for e in fs::read_dir(a)? {
             let e = e?;
+            // 样例工程上跑过网页 / 命令行会留下 history/：测试从干净工程开始
+            if e.file_name() == "history" {
+                continue;
+            }
             let t = b.join(e.file_name());
             if e.file_type()?.is_dir() {
                 copy_dir(&e.path(), &t)?;
