@@ -18,7 +18,7 @@
 > - **待定①**：geo-base 接不接确定型生成插件（stage6-plan.md 决策表第 7 行，建议接）。
 > - **待定②**：样片题材沿不沿用 §15 混合解说片（stage6-plan.md 决策表第 6 行，题材待定）。
 >
-> 决策编号：D1–D127（每条写清原则依据）；未决：U23（U1–U16、U18、U19、U20–U22、U24 已定，U5、U17 已定 2026-12-06，U25、U26、U27 已定 2026-12-07，见 §12）；验收：A1–A10（见 §10）。
+> 决策编号：D1–D129（每条写清原则依据）；未决：U23（U1–U16、U18、U19、U20–U22、U24 已定，U5、U17 已定 2026-12-06，U25、U26、U27 已定 2026-12-07，见 §12）；验收：A1–A10（见 §10）。
 
 ## 1. 定位与推导链：为什么是“库优先”
 
@@ -551,8 +551,7 @@ attribution 素材必列（一行一条：`src | 署名串 | license | source_ur
 “来源不明，需人工复核”（缺行也算 unknown，D31，不编造来源）；`gen/` 下的合成产物（TTS 音频
 等）是本工程自己产的、没有外部来源，不进清单。`--out` 改路径时 attribution.txt 跟 .otio 走
 （同目录）。清单与 .otio 是同一次编译结果，写盘点在 D27 出口检查通过后、与 .otio 同一批写盘；
-Web `/api/export` 只返 OTIO 字节流（单文件下载，无处放第二文件），暂不发 attribution.txt（待定
-残留：以后 Web 要发时再定是打包下载还是另开接口，不在本条硬定）。原则⑤：署名串的主人是
+Web `/api/export` 只返 OTIO 字节流；署名清单另开 `GET /api/export/attribution.txt` 单独下载（见 D128）。原则⑤：署名串的主人是
 provenance 表（collect 时写下的 attribution 字段），导出只照抄、不重写、不编造。
 
 ## 5. 锁定与换服务商
@@ -1260,7 +1259,7 @@ BPM 174 是搜索范围边缘值、与纯白噪声检测值相同；古琴 1.164
 
 **D122——镜头切分阈值保持 0.4，不改检测器（九素材 × 四阈值实测）：** 2026-12-06 冰雹样片上报“同一门廊 13.15s 切成两镜”，实测证明 13.15 是真切点，不是切错：12.5s 固定广角（两把摇椅）→ 13.5s 手持门框特写，ABC 角标由 `abc` 变 `abc NEWS Nov. 22, 2026`，VLM 两镜主体不同；second 上 ffmpeg 6.1.1 原样命令也只出 `pts_time:13.1465`，非版本差异；成片时间线佐证：V1 相邻用了同一文件的 0~5.52s 与 13.15~18.45s——“同一门廊出现两次”是 solver 相邻选用了真切点两侧的段，不是 ingest 切错。九素材 × 四阈值（0.3/0.4/0.5/0.6）镜头数：arkansas 4/2/2/1、columbus 8/8/5/4、dymer 14/13/11/10、waves 7/3/2/1，其余五素材全阈值均为 1。0.5 修不好上报点（arkansas 13.15 分数 0.533 仍过阈），却丢已验真切点 waves 16.02（0.408，海浪→日落山景）、columbus 7.84（0.402，车头→车底碎片）；0.6 才修好 arkansas，但 columbus 8→4、dymer 13→10；0.3 多出已验假切点（arkansas 19.29 摇镜、cruise 18.01 右摇）。真切点分数 0.30~1.0，假切点 0.30~0.41，区间重叠；0.40~0.41 一档内同时有已验真切点与已验假切点（columbus 5.0=0.407 是假切点），任何单阈值都分不开。2fps/160px 灰度跨切 MAD 也分不开（真切点 3.1~90.1、假切点 32.1~46.5、镜内基线 0.9~69.6，完全重叠），不实现。原则⑦⑤④⑧：阈值是全局常量、不按工程配——同一素材在任何工程里切分结果必须相同，否则索引缓存（原则③）无法复用；镜头边界是索引的事实，归 ingest 所有，“同一地点、不同机位算不算同一场景”是判断，不能用一个数字假装由检测器说了算；单阈值已到天花板，再调数字就是凭感觉改数；把问题推给阈值会在别的素材上丢真切点、制造更多人工复核，错修比不修贵。只改 `SCENE_THRESHOLD` 的注释钉住结论；`merge_short_shots`（MIN_SHOT_S=0.5s）未动——九素材在 0.4 下无任何 <0.5s 镜头，合并规则一次未触发，无证据表明它有问题。未决（属 solver lane）：同源相邻去重 / 人工合并入口 / 维持现状，三选一未立项；0.4 漏切 arkansas 6.14（0.302，疑似真切点），降阈净亏，不做；以后要做同场景合并需新信号（切点前后相邻帧比较，或 VLM 同场景判断），另立任务。
 
-**D123——export 产物各归其主，清单内容变才写：** `clip export` 只写 `export.otio`，`clip export --mp4` 只写 `export.mp4`，互不碰对方；共享的只有编译缓存（两边都刷新，本就是同一份编译结果）与署名清单（同一份清单，内容变才写）；**不删除对方产物**（用户留着 export.otio 可能是给 NLE 往返用的，静默删除是丢用户数据，原则⑧）。导出成功后向 stderr 报一行提示“另一产物为之前导出的产物，本次未更新”，按清单 `changed` 分流打印“署名清单 …”/“署名清单 … 未变”；JSON 输出字段不变，提示走 stderr，JSON stdout 保持干净。原则⑤⑦：一个文件只由一个写入方负责，才不会出现“两个文件都躺着、分不清哪个是新的”；两次导出行为一致，用户不用记两种模式各有什么例外。`attribution.rs` 清单头由“与 export.otio 对应”改为“与本次导出对应（export / export --mp4 共用）”，口径不变。未决：Web `/api/export` 仍不发 attribution.txt（既有残留，D116 已记）；`--out` 指到别处时另一产物提示以 `--out` 同目录为准；不建“最后一次导出方式”标记文件。
+**D123——export 产物各归其主，清单内容变才写：** `clip export` 只写 `export.otio`，`clip export --mp4` 只写 `export.mp4`，互不碰对方；共享的只有编译缓存（两边都刷新，本就是同一份编译结果）与署名清单（同一份清单，内容变才写）；**不删除对方产物**（用户留着 export.otio 可能是给 NLE 往返用的，静默删除是丢用户数据，原则⑧）。导出成功后向 stderr 报一行提示“另一产物为之前导出的产物，本次未更新”，按清单 `changed` 分流打印“署名清单 …”/“署名清单 … 未变”；JSON 输出字段不变，提示走 stderr，JSON stdout 保持干净。原则⑤⑦：一个文件只由一个写入方负责，才不会出现“两个文件都躺着、分不清哪个是新的”；两次导出行为一致，用户不用记两种模式各有什么例外。`attribution.rs` 清单头由“与 export.otio 对应”改为“与本次导出对应（export / export --mp4 共用）”，口径不变。已定：Web 发 attribution.txt 见 D128；`--out` 指到别处时另一产物提示以 `--out` 同目录为准；不建“最后一次导出方式”标记文件。
 
 **D124——锁里 `failed_check` 字段 load 必须接受（D112 残留收口，2026-12-07 协调人补）：** resynth 在 `asr_permille < 100` 时写 `failed_check: true` 进锁条目（D112，`skip_serializing_if = "is_false"`，只在触发时序列化），但 `core-store` 的 `raw::Tts` 没有这个字段，`deny_unknown_fields` 导致下次 `clip validate`/`compile` 整体加载失败（exit 2，已实测复现）。修法：`raw::Tts` 加 `#[serde(default)] pub failed_check: bool`，只读、编译不消费；旧锁无此字段读作 false。原则⑤⑦：锁是反向检查事实的唯一主人，读侧必须接受写侧写出的字段，否则一次失败检查会把整个工程锁死——检查失败本应只进待决、不阻塞。注意：D112 说的“进待决队列”目前只有 resynth 输出 `note` 里的文字，load/compile 并没有把 `failed_check` 转成 queue 条目——队列接线仍未决，另案定。
 
@@ -1273,6 +1272,12 @@ BPM 174 是搜索范围边缘值、与纯白噪声检测值相同；古琴 1.164
 - (b) visual 无槽位错误：`gen_ref.rs` 里 visual 的 4 处无槽位落点（`read_slot_ref` 与 `write_visual_ref` 各两处：找不到 visual 键、visual 项数不够）照 D121 music 文案风格追加下一步（“先在 content.yaml 里给该节拍加上 visual 槽位（visual: [{shot: 镜头 id, role: a-roll}]），再跑 clip execute 补写引用”；项数不够时报“补上第 N 项”）。读路径用“引用无处读”、写路径用“引用无处写”，与 music 两臂一一对应；自验失败（`verify_gen_ref`）不是无槽位错误，不动。
 - (c) 孤儿条目：load 里 `content_gen_refs` 扫 content.yaml 出现过的 `{gen:}` id，`warn_orphan_gen_locks` 读锁文件（只认带 `entry_ref` 的记录、与 `build_gen_tables` 的 `locks` 表同口径；锁文件缺失/损坏/格式不对时静默返回、不抢错），无槽位引用的锁记录记一条 `gen_orphan_lock` 警告（`cx.warn` → `Project.warnings` → 编译报告 warnings，D27 漂移警告同通道）；`clip validate` 文本与 --json 都打印 warnings（文本每条一行“警告：文件: 位置: 消息”，JSON 加 `warnings` 数组，退出码仍 0）。建议动作写清：对应槽位写上 `{gen: id}` 后再跑 `clip execute` 补写引用，暂不用可先留着（不影响编译）。扫描只在严格 load（resolve_gen）跑，`load_for_execute` 不扫；content 里一个 `{gen:}` 都没有时也扫（锁表照读，D121 纯 music 案全是孤儿）；只看槽位写了什么、不看解析成败——槽位写了引用就不算孤儿（解析失败的错已另记）。
 原则⑤⑦⑧：锁是锁定事实的主人、content.yaml 槽位是引用事实的主人，汇总把“锁了”与“引用写进去了”混成一个数，等于把两个主人的事实报成一个，人才会误以为配乐已进片——拆开报，两个事实各归其主；汇总形状固定（X+Y=N 恒成立）、警告不改变任何锁定/编译行为，用户从输出能预判状态，不用猜；引用没写进去、锁成了孤儿，都是“现在不处理、以后以静默缺失/无用锁的方式还回来”的事，报错时当场给下一步、validate 时当场点名，比让人事后翻文件便宜——警告不阻塞，删锁还是补槽位是人的决策，警告不替人做。
+
+### 7.4.4 Web 导出署名清单与 MCP resynth（D128–D129，2026-12-08）
+
+**D128——Web 发 attribution.txt：另开 `GET /api/export/attribution.txt`，不打包 zip，不改 `GET /api/export`：** D116 的待定残留收口。二选一，选另开接口，不选打包下载。原则⑤⑦⑧④：清单生成逻辑的唯一主人是 `attribution::build_attribution`，Web 与 CLI 共用它，不另起一套；两个下载出口各归其主（OTIO 归 `/api/export`、清单归新接口），呼应 D123“各归其主”，不另造一个同时拥有两份文件的 zip 容器；`/api/export` 的响应（.otio 字节流、文件名、Content-Type）保持不变，现有 UI 链接、达芬奇往返与脚本都不受影响，改成 zip 是破坏性变更；新链接放在导出按钮旁，一点即得，不改动已有导出习惯，zip 则要解压、再把 .otio 喂给 NLE，多一步且容易丢清单；复用现有函数，不手写 zip 编码器——工作区无 zip/flate2 依赖、Web 层只用标准库，手写 STORE/CRC32 是新增未经验证的格式代码。实现：`web.rs` 抽出 `compile_timeline_for_export()`（编译 + D27 gate，供两导出端点共用）；新接口经 `load_for_execute` 取 provenance 表、复用 `used_srcs` + `build_attribution` 生成清单，`text/plain; charset=utf-8`、附件 `attribution.txt`，D27 gate 阻塞时同样 409；`web_ui.html` 导出按钮旁加“下载署名清单”链接。残留：两次下载是两次编译，工程未改时求解器确定、结果相同；若两次点击之间改了工程，各取当前结果（与 CLI 两次 export 的行为一致）。如需“一次导出锁定一对文件”的强一致性，需另立决策（例如服务端缓存上次编译结果），本次未做。
+
+**D129——MCP 新增 resynth 工具，直接复用 CLI `clip resynth` 的同一条管线：** 阶段 5 遗留 T2-06 收口。工具 `resynth`（第 9 个工具），参数 `id`（可选，只合成这句）与 `dry_run`（可选布尔，只算成本预估）；返回值 `outcomes[]`（每句 `Outcome::to_json()`：status / detail / dur_cs / asr_permille / asr_text / words_estimated）、`failed` 计数、`text` 摘要、`next` 菜单；`dry_run` 时直接返回 `resynth::dry_run` 的 JSON。直接复用 `resynth::run()`（MimoProvider::from_env + WhisperAsr::resolve，与 CLI、web `/api/resynth` 同款接线），D119 stub 自动生成、D120 asr_text、指纹/缓存判定全在 resynth.rs 里，MCP 层只做薄的 JSON-RPC 适配。原则④⑤③⑦⑧⑨②①：判定逻辑留在 resynth.rs，MCP 不复制；锁与指纹的主人是 resynth 管线，MCP 不写自己的锁语义；resynth 不改源文件、只写 locks/ 与 gen/，租约挡的是 propose/commit 对源文件的修改，所以不查租约（冻结段仍由 resynth_one 按句拒绝，与 CLI 一致）；缓存命中直接复用、不重复合成，同一 run() 使 MCP 与 CLI 结果确定一致；dry_run 先算成本再决定；单句失败只进 outcomes 里的 failed，不整个拒绝调用；状态全在磁盘锁文件里，MCP 不持有 resynth 状态；返回结构化 outcomes，AI 按需读，不读音频；重合成是执行已有旁白文字的决策，不产生新意图，所以不走 propose/commit 变更集。错误语义：`run` / `dry_run` 的 Err → `Reject invalid`（旁白不存在、工程无效、缺 MIMO_API_KEY，各带 fix 提示）；单句合成失败不是工具错误，是 outcomes 里的 failed。残留：真实 MiMo 合成未用真实 key 调过网（测试只覆盖 stub / cached / dry_run 路径，真实合成路径复用 resynth.rs 已有 Mock 测试覆盖）。
 
 ### 7.5 库的物理形态
 
@@ -2019,7 +2024,7 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 - **U16（署名在成片发布时的拼装，已定 2026-12-04，见 D116）：** `clip export` 在写 `export.otio`
   的同时写同目录的 `build/attribution.txt`（`--out` 改路径时跟走）；按时间线实际用到的 src 对
   provenance 表拼：clean 不列、attribution 必列、unknown 标“来源不明，需人工复核”（缺行也算 unknown）；
-  `gen/` 合成产物不进清单。Web `/api/export` 只返 OTIO 字节流，暂不发 attribution.txt（待定残留）。
+  `gen/` 合成产物不进清单。Web 发 attribution.txt 见 D128（另开 `GET /api/export/attribution.txt`）。
 - **U17（Pixabay 图片 1280px 上限，已定 2026-12-06）**：不申请 full API access。
   成片输出 720×1280，1280px 图片够填槽位；要原图走第二来源 Openverse（CC0、无 key）。
   等实测出 1280px 不够用的具体案例再申。竖屏视频无 `orientation` 参数的召回率，
@@ -2086,7 +2091,7 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 5. **§12.3 动词表补 `merge-shots`**（D125，U25 已定 2026-12-07）：人工合并相邻同源镜头段，
    `clip merge-shots <工程> <镜头A> <镜头B>`；拒绝条件与合并口径见本文 D125。
 
-## 附：决策编号一览（D1–D105）
+## 附：决策编号一览（D1–D129）
 
 | 编号 | 决策（一句话） | 原则依据 |
 |---|---|---|
@@ -2199,6 +2204,26 @@ chart/diagram/graph 三种 kind，不扩权。原则⑦：一个插件只干它�
 | D107 | `clip provenance set`：只改元数据、不重算分析；无 --risk；risk 改后重算；entry_hash 不变 | ③、⑤、§7.2 |
 | D108 | `clip provenance backfill`：缺行且在 media/user_upload/ 下补 own/clean 行；定不了留缺行不编造；旧 own 行迁移 | ⑤、⑨、§7.2 |
 | D109 | 读盘 risk 重算校验：不一致记 warning 不报 Err；存盘值胜出；落点 load_find_inputs 全量重算 | ⑤、⑦、§7.2 |
+| D110 | 配乐风格/情绪 tags 落点 provenance.tags；Generate 侧 mood/style 不接线到 tags | ④、⑤、§7.2 |
+| D111 | `clip collect`：暂存成功删、失败留现场且 Err 带暂存路径；sidecar 与下载文件同目录，risk 按映射重算不信任手写 | ⑤、⑦、§7.3 |
+| D112 | 反向检查失败档：TTS asr_permille <100、image 总分 <200‰ 记 failed_check，仍锁定、不阻塞、不删除 | ⑧、§8.6 |
+| D113 | 音乐节拍检测置信度门 1.5 维持不变（实测分布：通过侧 ≥1.581、拒绝侧 BPM 全不可信） | ⑦、§7.4 |
+| D114 | D103/D105 阈值样本扩充后仍维持：650‰ 与 0.55（匹配最低 0.638/0.750，跨事件误通过 0/440） | ①、⑦、§8.3 |
+| D115 | 锁引用跨工程复用按内容重找（src_hash + kind + src_in/out），不打包文件 | ⑤、⑨、§5.2 |
+| D116 | `clip export` 写 export.otio 的同时写 build/attribution.txt：clean 不列、attribution 必列、unknown 标来源不明 | ⑧、§4.5 |
+| D117 | 占位卡渲染：灰斜纹 + spec 一句话，≤640px 折叠一行（界面惯例，无 §1 原则可推导） | §6.1 |
+| D118 | ingest 复用判定须有产出条目（shots 或 music），分析失败不算「看过」；MUSIC_PYTHON 回落 WHISPER_PYTHON | ③、⑦、§7.4 |
+| D119 | resynth 预检自动补 TTS 锁 stub（0.24s/字、stub-unverified）；init 骨架补齐 generators.yaml 等，不补别人的锁 | ④、⑤、⑧、⑦、§7.4.3 |
+| D120 | 反向检查输出附 whisper 转写文本 asr_text（原样存锁条目与 Outcome，<900 时 detail 附文本） | ⑧、⑤、②、§7.4.3 |
+| D121 | execute 不替 L2 新建 music 键；无槽位错误追加明确下一步（先加槽位再 execute 补写） | ⑤、⑦、①、§7.4.3 |
+| D122 | 镜头切分阈值保持 0.4（九素材 × 四阈值实测：真/假切点分数区间重叠，单阈值分不开） | ⑦、⑤、④、⑧、§7.4.3 |
+| D123 | export 产物各归其主：export 只写 .otio、--mp4 只写 .mp4；attribution 内容变才写；不删对方产物 | ⑤、⑦、§7.4.3 |
+| D124 | raw::Tts 加 failed_check 字段（只读），load 必须接受锁写出的字段 | ⑤、⑦、§7.4.3 |
+| D125 | `clip merge-shots` 人工合并相邻同源镜头段；被槽位/锁指着拒绝；合并口径全是确定函数 | ①、⑦、⑤、④、③、⑧、§7.4.3 |
+| D126 | failed_check 进待决队列：queue::build() 末尾派生 q:failed_check:<id>，锁一字不动 | ⑤、⑦、⑧、§7.4.3 |
+| D127 | execute 汇总拆分引用已写入/未写入并点名；visual 无槽位错误同步指引；孤儿锁 validate 告警 | ⑧、⑤、§7.4.3 |
+| D128 | Web 发 attribution.txt：另开 GET /api/export/attribution.txt，不打包 zip，不改 /api/export；复用 build_attribution | ⑤、⑦、⑧、④、§7.4.4 |
+| D129 | MCP 新增 resynth 工具：直接复用 CLI clip resynth 的同一条管线，MCP 层只做薄适配；不查租约、不重写 build/ | ④、⑤、③、⑦、⑧、⑨、②、①、§7.4.4 |
 
 
 

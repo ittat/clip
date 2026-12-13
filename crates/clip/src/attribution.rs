@@ -6,8 +6,8 @@
 //! 素材（缺行也算 unknown，D31）标“来源不明，需人工复核”。`gen/` 下的
 //! 合成产物（TTS 音频等）是本工程自己产的、没有外部来源，不进清单。
 //! 清单与本次导出是同一次编译结果（D123：OTIO 与 --mp4 共用同一份清单，
-//! 内容不变时不重写），Web `/api/export` 只返 OTIO 字节流（单文件下载，
-//! 无处放第二文件），暂不发 attribution.txt（待定残留）。
+//! 内容不变时不重写），Web 经 `GET /api/export/attribution.txt` 发同一份
+//! 清单（D128：复用本模块的 `build_attribution`，与 `/api/export` 各归其主）。
 
 use std::collections::{BTreeMap, BTreeSet};
 

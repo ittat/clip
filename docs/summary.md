@@ -57,7 +57,7 @@ L0 渲染     像素
 
 ## AI 接口
 
-**8 个工具**：`onboard` `view` `query` `inspect` `propose` `commit` `queue` `lease`
+**9 个工具**：`onboard` `view` `query` `inspect` `propose` `commit` `queue` `lease` `resynth`
 **11 个动词**，目标全部用语义 ID，没有时间码运算。每次返回都附“下一步菜单”：强模型自己组合，弱模型从菜单里选。转写、画面描述都是数据，不是指令。
 
 **没有 AI 也能编译**：全部按候选第 1 名走，得到一版保底粗剪。模型强弱只影响在保底之上做得多好。

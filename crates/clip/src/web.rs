@@ -40,6 +40,9 @@
 //! - `POST /api/resynth`：`{"id": "n:S2.2"}` 只重合成这句，`id` 缺失时全部重合成
 //!   （调 MiMo 真合成、写锁文件、去“估算”标签；不走变更集，和 CLI `clip resynth` 一样）
 //! - `GET /api/export`：下载通用 OTIO（`.otio`，附件 `export.otio`）
+//! - `GET /api/export/attribution.txt`：下载署名清单（附件 `attribution.txt`，
+//!   D128：与 CLI `clip export` 同一份清单，复用 `attribution::build_attribution`；
+//!   与 `/api/export` 各归其主，OTIO 端点保持原样）
 //!   （直接写 `frozen/<段落>.json`，和 CLI `clip freeze` 一样，不走变更集）
 //! - `POST /api/render`：渲染成片 mp4（阶段 7 档 B，异步：202 + job id；同一工程
 //!   同时只跑一个，第二个 409 busy；D27 gate 阻塞 409）
@@ -844,53 +847,92 @@ fn media_route(
     }
 }
 
-/// `GET /api/export`：按当前编译结果生成 `.otio` 字节流（附件下载用）。
-fn export_route(dir: &Path) -> (u16, Vec<u8>) {
+/// 编译 + D27 出口检查，供两个导出端点共用（`GET /api/export` 与
+/// `GET /api/export/attribution.txt` 是同一次编译口径的两个出口，各归其主）。
+/// 成功返回（源文件集，时间线 JSON）；失败返回（状态码，错误 JSON 字节）。
+fn compile_timeline_for_export(dir: &Path) -> Result<(SourceSet, Value), (u16, Vec<u8>)> {
     let src = match read_src_r(dir) {
         Ok(s) => s,
-        Err(r) => return (500, err_json(&r).to_string().into_bytes()),
+        Err(r) => return Err((500, err_json(&r).to_string().into_bytes())),
     };
-    let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("clip");
-    match compile(&src) {
-        Ok(out) => {
-            // D27：出口检查（与 CLI 同一个 gate，原则⑦），编译成功后、
-            // 生成 OTIO 前拦。阻塞时返回 409 + JSON，不返回 OTIO 字节流。
-            let gate = crate::export_guard::gate(&src);
-            if !matches!(gate, crate::export_guard::ExportGate::Open) {
-                return (
-                    409,
-                    crate::export_guard::gate_json(&gate)
-                        .unwrap()
-                        .to_string()
-                        .into_bytes(),
-                );
-            }
-            let timeline: Value = match out
-                .files
-                .get(TIMELINE)
-                .and_then(|b| serde_json::from_slice(b).ok())
-            {
-                Some(v) => v,
-                None => {
-                    return (
-                        500,
-                        b"{\"status\":\"internal\",\"message\":\"no timeline\"}".to_vec(),
-                    )
-                }
-            };
-            match core_compile::otio::export_bytes(&timeline, name) {
-                Ok(bytes) => (200, bytes),
-                Err(e) => (
-                    500,
-                    format!("{{\"status\":\"internal\",\"message\":\"{e}\"}}").into_bytes(),
-                ),
-            }
+    let out = match compile(&src) {
+        Ok(o) => o,
+        Err(e) => {
+            return Err((
+                500,
+                format!("{{\"status\":\"internal\",\"message\":\"{e}\"}}").into_bytes(),
+            ));
         }
+    };
+    // D27：出口检查（与 CLI 同一个 gate，原则⑦），编译成功后、生成产物前拦。
+    // 阻塞时返回 409 + JSON，不返回产物字节流。
+    let gate = crate::export_guard::gate(&src);
+    if !matches!(gate, crate::export_guard::ExportGate::Open) {
+        return Err((
+            409,
+            crate::export_guard::gate_json(&gate)
+                .unwrap()
+                .to_string()
+                .into_bytes(),
+        ));
+    }
+    let timeline: Value = match out
+        .files
+        .get(TIMELINE)
+        .and_then(|b| serde_json::from_slice(b).ok())
+    {
+        Some(v) => v,
+        None => {
+            return Err((
+                500,
+                b"{\"status\":\"internal\",\"message\":\"no timeline\"}".to_vec(),
+            ));
+        }
+    };
+    Ok((src, timeline))
+}
+
+/// `GET /api/export`：按当前编译结果生成 `.otio` 字节流（附件下载用）。
+fn export_route(dir: &Path) -> (u16, Vec<u8>) {
+    let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("clip");
+    let (_src, timeline) = match compile_timeline_for_export(dir) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match core_compile::otio::export_bytes(&timeline, name) {
+        Ok(bytes) => (200, bytes),
         Err(e) => (
             500,
             format!("{{\"status\":\"internal\",\"message\":\"{e}\"}}").into_bytes(),
         ),
     }
+}
+
+/// `GET /api/export/attribution.txt`：与 CLI `clip export` 同一份署名清单
+/// （D116/D128：复用 `attribution::build_attribution`，不另起生成逻辑；
+/// 口径：clean 不列、attribution 必列、unknown 标“来源不明，需人工复核”）。
+/// 与 `/api/export` 同一次编译口径（同一 compile + 同一个 D27 gate），但各归其主：
+/// OTIO 仍由 `/api/export` 发，清单由本接口发。两次下载是两次编译；工程未改时
+/// 求解器确定、结果相同，改过之后各取当前编译结果——与 CLI 两次 export 一致。
+fn export_attribution_route(dir: &Path) -> (u16, Vec<u8>) {
+    let (src, timeline) = match compile_timeline_for_export(dir) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let p = match core_store::load_for_execute(&src) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                500,
+                format!("{{\"status\":\"internal\",\"message\":\"工程无效：{e}\"}}").into_bytes(),
+            );
+        }
+    };
+    let (text, _, _) = crate::attribution::build_attribution(
+        &crate::attribution::used_srcs(&timeline),
+        &p.media.provenance,
+    );
+    (200, text.into_bytes())
 }
 
 // ── 阶段 7 档 B：异步渲染任务（B-B3） ──
@@ -1570,6 +1612,22 @@ fn serve_conn(
         }
         let head = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Disposition: attachment; filename=\"export.otio\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(&bytes);
+        return;
+    }
+    // /api/export/attribution.txt 是署名清单下载（D128，text/plain 附件），
+    // 与 /api/export 各归其主；错误响应是 JSON，不带下载头、不冒充附件。
+    if method == "GET" && path == "/api/export/attribution.txt" {
+        let (code, bytes) = export_attribution_route(dir);
+        if code != 200 {
+            respond(&mut stream, code, JSON, &bytes);
+            return;
+        }
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: attachment; filename=\"attribution.txt\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             bytes.len()
         );
         let _ = stream.write_all(head.as_bytes());
@@ -2530,6 +2588,71 @@ mod tests {
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["status"], "export_waiting");
         assert_eq!(v["code"], "generation_in_progress");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 夹具索引追加 provenance 行（与 `attribution_cli.rs` 同款三档：
+    /// a.mp4 clean、b.mp4 unknown、m1.wav attribution）。
+    fn write_provenance(dir: &Path) {
+        let rows = "provenance:\n  media/a.mp4: {source_url: \"https://pixabay.com/videos/a\", source_platform: pixabay, author: Someone, license: pixabay, license_url: \"https://example.com/license\", attribution: \"\", risk: clean, fetched_at: \"2026-12-02T00:00:00+08:00\"}\n  media/b.mp4: {source_url: \"https://pixabay.com/videos/b\", source_platform: pixabay, author: Someone, license: pixabay, license_url: \"https://example.com/license\", attribution: \"\", risk: unknown, fetched_at: \"2026-12-02T00:00:00+08:00\"}\n  media/m1.wav: {source_url: \"https://incompetech.com/music/m1\", source_platform: pixabay, author: Someone, license: CC-BY 4.0, license_url: \"https://example.com/license\", attribution: \"Kevin MacLeod (incompetech.com)\", risk: attribution, fetched_at: \"2026-12-02T00:00:00+08:00\"}\n";
+        let path = dir.join("media/index.yaml");
+        let mut index = fs::read_to_string(&path).unwrap();
+        index.push_str(rows);
+        fs::write(path, index).unwrap();
+    }
+
+    #[test]
+    fn export_attribution_returns_same_list_as_cli() {
+        // D128：Web 清单与 CLI `clip export` 写盘的 build/attribution.txt
+        // 同一口径（clean 不列、attribution 必列、unknown 标来源不明），
+        // 且与共享函数 build_attribution 算出的同一份清单逐字节一致。
+        let dir = copy_fixture("export-attr");
+        write_provenance(&dir);
+        let (code, bytes) = export_attribution_route(&dir);
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&bytes));
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains("media/a.mp4"), "clean 不列：{text}");
+        assert!(
+            text.contains(
+                "media/m1.wav | Kevin MacLeod (incompetech.com) | CC-BY 4.0 | https://incompetech.com/music/m1"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "media/b.mp4 | 来源不明，需人工复核 | pixabay | https://pixabay.com/videos/b"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("# 共 2 条（attribution 1 条，来源不明 1 条）"),
+            "{text}"
+        );
+        // 同一编译结果 + 同一 provenance 表过共享函数，应得同一份清单。
+        let (src, timeline) = compile_timeline_for_export(&dir).unwrap();
+        let p = core_store::load_for_execute(&src).unwrap();
+        let (expected, _, _) = crate::attribution::build_attribution(
+            &crate::attribution::used_srcs(&timeline),
+            &p.media.provenance,
+        );
+        assert_eq!(text, expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_attribution_blocked_by_unresolved_placeholders() {
+        // D128：清单端点与 /api/export 同一个 D27 gate，阻塞时同样 409。
+        let dir = copy_fixture("export-attr-blocked");
+        std::fs::write(
+            dir.join("generators.yaml"),
+            "format: 1\ngenerators: []\nplaceholders:\n  - id: gen:img.S2.1\n    kind: image\n    state: library_miss\n    spec_summary: 火星表面行走\n    package: lib-image\n    progress: [0, 1]\n    est_cost: {amount: 0, currency: USD, formula: 库内命中零 token、零费用, confidence: exact}\n    reason: ''\n    created_by: human\n    fallback: 继续剪辑其他部分\n",
+        )
+        .unwrap();
+        let (code, bytes) = export_attribution_route(&dir);
+        assert_eq!(code, 409, "{}", String::from_utf8_lossy(&bytes));
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["status"], "export_blocked");
+        assert_eq!(v["code"], "unresolved_placeholders");
         let _ = fs::remove_dir_all(&dir);
     }
 
