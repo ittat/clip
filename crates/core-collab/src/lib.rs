@@ -2715,6 +2715,10 @@ pub fn touched(p: &Project, ops: &[Op]) -> Option<std::collections::BTreeSet<Sec
                 }
                 Some(sections_of_narrations(p, &nids))
             }
+            // 重合成一句：影响用到这句旁白的段落；不带目标 = 全片
+            Op::Resynth { target: Some(t) } => beat_of_narration(p, t)
+                .and_then(|b| section_of(p, &b).cloned())
+                .map(|s| vec![s]),
             _ => return None,
         };
         out.extend(hit?);
@@ -3232,7 +3236,30 @@ fn apply_one(p: &Project, files: &mut Files, op: &Op, by: &str, k: usize) -> Res
             "内部错误：answer 应该在 propose 时展开成具体操作",
             None,
         )),
+        Op::Resynth { target } => {
+            if let Some(t) = target {
+                let nid =
+                    NarrationId::parse(t).map_err(|e| rej(k, "invalid", e.to_string(), None))?;
+                if !p.narration.contains_key(&nid) {
+                    return Err(rej(
+                        k,
+                        "invalid",
+                        format!("旁白 {t} 不存在"),
+                        Some("用 view {} 看已有的旁白句"),
+                    ));
+                }
+                if let Some(b) = beat_of_narration(p, t) {
+                    beat_not_frozen(p, k, &b)?;
+                }
+            }
+            Ok(Risk::Low)
+        }
     }
+}
+
+/// 重合成这类“效果操作”不改源文件，只在 commit 时由 CLI 层执行（D-29）。
+pub fn is_effect(op: &Op) -> bool {
+    matches!(op, Op::Resynth { .. })
 }
 
 /// 套用一组操作，得到新的源文件集合。只在内存里改。
@@ -3278,6 +3305,14 @@ pub fn apply_ops(p: &Project, src: &SourceSet, ops: &[Op], by: &str) -> Result<A
     if ops.is_empty() {
         return Err(Reject::global("invalid", "变更集里没有操作", None));
     }
+    let effects = ops.iter().filter(|o| is_effect(o)).count();
+    if effects > 0 && effects < ops.len() {
+        return Err(Reject::global(
+            "invalid",
+            "重合成要单独一个变更集，不能和别的改动放在一起",
+            Some("先提交文字或结构上的改动，再单独提出重合成"),
+        ));
+    }
     let mut files: Files = src
         .iter()
         .map(|(n, t)| (n.to_string(), t.to_string()))
@@ -3294,7 +3329,7 @@ pub fn apply_ops(p: &Project, src: &SourceSet, ops: &[Op], by: &str) -> Result<A
         }
         out.insert(n, t.clone());
     }
-    if changed.is_empty() {
+    if changed.is_empty() && effects == 0 {
         return Err(Reject::global("invalid", "这些操作没有改变任何内容", None));
     }
     if let Err(errs) = load(&out) {
@@ -5089,6 +5124,58 @@ mod tests {
             "",
         );
         assert_eq!(missing.unwrap_err().code, "invalid");
+    }
+
+    #[test]
+    fn resynth_is_an_effect_op() {
+        let src = fixture();
+        let one = propose(
+            &src,
+            vec![Op::Resynth {
+                target: Some("n:S2.2".into()),
+            }],
+            "ai",
+            "",
+        )
+        .unwrap();
+        assert!(one.files.is_empty(), "重合成不改源文件");
+        assert_eq!(
+            one.risk,
+            Risk::Low,
+            "按句数定风险由 CLI 层做；核心只给基础风险"
+        );
+        let bad = propose(
+            &src,
+            vec![Op::Resynth {
+                target: Some("n:S9.9".into()),
+            }],
+            "ai",
+            "",
+        );
+        assert_eq!(bad.unwrap_err().code, "invalid");
+        let mixed = propose(
+            &src,
+            vec![Op::Resynth { target: None }, set("S2.b2.pause", "0.8s")],
+            "ai",
+            "",
+        );
+        assert!(mixed.unwrap_err().message.contains("单独一个变更集"));
+        let p = load(&src).unwrap();
+        let t = touched(
+            &p,
+            &[Op::Resynth {
+                target: Some("n:S2.2".into()),
+            }],
+        )
+        .unwrap();
+        assert_eq!(t.iter().map(|x| x.to_string()).collect::<Vec<_>>(), ["S2"]);
+        assert!(touched(&p, &[Op::Resynth { target: None }]).is_none());
+        assert_eq!(
+            crate::parse_line("resynth n:S2.2").unwrap(),
+            Op::Resynth {
+                target: Some("n:S2.2".into())
+            }
+        );
     }
 
     #[test]

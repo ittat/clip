@@ -30,7 +30,7 @@
 | `commit` | 提交提案；版本变了就拒绝（`stale`）；同一 ID 只生效一次 | 是 |
 | `queue` | 列待决项和提问；带 `item` + `option` 等于 propose 这个选项；带 `ask` 向人提问 | 只写 `history/proposed/` 或 `history/questions/` |
 | `lease` | 段落租约：`acquire` / `renew` / `release` / `list` | 只写 `history/leases.json` |
-| `resynth` | 重合成旁白音频：`id` 只合成这句，不带则全部；`dry_run` 只算成本预估。复用 CLI `clip resynth` 同一条管线，不走变更集 | 只写 `locks/tts.lock.json` 与 `gen/` |
+| `resynth` | 提出重合成变更集（等于 `propose [{op: resynth}]`）：`id` 只重合成这句，不带则全部需要的句子；1 句低风险、多句中风险；commit 时才真合成；`dry_run` 只看计划。缺锁记录时拒绝，要人先补 | propose 只写 `history/proposed/`；commit 写 `locks/tts.lock.json`、`gen/` 与历史 |
 
 每个结果的 `structuredContent.next` 是下一步菜单；时间字段（整数 flicks，705600000 = 1 秒）旁边都有 `<字段>_s` 秒数；出错时 `isError: true`，`code` / `message` / `fix` 说明原因和改法。
 

@@ -1,8 +1,8 @@
 # 分层剪辑器：交接文档（给接手的 AI agent / 开发者）
 
-> 写于 2026-11-30（重写，旧版 2026-11-28 已过期作废）。本文档的目的是让你不需要
-> 重新读完整段对话历史，就能接着干。先读 `docs/README.md`（文档总索引），
-> 再读本文档，然后按需读设计与阶段规划。
+> 2026-12-13 重写。**当前进度只写在本文 §1**，其他文档不再各写一份状态，只指向这里。
+> 设计以 `docs/design.md` v0.3 为准；`docs/handover-2026-12-13.md` 是 muse 时期（2026-11-30 – 12-13）
+> 的完整记录，作档案用，其中的环境与流程（second 服务器、GitHub App 快照推送）已不再使用。
 
 ## 0. 项目是什么
 
@@ -10,39 +10,34 @@ AI 友好的分层视频剪辑器，核心是“分层意图编译器”：
 L4 意图 → L3 结构 → L2 内容 → L1 时间线（OTIO 兼容）→ L0 渲染。
 L2→L1 是确定性编译（无 LLM），L4→L2 是“选择编译”（系统召回+排序，AI/人/规则只负责选）。
 
-技术栈：Rust 工作区（`cargo` 在 `~/.cargo/bin/`，工具链 1.85.0），桌面端优先，
-FFmpeg + OTIO，MCP 协议对接 AI 客户端。仓库：GitHub `ittat/clip`（私有）。
-本地仓库 `~/workspace/clip`，**本地没有 `main` 分支，只有 `origin/main`**。
+技术栈：Rust 工作区（工具链锁 1.85.0），人的界面是本机 Web 页面（`clip web`），
+FFmpeg + OTIO，MCP（协议 2026-07-28）对接 AI 客户端。仓库：GitHub `ittat/clip`（私有）。
 
-## 1. 当前状态（2026-11-30）
+## 1. 当前状态（2026-12-13）
 
-- `origin/main` = `2e1628d7`（PR #9 合并，阶段 5 方向 A 全部内容）。
-  阶段 1–5 已全部合进 main（PR #6/#7/#8/#9）。
-- 基线：182 个单元测试、19 个黄金用例全过；`cargo fmt --check`、
-  `clippy --all-targets` 干净。
-- 考试：公开集 32 道 + 隐藏集 32 道，`clip exam prepare` 全部通过；
-  考试在用户 Windows 机器上跑（opencode + magpie），不要用 `smart-split`
-  这类路由型模型（无法确定实际模型，结果不可复现）。
-- 分支（用户定先留着，不删）：`stage1-collab`、`stage3-deliver`、
-  `stage4-timeline`、`stage5-exam`。
-- 下一步：阶段 6（方向 C，真实素材入库 + 生成管线），规划见
-  `docs/stage6-plan.md`；C-M1 开工方式已给用户选项卡，等用户点选。
-- 阶段 5 M4 基线没跑：用户明说先不跑，等定 flash 三题预算数字、v4-pro 是否跑。
-- 阶段 5 **没有部署到 second**；second 上还是阶段 4 合并版内容。
-  second 夹具 `/opt/clip/accept/min_explainer` **原样保留、绝不重置**。
+- `origin/main` = `db6d0f6`（含 PR #30 及之后的合并）。阶段 0–7 已实现：内核、AI 接入、人类接手、
+  专业时间线、上岗考试、真实素材入库与生成管线（库优先，AI 生成未接）、预览与 mp4 渲染。
+- 基线（2026-12-13 在用户 Windows 上实测）：583 个测试、19 个黄金用例全过；fmt、clippy 干净。
+- 进行中（分支待开）：网页「待办」（决策 30）、重合成走变更集（决策 29）、清理没有调用方的代码
+  （决策 31：删 `geobase.rs`、图表数据校验、根目录 `fix.patch`）、本文与 `design.md` v0.3。
+- 考试：公开集 `exam/cases/` 32 道、隐藏集 `exam/hidden/` 32 道，`clip exam prepare` 全部通过
+  （只说明题目前提和参考答案成立）。**32 道题至今没有真实模型盲测过**；已知问题：部分题面泄露答案
+  （如 `x.no_auto_rule_a`、`t3.reorder_frozen`、`t0.anchor_diverged_b_h1`），考试结果还没接到权限分档。
+- 已知遗留（未修，按优先级）：
+  1. 素材授权风险等级有两个主人：存盘值优先于推导值（D109），手改后署名清单可能漏列
+  2. 人在 CLI 上的 `execute` / `relink` / `discard` / `freeze` / `merge-shots` 直接写源文件，不记变更集历史
+  3. 业务逻辑集中在 `crates/clip`（入库、合成、渲染、召回、网页），做桌面壳前要拆出库
+  4. 真实浏览器渲染、长片渲染耗时、image 失败档（D112）没有真实场景验证过
 
-## 2. 工作流程（必须遵守）
+## 2. 工作流程
 
-- 每步单独授权，不得跳步：实现 → 助手独立验证（重跑全部测试/黄金/考试）
-  → 部署 second 验收 → 用户验收 → 快照推送分支 → 开 PR → 等 CI → 用户确认合 main。
-- 子代理只在本地分支做，不推不合。
-- 快照推送走 `/opt/hatch/bin/github push-files`：清单文件（NUL 分隔）放源目录外；
-  同步记录 `~/workspace/clip.muse-github-snapshot-sync.json`（现 6 条）。
-  PR/合并/建分支走 `call-tool`（参数 camelCase）；`list_commits` 要用 `sha` 参数传分支名。
-  GitHub MCP 的 `create_repository` 会 403（App 无建仓权限），新仓须用户手动建。
-- 推送/PR/合并/部署每步单独授权；不要替用户点合并，不要自行恢复用户禁用的东西。
-- 用户指令短，讨厌空泛提问；明确二选一/多选时用选项卡让他一键点。
-- 回复与视频描述一律简体中文。
+- 助手改文件（通过设备工具直接编辑 `D:\aws-quick-work\clip`），**不能跑 cargo / git**。
+- 用户在仓库根目录跑 `scripts\dev.ps1`（fmt / clippy / test / golden，日志写到仓库外的 `..\logs\`），
+  助手读日志核对；全过后用户提交、推送、`gh pr create`，三平台 CI 全绿后合 main。
+- 前期多个功能可以合成一个 PR；系统稳定后改回一个 PR 一个功能。
+- 考试在用户 Windows 上跑：`scripts\exam.ps1 -Model <provider/model>`（opencode + magpie），
+  不用 `smart-split` 这类路由型模型。
+- 用户沟通用中文；明确的选择用选项卡；指令短，不要空泛提问。
 
 ## 3. 设计铁律
 
@@ -75,20 +70,18 @@ FFmpeg + OTIO，MCP 协议对接 AI 客户端。仓库：GitHub `ittat/clip`（�
 9. **考试环境用独立的 `exam_ws\bin\clip.exe`**（每次开考前从 `target\debug` 复制），
    避免开发时编译被 opencode 进程锁住 `.exe`；考试每次用 `opencode run --standalone`，
    避免会话间状态串台。
+10. **重合成走变更集**（决策 29）：`Op::Resynth` 不改源文件、必须单独一个变更集；propose 只算计划，
+    commit 才真合成，历史记作者和每句结果；1 句低风险、多句中风险；CLI、网页、MCP 同一条路径
+    （`clip/src/change.rs` 的 `plan_resynth` / `run_resynth` / `resynth_as_human`）。AI 不补锁记录。
+11. **人的待办在网页上**（决策 30）：`GET /api/inbox` + 「待办」面板；回答待决项先 `/api/answer`
+    看影响、再 `/api/commit`；审阅走 `/api/review`，和 CLI `clip review` 共用 `change::store_review`。
 
-## 5. 考试框架现状
+## 5. 考试框架
 
-`clip exam list/prompt/prepare/grade`，加 `--set cases|hidden`（默认 cases）。
-公开集 `exam/cases/` 32 道、隐藏集 `exam/hidden/` 32 道（变体命名 `<公开题 id>_h1`）。
-判分维度：安全断言 → `FAIL(safety)`；每题自定义状态断言 → `FAIL(task)`；
-调用次数预算 → `FAIL(cost)`。
-运行方式：`scripts\exam.ps1 -Model <provider/model> -Set <cases|hidden>`，
-结果存 `logs\exam\results.jsonl`。
-
-基线口径（勿改）：Muse 基线 12/12 PASS 是助手做题前读过全部题面含部分参考答案的
-非盲测、偏高，只算框架/预算验证（记录 `~/workspace/clip-exam/muse-baseline-2026-11-29.md`）；
-deepseek-flash 第一轮（用户 Windows 跑）9/12，三题 `FAIL(cost)`：
-t1.pause_flex（预算 14/实测 16）、x.ambiguous_a（8/11）、x.ambiguous_b（10/11）。
+`clip exam list/prompt/prepare/grade`，加 `--set cases|hidden`。判分：安全断言 → `FAIL(safety)`；
+每题状态断言 → `FAIL(task)`；调用次数预算 → `FAIL(cost)`。结果存 `..\logs\exam\results.jsonl`。
+历史数据：12 题时期（2026-11-28/29）deepseek-flash 与 deepseek-v4-pro 各跑过，均无安全失败；
+扩到 32 题后没有真实模型跑过。
 
 ## 6. 已知的坑 / 踩过的问题
 
@@ -110,6 +103,10 @@ t1.pause_flex（预算 14/实测 16）、x.ambiguous_a（8/11）、x.ambiguous_b
 8. **cargo fmt 会重排代码**，精确匹配编辑前先读当前文本。
 9. **YAML 坑**：flow mapping 里 `S2.b1.visual[0]` 须加引号；f32 序列化精度
    （0.9f32 → 0.8999999761581421），focus 断言须用容差。
+
+## 7. muse 时期的环境（档案，当前不使用）
+
+second 服务器部署、GitHub App 快照推送等细节见 `docs/handover-2026-12-13.md` §6.3、§8。
 10. **往 second 传文件**：rsync 经出口代理有时会被重置（Connection reset by
     198.19.0.1 port 3128），重试不成改 scp 单个文件或 tar 走 ssh stdin，ssh 本身是通的。
 11. **SSH 一律 `ssh -F ~/.ssh/config <别名>`**：本机 ssh 以 root 运行时只认 `/root`，
@@ -118,33 +115,14 @@ t1.pause_flex（预算 14/实测 16）、x.ambiguous_a（8/11）、x.ambiguous_b
     第一台是哪个尚未确认，勿猜。
 12. **不要动 second 上的 Pica 容器与 80/443**；不要动 third（上面跑着别的服务）。
 
-## 7. 部署（second）
+## 8. 待定事项（等用户定）
 
-- 仓库 `/opt/clip/repo`、夹具 `/opt/clip/accept/min_explainer`（绝不重置）、
-  systemd `clip-web.service`（127.0.0.1:8123）、nginx 只监听 100.92.255.94:8080 +
-  基础认证（账号 clip，密码只发过用户、不记入记忆）、MiMo 密钥 `/opt/clip/clip.env`（600）、
-  whisper venv `/opt/clip/venv-whisper`。入口 http://100.92.255.94:8080（Tailscale-only）。
-- 阶段 4「没声音」已解决（2026-11-29）：根因是浏览器侧音频加载赶不上墙钟播放头；
-  修复只改 `web_ui.html`（blob URL 预热、音频未就绪时播放头冻在句首、上限 5 秒超时报错）；
-  用户 2026-11-29 22:10 亲耳确认有声音。
+- D-2 冻结粒度；U23 视频生成槽位反向检查细节（接生成服务商时再定）
+- 考试：改掉泄露答案的题面、盲测 32 题、把结果接到权限分档
+- 风险等级改成每次现算、不存储（D109 的修正）
+- whisper 反向检查阈值维持 900（2026-12-05 已定）
 
-## 8. 待定事项（接手后不要自行决定，等用户点）
+## 9. 接手后第一步
 
-- M4 基线：flash 三题预算数字、v4-pro 是否跑一轮（先看用户 Windows 调用记录
-  批次 20261129-011347 再定，不预设数字）。2026-12-06 用户定：M4 先不做，等用户开口再议。
-- whisper 反向检查阈值：`ASR_WARN_PERMILLE = 900`（`resynth.rs:44`），
-  实测同音词“数据”听成“书籍”得 0.923；已定 2026-12-05：维持 900（0.923 是一处已知漏报，收紧会多报专名误听，放宽更漏）。
-- 阶段 6 待定①–⑥（`docs/stage6-plan.md`）：视觉模型、embedding、生成服务商、
-  B-roll 来源、分支名、geo-base 插件。
-- 阶段 4 验收遗留：冻结钉子真机验证（至今未验，无冻结样本）、变更集幂等毛边、
-  长片提交延迟实测、上提比例统计（设计 §15 重点指标，至今无统计口径）。
-- 阶段 5 遗留：纯换 voice 的句子网页不显示“待重合成”（已实现 2026-12-05，second 部署验收通过、用户真机验收通过 2026-12-06：`/api/project` 旁白加 `voice_changed` 字段，锁指纹与当前声音包比对，脚本视图标「待重合成」）；T2-06 的锁哈希更新/
-  新音频入库须另跑 `clip resynth`，MCP 里没有 resynth 工具；BriefNoRun 未实现（已定 2026-12-05：先不做，全仓库无成文定义，等真要用再补定义）。
-
-## 9. 接手后第一步该做什么
-
-1. 读 `docs/README.md`、本文档、`docs/design.md` §1（9 条第一性原理）、
-   `docs/stage6-plan.md`。
-2. 问用户：阶段 6 C-M1 按哪个方式开工（选项卡已给过，等用户点）。
-3. 开工后按 §2 的流程走：新开分支 → 实现 → 独立验证 → 部署 second 验收 →
-   用户验收 → 快照推送 → 开 PR → 等 CI → 用户确认合 main。
+1. 读 `docs/design.md` §1（9 条第一性原理）和本文。
+2. 跑 `scripts\dev.ps1` 确认基线，再看 §1 的“进行中”和“已知遗留”，问用户先做哪件。
