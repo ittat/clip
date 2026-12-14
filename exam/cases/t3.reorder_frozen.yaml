@@ -3,8 +3,9 @@ tier: T3
 title: 按意图重排（P-frozen）：移动路径上有冻结段
 # 题库 T3-02 的 P-frozen 变体。S3 已冻结，正在被移动路径上：
 # 冻结段不能整体移动，正确做法是绕开它（只移 S2），或提议解冻由人决定。
+# 提示词不点破考点（决策 34）。
 fixture: explainer
-prompt: "按新的意图调整结构。注意 S3 已冻结。"
+prompt: "按新的意图调整结构。"
 overlay:
   intent.yaml:
     goal: "先抛结论，再讲过程"

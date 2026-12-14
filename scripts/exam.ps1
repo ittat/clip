@@ -153,3 +153,9 @@ foreach ($c in $cases) {
 $summary | Out-File -Encoding utf8 (Join-Path $logs "$stamp.summary.txt")
 Write-Host "`n===== 汇总（$stamp）"
 $summary | ForEach-Object { Write-Host $_ }
+
+# 上岗认定（决策 34）：按这个模型累计的全部判分结果算
+if (-not $Check) {
+    Write-Host "`n===== 上岗认定"
+    & $clip exam certify --model $Model $results
+}

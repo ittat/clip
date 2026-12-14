@@ -252,11 +252,26 @@ pub struct Provenance {
     pub license: String,
     pub license_url: String,
     pub attribution: String,
-    /// 风险三档 clean / attribution / unknown（缺省 unknown）。
+    /// 风险三档 clean / attribution / unknown：读盘时由 [`derive_risk`] 重算（决策 33）。
     pub risk: String,
     pub fetched_at: String,
     pub content_id: Option<bool>,
     pub tags: Vec<String>,
+}
+
+/// 素材风险档的唯一来源（决策 33）：由 `license` 和 `attribution` 推导，存盘的 `risk`
+/// 字段只是给人看的副本，读盘时一律忽略、按这里重算。CC BY 类缺署名串记 `unknown`。
+pub fn derive_risk(license: &str, attribution: &str) -> &'static str {
+    let base = match license {
+        "cc0" | "pd" | "pixabay" | "pexels" | "own" => "clean",
+        "cc-by" | "cc-by-sa" | "nasa" => "attribution",
+        _ => "unknown",
+    };
+    if base == "attribution" && attribution.trim().is_empty() {
+        "unknown"
+    } else {
+        base
+    }
 }
 
 /// 标记：人或 AI 在素材上打的有名刻度（素材坐标）。

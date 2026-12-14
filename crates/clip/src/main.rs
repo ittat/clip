@@ -463,6 +463,16 @@ enum ExamCmd {
         #[arg(long)]
         json: bool,
     },
+    /// 上岗认定：读判分结果（results*.jsonl），按档给出可以上岗到哪一档
+    Certify {
+        /// 判分结果文件（exam.ps1 写的 results.jsonl / results-hidden.jsonl）
+        #[arg(required = true)]
+        results: Vec<PathBuf>,
+        #[arg(long)]
+        model: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -525,11 +535,21 @@ fn real_main() -> ExitCode {
         Cmd::Explain { dir, section } => explain_cmd(&dir, section.as_deref()),
         Cmd::Diff { a, b, json } => diff::run(&a, &b, json),
         Cmd::Determinism { dir, json } => golden::determinism(&dir, json),
-        Cmd::Freeze { dir, section } => freeze_cmd(&dir, &section),
-        Cmd::Unfreeze { dir, section } => unfreeze_cmd(&dir, &section),
+        Cmd::Freeze { dir, section } => {
+            change::with_history(&dir, "freeze", &format!("冻结 {section}"), || {
+                freeze_cmd(&dir, &section)
+            })
+        }
+        Cmd::Unfreeze { dir, section } => {
+            change::with_history(&dir, "unfreeze", &format!("解冻 {section}"), || {
+                unfreeze_cmd(&dir, &section)
+            })
+        }
         Cmd::Lock {
             cmd: LockCmd::Accept { dir },
-        } => lock_accept(&dir),
+        } => change::with_history(&dir, "lock accept", "确认求解器版本锁", || {
+            lock_accept(&dir)
+        }),
         Cmd::Lock {
             cmd: LockCmd::Check { dir },
         } => lock_check(&dir),
@@ -569,7 +589,9 @@ fn real_main() -> ExitCode {
             action,
             id,
             json,
-        } => tools::queue_cmd(&dir, action.as_deref(), id.as_deref(), json),
+        } => change::with_history(&dir, "queue", "同步待决队列", || {
+            tools::queue_cmd(&dir, action.as_deref(), id.as_deref(), json)
+        }),
         Cmd::Exam {
             cmd: ExamCmd::List { root, set, ids },
         } => exam::list(&root, set, ids),
@@ -599,6 +621,14 @@ fn real_main() -> ExitCode {
                     json,
                 },
         } => exam::grade(&root, &golden, set, &case, &dir, model.as_deref(), json),
+        Cmd::Exam {
+            cmd:
+                ExamCmd::Certify {
+                    results,
+                    model,
+                    json,
+                },
+        } => exam::certify_cmd(&results, &model, json),
         Cmd::Inspect { dir, target } => tools::inspect_cmd(&dir, &target),
         Cmd::Mcp { dir } => mcp::run(&dir),
         Cmd::Web { dir, port } => web::run(&dir, port),
@@ -615,10 +645,31 @@ fn real_main() -> ExitCode {
             dry_run,
             json,
         } => resynth_cmd(&dir, sentence.as_deref(), dry_run, json),
-        Cmd::Execute { dir, id, json } => execute::execute_cmd(&dir, id.as_deref(), json),
-        Cmd::Relink { dir, json } => relink::relink_cmd(&dir, json),
-        Cmd::Discard { dir, id, json } => discard::discard_cmd(&dir, &id, json),
-        Cmd::MergeShots { dir, a, b, json } => merge_shots::merge_shots_cmd(&dir, &a, &b, json),
+        Cmd::Execute { dir, id, json } => {
+            let intent = match &id {
+                Some(i) => format!("执行生成 {i}"),
+                None => "执行全部待执行的生成".to_string(),
+            };
+            change::with_history(&dir, "execute", &intent, || {
+                execute::execute_cmd(&dir, id.as_deref(), json)
+            })
+        }
+        Cmd::Relink { dir, json } => {
+            change::with_history(&dir, "relink", "按内容重找锁引用", || {
+                relink::relink_cmd(&dir, json)
+            })
+        }
+        Cmd::Discard { dir, id, json } => {
+            change::with_history(&dir, "discard", &format!("丢弃 {id}"), || {
+                discard::discard_cmd(&dir, &id, json)
+            })
+        }
+        Cmd::MergeShots { dir, a, b, json } => change::with_history(
+            &dir,
+            "merge-shots",
+            &format!("合并镜头 {a} + {b}"),
+            || merge_shots::merge_shots_cmd(&dir, &a, &b, json),
+        ),
         Cmd::Answer {
             dir,
             item,
@@ -645,9 +696,18 @@ fn real_main() -> ExitCode {
                 bpm,
                 force,
             };
-            ingest_cmd(&dir, &files, opts, json)
+            change::with_history(
+                &dir,
+                "ingest",
+                &format!("入库 {} 个文件", files.len()),
+                || ingest_cmd(&dir, &files, opts, json),
+            )
         }
-        Cmd::Embed { dir, force, json } => embed_cmd(&dir, force, json),
+        Cmd::Embed { dir, force, json } => {
+            change::with_history(&dir, "embed", "计算素材向量", || {
+                embed_cmd(&dir, force, json)
+            })
+        }
         Cmd::Provenance { cmd } => match cmd {
             ProvenanceCmd::Set {
                 dir,
@@ -659,21 +719,30 @@ fn real_main() -> ExitCode {
                 license_url,
                 attribution,
                 json,
-            } => provenance::provenance_set_cmd(
+            } => change::with_history(
                 &dir,
-                &src,
-                &provenance::ProvenanceChanges {
-                    license,
-                    source_platform,
-                    author,
-                    source_url,
-                    license_url,
-                    attribution,
+                "provenance set",
+                &format!("改来源信息 {src}"),
+                || {
+                    provenance::provenance_set_cmd(
+                        &dir,
+                        &src,
+                        &provenance::ProvenanceChanges {
+                            license,
+                            source_platform,
+                            author,
+                            source_url,
+                            license_url,
+                            attribution,
+                        },
+                        json,
+                    )
                 },
-                json,
             ),
             ProvenanceCmd::Backfill { dir, json } => {
-                provenance::provenance_backfill_cmd(&dir, json)
+                change::with_history(&dir, "provenance backfill", "回填来源信息", || {
+                    provenance::provenance_backfill_cmd(&dir, json)
+                })
             }
         },
         Cmd::IngestImage {
@@ -691,7 +760,12 @@ fn real_main() -> ExitCode {
                 bpm: None,
                 force,
             };
-            ingest_image_cmd(&dir, &files, opts, json)
+            change::with_history(
+                &dir,
+                "ingest-image",
+                &format!("图片入库 {} 个文件", files.len()),
+                || ingest_image_cmd(&dir, &files, opts, json),
+            )
         }
         Cmd::Collect {
             dir,
@@ -717,21 +791,23 @@ fn real_main() -> ExitCode {
                 bpm: None,
                 force: false,
             };
-            collect_cmd(
-                &dir,
-                &from,
-                query.as_deref(),
-                &kind,
-                &genre,
-                &mood,
-                &duration,
-                url.as_deref(),
-                &page_url,
-                &platform,
-                limit,
-                opts,
-                json,
-            )
+            change::with_history(&dir, "collect", &format!("从 {from} 收集素材"), || {
+                collect_cmd(
+                    &dir,
+                    &from,
+                    query.as_deref(),
+                    &kind,
+                    &genre,
+                    &mood,
+                    &duration,
+                    url.as_deref(),
+                    &page_url,
+                    &platform,
+                    limit,
+                    opts,
+                    json,
+                )
+            })
         }
     }
 }

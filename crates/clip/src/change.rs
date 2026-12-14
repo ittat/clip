@@ -4,9 +4,13 @@
 //! AI 的中、高风险提案提交后进入 `history/pending/<id>.json`，等人 `clip review accept`。
 //! `history/` 不是源文件，不影响编译和版本号。
 //!
+//! 人直接执行的命令（freeze、execute、ingest 等，决策 32）改源文件时，`with_history` 自动记一条
+//! “直接变更集”：作者 human、命令、改了哪些文件、改前的内容（以后撤销用），版本链不断。
+//!
 //! 重合成（`Op::Resynth`，D-29）也是变更集：propose 时按 `resynth::dry_run` 算计划和风险
 //! （1 句低风险，多句中风险），commit 时才真合成（`Synth` 引擎），历史里记下每句结果。
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -405,14 +409,7 @@ fn apply(
     if let Some(o) = &outcomes {
         rec["effect"] = json!({ "resynth": o });
     }
-    // 生效顺序：不读时钟（编译相关代码禁止），用已有记录数 + 1
-    let seq = list_history(dir, "")
-        .map_err(io_err)?
-        .iter()
-        .filter(|s| s.starts_with("cs_"))
-        .count()
-        + 1;
-    rec["seq"] = json!(seq);
+    rec["seq"] = json!(next_seq(dir)?);
     write_history(dir, &applied(&prop.id), &to_bytes(&rec)?).map_err(io_err)?;
     remove_history(dir, &proposed(&prop.id)).map_err(io_err)?;
     remove_history(dir, &pending(&prop.id)).map_err(io_err)?;
@@ -430,6 +427,93 @@ fn apply(
         v["failed"] = json!(failed);
     }
     Ok(v)
+}
+
+/// 生效顺序：不读时钟（编译相关代码禁止），用已有记录数 + 1。
+fn next_seq(dir: &Path) -> Result<usize, Reject> {
+    Ok(list_history(dir, "")
+        .map_err(io_err)?
+        .iter()
+        .filter(|s| s.starts_with("cs_"))
+        .count()
+        + 1)
+}
+
+/// 人直接执行的命令改了源文件：记一条直接变更集（决策 32）。`before` 是命令执行前的源文件。
+/// 源文件没变时不记，返回 `None`。记录里存改前的内容（`direct.before`，文件原来不存在记 null），
+/// 以后撤销用；不存 `build/`、媒体文件和 `history/`（都不是源文件）。
+pub(crate) fn record_direct(
+    dir: &Path,
+    before: &SourceSet,
+    command: &str,
+    intent: &str,
+) -> Result<Option<String>, Reject> {
+    let now = read_src_r(dir)?;
+    let base = version(before);
+    let after = version(&now);
+    if base == after {
+        return Ok(None);
+    }
+    let names: BTreeSet<String> = before
+        .iter()
+        .chain(now.iter())
+        .map(|(n, _)| n.to_string())
+        .collect();
+    let mut files = Vec::new();
+    let mut old = serde_json::Map::new();
+    for n in names {
+        let (a, b) = (before.get(&n), now.get(&n));
+        if a != b {
+            old.insert(n.clone(), a.map_or(Value::Null, |t| json!(t)));
+            files.push(n);
+        }
+    }
+    let seq = next_seq(dir)?;
+    // 同一个命令可能把工程改回原样再改回来：ID 里带序号，记录不会互相覆盖
+    let key = format!("{base}\n{after}\n{command}\n{seq}");
+    let id = format!("cs:{:012x}", canon::fnv1a64(key.as_bytes()) >> 16);
+    let prop = Proposal {
+        format: 1,
+        id: id.clone(),
+        base,
+        by: "human".to_string(),
+        intent: intent.to_string(),
+        ops: Vec::new(),
+        risk: Risk::Low,
+        files,
+        impact: json!({"command": command}),
+        answers: Vec::new(),
+        comments: Vec::new(),
+        risk_reasons: Vec::new(),
+        gen_estimate: None,
+    };
+    let mut rec = serde_json::to_value(&prop).map_err(io_err)?;
+    rec["after"] = json!(after);
+    rec["reviewed"] = json!(false);
+    rec["seq"] = json!(seq);
+    rec["direct"] = json!({"command": command, "before": old});
+    write_history(dir, &applied(&id), &to_bytes(&rec)?).map_err(io_err)?;
+    Ok(Some(id))
+}
+
+/// 包住一条会改源文件的人类命令：执行前后各读一次源文件，变了就记直接变更集。
+/// 命令失败但已经改了一部分文件时也照记（如实），提示写到 stderr，不污染 `--json` 输出。
+pub(crate) fn with_history(
+    dir: &Path,
+    command: &str,
+    intent: &str,
+    run: impl FnOnce() -> ExitCode,
+) -> ExitCode {
+    let before = SourceSet::read_dir(dir).ok();
+    let code = run();
+    if let Some(before) = before {
+        match record_direct(dir, &before, command, intent) {
+            Ok(Some(id)) => eprintln!("已记入历史：{id}（作者 human，{command}）"),
+            Ok(None) => {}
+            Err(r) => eprintln!("改动已写入，但记历史失败：{}", r.message),
+        }
+    }
+    code
 }
 
 /// 提交：已生效 / 已在审阅中的直接报告状态（幂等）；AI 的中、高风险进入审阅；其余生效。
@@ -734,12 +818,11 @@ pub fn history_cmd(dir: &Path, json_out: bool) -> ExitCode {
     let mut items = Vec::new();
     let mut h = String::new();
     for (seq, id, p) in &recs {
-        h.push_str(&format!(
-            "{seq:>3}  {id}  {}  {}风险  {}\n",
-            p.by,
-            p.risk.text(),
-            p.intent
-        ));
+        let how = match p.impact["command"].as_str() {
+            Some(c) => format!("命令 {c}"),
+            None => format!("{}风险", p.risk.text()),
+        };
+        h.push_str(&format!("{seq:>3}  {id}  {}  {how}  {}\n", p.by, p.intent));
         items.push(json!({"seq": seq, "id": id, "by": p.by, "risk": p.risk, "intent": p.intent, "base": p.base}));
     }
     if items.is_empty() {
@@ -956,6 +1039,67 @@ mod tests {
             .unwrap()
             .contains("替身"));
         assert!(!dir.join("history/proposed").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_command_is_recorded_with_before_contents() {
+        let dir = project("direct");
+        let before = read_src_r(&dir).unwrap();
+        let old = fs::read_to_string(dir.join("structure.yaml")).unwrap();
+        let code = with_history(&dir, "test-edit", "测试直接改", || {
+            fs::write(
+                dir.join("structure.yaml"),
+                old.replace("budget: 8s", "budget: 7s"),
+            )
+            .unwrap();
+            ExitCode::SUCCESS
+        });
+        assert_eq!(code, ExitCode::SUCCESS);
+        let stems = list_history(&dir, "").unwrap();
+        let cs: Vec<&String> = stems.iter().filter(|s| s.starts_with("cs_")).collect();
+        assert_eq!(cs.len(), 1, "{stems:?}");
+        let rec: Value = serde_json::from_str(
+            &read_history(&dir, &format!("history/{}.json", cs[0]))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rec["by"], "human");
+        assert_eq!(rec["base"], json!(version(&before)));
+        assert_eq!(rec["after"], json!(version(&read_src_r(&dir).unwrap())));
+        assert_eq!(rec["files"], json!(["structure.yaml"]));
+        assert_eq!(rec["direct"]["before"]["structure.yaml"], json!(old));
+        assert_eq!(rec["direct"]["command"], "test-edit");
+        // 没改源文件：不记
+        let none = record_direct(&dir, &read_src_r(&dir).unwrap(), "noop", "").unwrap();
+        assert!(none.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_direct_changes_get_distinct_records() {
+        let dir = project("direct-repeat");
+        let path = dir.join("structure.yaml");
+        let a = fs::read_to_string(&path).unwrap();
+        let b = a.replace("budget: 8s", "budget: 7s");
+        let mut ids = Vec::new();
+        for text in [&b, &a, &b] {
+            let before = read_src_r(&dir).unwrap();
+            fs::write(&path, text).unwrap();
+            ids.push(
+                record_direct(&dir, &before, "set-budget", "")
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        assert_ne!(ids[0], ids[2], "改回去再改一次是两条记录");
+        let n = list_history(&dir, "")
+            .unwrap()
+            .iter()
+            .filter(|s| s.starts_with("cs_"))
+            .count();
+        assert_eq!(n, 3);
         let _ = fs::remove_dir_all(&dir);
     }
 

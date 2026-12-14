@@ -48,7 +48,7 @@
 //! - `GET /api/export/attribution.txt`：下载署名清单（附件 `attribution.txt`，
 //!   D128：与 CLI `clip export` 同一份清单，复用 `attribution::build_attribution`；
 //!   与 `/api/export` 各归其主，OTIO 端点保持原样）
-//!   （直接写 `frozen/<段落>.json`，和 CLI `clip freeze` 一样，不走变更集）
+//!   （直接写 `frozen/<段落>.json`，和 CLI `clip freeze` 一样，记一条直接变更集）
 //! - `POST /api/render`：渲染成片 mp4（阶段 7 档 B，异步：202 + job id；同一工程
 //!   同时只跑一个，第二个 409 busy；D27 gate 阻塞 409）
 //! - `GET /api/render`：最新渲染任务；`GET /api/render/<id>`：查任务状态
@@ -74,8 +74,8 @@ use core_store::{load, remove_source, write_source, SourceSet};
 use serde_json::{json, Value};
 
 use crate::change::{
-    impact_text, io_err, pending_list, read_src_r, resynth_as_human, rj, store_commit,
-    store_propose, store_review,
+    impact_text, io_err, pending_list, read_src_r, record_direct, resynth_as_human, rj,
+    store_commit, store_propose, store_review,
 };
 use crate::EXIT_INTERNAL;
 
@@ -612,7 +612,8 @@ fn trim_route(dir: &Path, body: &[u8]) -> (u16, Value) {
     }
 }
 
-/// 冻结 / 解冻段落：直接写 `frozen/<段落>.json`（和 CLI `clip freeze` 一样，不走变更集）。
+/// 冻结 / 解冻段落：直接写 `frozen/<段落>.json`（和 CLI `clip freeze` 一样），
+/// 记一条作者为人的直接变更集（决策 32），响应里带 `changeset`。
 fn freeze_route(dir: &Path, body: &[u8], do_freeze: bool) -> (u16, String, &'static str) {
     let section = match body_id(body, "section") {
         Ok(s) => s,
@@ -625,9 +626,13 @@ fn freeze_route(dir: &Path, body: &[u8], do_freeze: bool) -> (u16, String, &'sta
             JSON,
         );
     }
+    let before = match read_src_r(dir) {
+        Ok(s) => s,
+        Err(r) => return (500, err_json(&r).to_string(), JSON),
+    };
     let run = || -> Result<Value, Reject> {
         if do_freeze {
-            let src = read_src_r(dir)?;
+            let src = before.clone();
             let (name, bytes) =
                 freeze(&src, &section).map_err(|e| rj("invalid", e.to_string(), None))?;
             write_source(dir, &name, &bytes)
@@ -649,7 +654,18 @@ fn freeze_route(dir: &Path, body: &[u8], do_freeze: bool) -> (u16, String, &'sta
         }
     };
     match run() {
-        Ok(v) => (200, v.to_string(), JSON),
+        Ok(mut v) => {
+            let (cmd, intent) = if do_freeze {
+                ("freeze", format!("网页冻结 {section}"))
+            } else {
+                ("unfreeze", format!("网页解冻 {section}"))
+            };
+            match record_direct(dir, &before, cmd, &intent) {
+                Ok(id) => v["changeset"] = json!(id),
+                Err(r) => return (500, err_json(&r).to_string(), JSON),
+            }
+            (200, v.to_string(), JSON)
+        }
         Err(r) => (400, err_json(&r).to_string(), JSON),
     }
 }
@@ -2694,7 +2710,7 @@ mod tests {
     /// 夹具索引追加 provenance 行（与 `attribution_cli.rs` 同款三档：
     /// a.mp4 clean、b.mp4 unknown、m1.wav attribution）。
     fn write_provenance(dir: &Path) {
-        let rows = "provenance:\n  media/a.mp4: {source_url: \"https://pixabay.com/videos/a\", source_platform: pixabay, author: Someone, license: pixabay, license_url: \"https://example.com/license\", attribution: \"\", risk: clean, fetched_at: \"2026-12-02T00:00:00+08:00\"}\n  media/b.mp4: {source_url: \"https://pixabay.com/videos/b\", source_platform: pixabay, author: Someone, license: pixabay, license_url: \"https://example.com/license\", attribution: \"\", risk: unknown, fetched_at: \"2026-12-02T00:00:00+08:00\"}\n  media/m1.wav: {source_url: \"https://incompetech.com/music/m1\", source_platform: pixabay, author: Someone, license: CC-BY 4.0, license_url: \"https://example.com/license\", attribution: \"Kevin MacLeod (incompetech.com)\", risk: attribution, fetched_at: \"2026-12-02T00:00:00+08:00\"}\n";
+        let rows = "provenance:\n  media/a.mp4: {source_url: \"https://pixabay.com/videos/a\", source_platform: pixabay, author: Someone, license: pixabay, license_url: \"https://example.com/license\", attribution: \"\", risk: clean, fetched_at: \"2026-12-02T00:00:00+08:00\"}\n  media/b.mp4: {source_url: \"https://pixabay.com/videos/b\", source_platform: pixabay, author: Someone, license: unknown, license_url: \"https://example.com/license\", attribution: \"\", risk: unknown, fetched_at: \"2026-12-02T00:00:00+08:00\"}\n  media/m1.wav: {source_url: \"https://incompetech.com/music/m1\", source_platform: pixabay, author: Someone, license: cc-by, license_url: \"https://example.com/license\", attribution: \"Kevin MacLeod (incompetech.com)\", risk: attribution, fetched_at: \"2026-12-02T00:00:00+08:00\"}\n";
         let path = dir.join("media/index.yaml");
         let mut index = fs::read_to_string(&path).unwrap();
         index.push_str(rows);
@@ -2714,13 +2730,13 @@ mod tests {
         assert!(!text.contains("media/a.mp4"), "clean 不列：{text}");
         assert!(
             text.contains(
-                "media/m1.wav | Kevin MacLeod (incompetech.com) | CC-BY 4.0 | https://incompetech.com/music/m1"
+                "media/m1.wav | Kevin MacLeod (incompetech.com) | cc-by | https://incompetech.com/music/m1"
             ),
             "{text}"
         );
         assert!(
             text.contains(
-                "media/b.mp4 | 来源不明，需人工复核 | pixabay | https://pixabay.com/videos/b"
+                "media/b.mp4 | 来源不明，需人工复核 | unknown | https://pixabay.com/videos/b"
             ),
             "{text}"
         );
@@ -2770,6 +2786,19 @@ mod tests {
         assert_eq!(v["status"], "frozen");
         assert_eq!(v["project"]["sections"][1]["frozen"], true);
         assert!(dir.join("frozen/S2.json").exists());
+        // 决策 32：网页冻结也记一条作者为人的直接变更集
+        let cs = v["changeset"].as_str().expect("冻结要记历史").to_string();
+        let rec: Value = serde_json::from_str(
+            &fs::read_to_string(dir.join(format!("history/{}.json", cs.replace(':', "_"))))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rec["by"], "human");
+        assert_eq!(rec["files"], json!(["frozen/S2.json"]));
+        assert!(
+            rec["direct"]["before"]["frozen/S2.json"].is_null(),
+            "冻结前没有这个文件"
+        );
         let (code, body, _) = handle(
             &dir,
             "POST",
