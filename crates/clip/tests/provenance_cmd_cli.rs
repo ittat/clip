@@ -256,9 +256,9 @@ fn set_rejects_unknown_src_empty_changes_and_bad_enum() {
 }
 
 #[test]
-fn find_warns_on_hand_edited_risk_without_blocking() {
-    // D109：存盘 risk 被手改（license cc-by + 有署名 → 应为 attribution，
-    // 存盘写 clean）：find 成功、候选照常出现（存盘值胜出）、warning 带两边的值。
+fn find_uses_derived_risk_not_hand_edited_value() {
+    // 决策 33：存盘 risk 被手改（license cc-by + 有署名 → 应为 attribution，存盘写 clean）：
+    // 按 license 重算，候选标 attribution，不再出“存盘值与推导值不符”的 warning。
     let dir = tmp_dir("riskwarn");
     std::fs::create_dir_all(dir.join("media")).unwrap();
     std::fs::write(
@@ -269,13 +269,11 @@ fn find_warns_on_hand_edited_risk_without_blocking() {
     let out = run_find(&dir, &["近景说话"]);
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(out.status.success(), "find 不应阻塞：{stdout}");
+    assert!(stdout.contains("shot:N.1"), "候选照常出现：{stdout}");
     assert!(
-        stdout.contains("shot:N.1"),
-        "存盘 risk=clean 的候选照常出现：{stdout}"
+        stdout.contains("attribution"),
+        "按推导值标署名义务：{stdout}"
     );
-    assert!(stdout.contains("media/a.mp4"), "{stdout}");
-    assert!(stdout.contains("存盘 risk `clean`"), "{stdout}");
-    assert!(stdout.contains("推导的 `attribution`"), "{stdout}");
-    assert!(stdout.contains("clip provenance set"), "{stdout}");
+    assert!(!stdout.contains("存盘 risk"), "{stdout}");
     std::fs::remove_dir_all(&dir).ok();
 }

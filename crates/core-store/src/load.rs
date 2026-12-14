@@ -1316,11 +1316,12 @@ fn build_media(cx: &mut Ctx, raw: raw::Media, fps: &Fps) -> Media {
         sources: raw.sources,
         ..Default::default()
     };
-    // C-M3，U3：来源元数据原样进内部模型（图片的 risk 从这里读）。
+    // C-M3，U3：来源元数据进内部模型；risk 不读存盘值，按 license 重算（决策 33）。
     m.provenance = raw
         .provenance
         .into_iter()
         .map(|(k, v)| {
+            let risk = derive_risk(&v.license, &v.attribution).to_string();
             (
                 k,
                 Provenance {
@@ -1330,7 +1331,7 @@ fn build_media(cx: &mut Ctx, raw: raw::Media, fps: &Fps) -> Media {
                     license: v.license,
                     license_url: v.license_url,
                     attribution: v.attribution,
-                    risk: v.risk,
+                    risk,
                     fetched_at: v.fetched_at,
                     content_id: v.content_id,
                     tags: v.tags,

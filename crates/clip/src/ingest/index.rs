@@ -162,50 +162,21 @@ pub fn check_risk(v: &str) -> Result<(), String> {
     }
 }
 
-/// D31 映射表（原则④：映射是确定函数，不是每次现判）+ D37：
-/// `license` → `risk`，CC BY 类缺 `attribution` 时记 `unknown` 并返回 warning。
-/// D106：`own` → `clean`（自有素材）；`user_upload` 例外已删——权利归属由 `license`
-/// 一条线定，平台字段不再旁路映射表。返回 `(risk, Option<warning>)`。
+/// D31 映射 + D37：映射本身在 `core_model::derive_risk`（决策 33：风险档只有这一个主人）。
+/// 这里多给一条 warning：CC BY 类缺署名串时提示补署名。返回 `(risk, Option<warning>)`。
 pub fn derive_risk(
     license: &str,
     _source_platform: &str,
     attribution: &str,
 ) -> (String, Option<String>) {
-    let base = match license {
-        "cc0" | "pd" => "clean",
-        "pixabay" | "pexels" => "clean",
-        "own" => "clean",
-        "cc-by" | "cc-by-sa" => "attribution",
-        "nasa" => "attribution",
-        _ => "unknown",
-    };
-    if base == "attribution" && attribution.trim().is_empty() {
-        return (
-            "unknown".to_string(),
-            Some(format!(
-                "license 为 {license} 但缺 attribution（署名串），risk 记 unknown：请补署名串再入库"
-            )),
-        );
-    }
-    (base.to_string(), None)
-}
-
-/// D109 读盘 risk 重算校验（纯函数）：对 `provenance` 表全量跑一遍 D31 映射，
-/// 存盘 `risk` 与推导值不一致的行各记一条 warning（运行时用存盘值，不悄悄改写）。
-/// 行按 `src` 排序（BTreeMap 顺序），输出顺序确定。CC BY 缺 attribution 时推导
-/// 值为 `unknown`（D37），与之不符同样报。
-pub fn provenance_risk_warnings(provenance: &BTreeMap<String, Provenance>) -> Vec<String> {
-    let mut out = Vec::new();
-    for (src, row) in provenance {
-        let (derived, _) = derive_risk(&row.license, &row.source_platform, &row.attribution);
-        if derived != row.risk {
-            out.push(format!(
-                "provenance {src}：存盘 risk `{}` 与 D31 映射推导的 `{derived}` 不符（license={}，source_platform={}），按存盘值使用；用 `clip provenance set {src}` 修复",
-                row.risk, row.license, row.source_platform
-            ));
-        }
-    }
-    out
+    let risk = core_model::derive_risk(license, attribution);
+    let attribution_duty = matches!(license, "cc-by" | "cc-by-sa" | "nasa");
+    let warning = (attribution_duty && risk == "unknown").then(|| {
+        format!(
+            "license 为 {license} 但缺 attribution（署名串），risk 记 unknown：请补署名串再入库"
+        )
+    });
+    (risk.to_string(), warning)
 }
 
 /// 现有 `media/index.yaml` 解析后的内容（合并用）。
@@ -341,15 +312,13 @@ fn parse_provenance(_src: &str, v: &serde_yaml_ng::Value) -> Result<Provenance, 
             s
         }
     };
-    let risk = {
-        let s = get("risk");
-        if s.is_empty() {
-            "unknown".to_string()
-        } else {
-            check_risk(&s)?;
-            s
-        }
-    };
+    // 存盘 risk 只校验取值，不采用：按 license 重算（决策 33），下次写盘自动改正。
+    let stored = get("risk");
+    if !stored.is_empty() {
+        check_risk(&stored)?;
+    }
+    let attribution = get("attribution");
+    let (risk, _) = derive_risk(&license, "", &attribution);
     let source_platform = {
         let s = get("source_platform");
         if !s.is_empty() {
@@ -378,7 +347,7 @@ fn parse_provenance(_src: &str, v: &serde_yaml_ng::Value) -> Result<Provenance, 
         author: get("author"),
         license,
         license_url: get("license_url"),
-        attribution: get("attribution"),
+        attribution,
         risk,
         fetched_at: get("fetched_at"),
         content_id,
@@ -1244,42 +1213,22 @@ mod tests {
     }
 
     #[test]
-    fn provenance_risk_warnings_flags_mismatch_only() {
-        // D109：一行不符 → 一条 warning，带 src 与两边的值；相符的行不报。
-        let mut prov = BTreeMap::new();
-        prov.insert(
-            "media/a.mp4".to_string(),
-            Provenance {
-                license: "pixabay".to_string(),
-                risk: "clean".to_string(),
-                ..Default::default()
-            },
+    fn stored_risk_is_ignored_on_read() {
+        // 决策 33：存盘 risk 和 license 对不上时，按 license 重算，不信存盘值。
+        let row: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str("{license: cc-by, attribution: Someone, risk: clean}").unwrap();
+        assert_eq!(
+            parse_provenance("media/a.mp4", &row).unwrap().risk,
+            "attribution"
         );
-        prov.insert(
-            "media/b.mp4".to_string(),
-            Provenance {
-                license: "pixabay".to_string(),
-                risk: "unknown".to_string(),
-                source_platform: "pixabay".to_string(),
-                ..Default::default()
-            },
+        let row: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str("{license: cc-by, risk: attribution}").unwrap();
+        assert_eq!(
+            parse_provenance("media/a.mp4", &row).unwrap().risk,
+            "unknown"
         );
-        prov.insert(
-            "media/c.mp4".to_string(),
-            Provenance {
-                license: "cc-by".to_string(),
-                risk: "attribution".to_string(),
-                attribution: "Someone".to_string(),
-                ..Default::default()
-            },
-        );
-        let w = provenance_risk_warnings(&prov);
-        assert_eq!(w.len(), 1, "{w:?}");
-        assert!(w[0].contains("media/b.mp4"), "{:?}", w);
-        assert!(w[0].contains("`unknown`"), "{:?}", w);
-        assert!(w[0].contains("`clean`"), "{:?}", w);
-        assert!(w[0].contains("clip provenance set"), "{:?}", w);
-        assert!(provenance_risk_warnings(&BTreeMap::new()).is_empty());
+        let bad: serde_yaml_ng::Value = serde_yaml_ng::from_str("{risk: whatever}").unwrap();
+        assert!(parse_provenance("media/a.mp4", &bad).is_err());
     }
 
     #[test]

@@ -4787,7 +4787,7 @@ mod tests {
         // M6 120BPM/60 秒/无 provenance 行（缺省 unknown、tags 为空，D46）。
         let p = load(&music_lookup_src(
             "  M1: {src: media/m1.mp3, bpm: 120, meter: 4, first_bar: 0s, bars: 30}\n  M2: {src: media/m2.mp3, bpm: 90, meter: 4, first_bar: 0s, bars: 22}\n  M3: {src: media/m3.mp3, bpm: 120, meter: 4, first_bar: 0s, bars: 10}\n  M4: {src: media/m4.mp3, bpm: 120, meter: 4, first_bar: 0s, bars: 30}\n  M5: {src: media/m5.mp3, bpm: 120, meter: 4, first_bar: 0s, bars: 30}\n  M6: {src: media/m6.mp3, bpm: 120, meter: 4, first_bar: 0s, bars: 30}",
-            "  media/m1.mp3: {source_platform: pixabay, license: pixabay, risk: clean, tags: [calm, piano]}\n  media/m2.mp3: {source_platform: pixabay, license: pixabay, risk: clean, tags: [calm]}\n  media/m3.mp3: {source_platform: pixabay, license: pixabay, risk: clean, tags: [calm, piano]}\n  media/m4.mp3: {source_platform: incompetech, license: cc-by, risk: attribution, tags: [calm, piano]}\n  media/m5.mp3: {source_platform: pixabay, license: pixabay, risk: unknown, tags: [calm, piano]}\n",
+            "  media/m1.mp3: {source_platform: pixabay, license: pixabay, risk: clean, tags: [calm, piano]}\n  media/m2.mp3: {source_platform: pixabay, license: pixabay, risk: clean, tags: [calm]}\n  media/m3.mp3: {source_platform: pixabay, license: pixabay, risk: clean, tags: [calm, piano]}\n  media/m4.mp3: {source_platform: incompetech, license: cc-by, attribution: Kevin MacLeod, risk: attribution, tags: [calm, piano]}\n  media/m5.mp3: {source_platform: pixabay, license: unknown, risk: unknown, tags: [calm, piano]}\n",
         ))
         .unwrap();
         let need = MusicNeed {

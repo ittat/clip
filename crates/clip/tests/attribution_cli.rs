@@ -77,14 +77,14 @@ fn export_writes_attribution_txt_next_to_otio() {
         "media/b.mp4",
         "unknown",
         "",
-        "pixabay",
+        "unknown",
         "https://pixabay.com/videos/b",
     ));
     rows.push_str(&prov_row(
         "media/m1.wav",
         "attribution",
         "Kevin MacLeod (incompetech.com)",
-        "CC-BY 4.0",
+        "cc-by",
         "https://incompetech.com/music/m1",
     ));
     write_library(&dir, &rows);
@@ -106,13 +106,13 @@ fn export_writes_attribution_txt_next_to_otio() {
     assert!(!text.contains("media/a.mp4"), "clean 不列：{text}");
     assert!(
         text.contains(
-            "media/m1.wav | Kevin MacLeod (incompetech.com) | CC-BY 4.0 | https://incompetech.com/music/m1"
+            "media/m1.wav | Kevin MacLeod (incompetech.com) | cc-by | https://incompetech.com/music/m1"
         ),
         "{text}"
     );
     assert!(
         text.contains(
-            "media/b.mp4 | 来源不明，需人工复核 | pixabay | https://pixabay.com/videos/b"
+            "media/b.mp4 | 来源不明，需人工复核 | unknown | https://pixabay.com/videos/b"
         ),
         "{text}"
     );
@@ -146,7 +146,7 @@ fn export_with_custom_out_keeps_attribution_beside_otio() {
         "media/m1.wav",
         "attribution",
         "Kevin MacLeod (incompetech.com)",
-        "CC-BY 4.0",
+        "cc-by",
         "https://incompetech.com/music/m1",
     ));
     write_library(&dir, &rows);
